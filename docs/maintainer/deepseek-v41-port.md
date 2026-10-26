@@ -1,3 +1,26 @@
+
+
+### October 26, 2026: expert-format inventory and decode candidate checkpoint
+
+The source headers, not the release filename or the complete tensor-format list, decide expert
+kernel coverage. A bounded header-only read of the four original 2.00 bpw shards inspected
+5,315,776 bytes and 1,008 tensor records. Routed gate/up/down banks are 60 IQ1_M (GGML 29),
+42 IQ2_XXS (16), and 18 IQ2_XS (17). All 120 shared-expert banks are Q5_K (13). This matches
+the converted artifact's gguf_storage.json. IQ1_M is therefore required by this actual build;
+IQ2_S/IQ3_XXS/MXFP4 are not routed-bank types in these files. No model bytes were changed.
+
+The isolated decode candidate now supports IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q5_K,
+and MXFP4, with tests for 1--6 columns. Original GGUF values and the baseline 64-lane FP32
+operation association are retained; no weight requantization is introduced. Compilation/linking
+and the host-only seven-format wire/oracle mode pass. The latter does not execute CUDA kernels.
+The candidate remains outside public dispatch pending guarded GPU bitwise, FP64, graph,
+real-payload, chunk, cross-device and performance checks. No DSpark integration is claimed.
+
+Production Qwen PID 31504 remained active at the 22:24 Europe/Rome check. No GPU run, GPU lock,
+model payload read, antivirus change or production binary modification occurred. The initial
+split build failed on callback aliases after moving segment state out of Program::Impl; the
+qualified retry fixes those aliases. Build evidence: phase4-split-prefetch-build-20261026-2229.log;
+the six selected CPU suites pass in 0.48 s. Split/prefill execution is not GPU-qualified.
 # DeepSeek-V4.1 branch port
 
 This is the active migration map for the isolated `deepseek` branch, not a claim that

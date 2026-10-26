@@ -1,191 +1,190 @@
 # Original-GGUF FP32 projection candidate (phase 4)
 
-Status after MAIN integration (2026-10-26 evening): **compiled and linked,
-not GPU-tested, qualified or performance-measured**. The worker added files below the two
-`gguf_decode_fast` directories. It changes no shared dispatch, CMake, Program,
-residency, Qwen code or binaries. MAIN owns integration and opt-in policy.
-No build, GPU call, benchmark or model-payload read was performed during authoring.
+MAIN integration checkpoint, October 26, 2026: all seven format candidates compile and link;
+--host-only passes without CUDA initialization. This checks wire/oracle fixtures only, not GPU
+execution or performance. Full build/CPU evidence is in
+phase4-split-prefetch-build-20261026-2229.log outside the repository. Public dispatch remains unchanged.
 
-MAIN registered the kernel archive and test in tests.cmake and built them with
-six BelowNormal jobs. The archive is linked ONLY into the test, not infernix_ops
-or product dispatch. Production Qwen is still active, so no test execution or
-payload read is authorized yet. The CMake snippet below is a prospective product
-integration example, not a statement that its infernix_ops dependency is enabled.
+The original four 2.00 bpw GGUF headers (5,315,776 bytes total, no tensor payload reads) confirm
+120 routed banks: 60 IQ1_M, 42 IQ2_XXS, 18 IQ2_XS. The 120 shared banks are Q5_K.
+IQ2_S, IQ3_XXS and MXFP4 support is additional coverage, not a claim they occur in routed banks.
 
-## Scope and arithmetic
 
-`src/ops/gguf_decode_fast/projection.h` is a private implementation API for the
-existing `projection_fp32` Weight contract, not a second model runtime or new Op.
-`try_gguf_projection_fp32(input, weight, output, stream)` supports original
-IQ2_XS/IQ3_XXS embedded-scale blocks, BF16 contiguous `[K,T]` and FP32 contiguous
-`[N,T]`, all positive N/T, and positive K divisible by 256. Other formats return
-false before validation or CUDA use; invalid views of supported formats throw.
-Weight bytes remain unchanged, including original FP16 scales. There is no q8_1
-activation conversion, BF16 weight rounding, hidden allocation or workspace.
+## Current status — seven-format extension, 2026-10-26
 
-The CUDA implementation decodes into registers and multiplies immediately. Four
-rows share a CTA; each row retains the old 64-lane association. Per-block shared
-decoded arrays, format switches and two per-block CTA barriers are removed. A
-final two-warp reduction retains the old association. Grid-stride job indexing is
-64-bit; row and column tails do not access missing operands. No SM-count query,
-cross-CTA partials, atomics or persistent state affect results.
+**Source-only, test-only candidate; this extension has not been built or run on
+CUDA. No GPU qualification or performance claim.** The earlier two-format
+IQ2_XS/IQ3_XXS README recorded MAIN's successful archive/test compile and link
+(six BelowNormal jobs), but no GPU execution. That historical build does not
+validate the modified source. MAIN owns tests.cmake, builds and public dispatch;
+none is changed by this contribution. The existing archive remains linked only
+into the test, not product dispatch. No Program, residency, Qwen path, binary,
+model payload, GPU tool, production process, branch or remote was touched.
+Production Qwen PID31504 must not be interfered with.
 
-The old GPU implementation is **FP32, not FP64**:
-`src/ops/linear/gguf/gguf_dispatch.cu`, `linear_kernel`, widens BF16, decodes into
-`shared float decoded[256]` and accumulates FP32. Its IQ scalar decoders are in
-`src/ops/linear/gguf/blocks_cuda.cuh`. Its owning manifest explicitly sets
-`--fmad=false --ftz=false`. CPU `gguf_projection_avx2.cpp` calls scalar
-`blocks_cpu.cpp` decoding, then FP32 AVX2 FMA. These are source observations, not
-performance measurements; the new candidate targets the GPU route only.
+The artifact inventory supplied for this task is **60 IQ1_M (ggml 29), 42
+IQ2_XXS (16), 18 IQ2_XS (17) routed-expert bank roles, plus 120 shared Q5_K
+roles**. These are bank-role counts, not expert counts or byte totals. The
+inventory was supplied by the caller from gguf_storage.json; this worker did
+not open that resource or any model payload. IQ1_M is real and is retained,
+not removed to fit the earlier mistaken expectation. Internal QType enum
+values are not GGML wire type IDs.
 
-The candidate uses explicit RN FP32 multiply and add intrinsics, **not FMA**,
-with the same lane progression and reduction as the current GPU implementation.
-Compile without fast math/FTZ. Every column must be bitwise independent of T,
-column position, device SM count and graph/eager execution. Bitwise agreement with
-the old GPU route is an extra regression requirement, not a numerical oracle.
+| Candidate format | Values/block | Original bytes/block | Intended coverage |
+|---|---:|---:|---|
+| IQ1_M | 256 | 56 | All actual routed-expert formats |
+| IQ2_XXS | 256 | 66 | All actual routed-expert formats |
+| IQ2_XS | 256 | 74 | All actual routed-expert formats |
+| Q5_K | 256 | 176 | Actual shared experts |
+| IQ2_S | 256 | 82 | Additional requested format |
+| IQ3_XXS | 256 | 98 | Retained requested format |
+| MXFP4 | 32 | 17 | Additional requested format, including odd block strides |
 
-The independent oracle reads little-endian wire fields itself and shares only
-the canonical fixed GGML codebook constants, not production decoders or dot
-products. It widens represented BF16 exactly and evaluates the complete FP64 dot
-over represented FP32 weights. Every output of the candidate, old GPU baseline
-and public projection is checked independently:
+These are implemented candidate paths, not qualified formats. BF16, FP32,
+Q8_0, IQ1_S, IQ4_NL and native packed types are declined before operand
+inspection. Their existing public routes are unaffected by this test-only work.
 
-```
-abs(actual - dot64) <= sum(abs(w_hat * x_bf16)) * K * 2^-24
-```
+## Boundary and arithmetic
 
-This is the existing `projection_fp32` normal-range tolerance, not a looser
-candidate-specific threshold. Explicit gradual-underflow probes additionally
-allow `(K+1)*2^-150` (the same allowance used by native FP32 projection tests).
-Nonfinite inputs/scales/products/accumulations are outside this finite-domain
-qualification; nonfinite results fail. Zero bounds demand exact numerical zero.
-No relative-only tolerance or reference rounding is used. Original byte extents
-are never sanitized to make them pass.
+The private boundary is
 
-MXFP4 is intentionally not included: its 17-byte blocks and 32-value arithmetic
-need a separate mapping/qualification. This candidate is SIMT GEMV-oriented;
-although it preserves all T semantics, it is not an optimized prefill GEMM.
-Small-N occupancy and high-T weight reuse remain measurement questions. No speed
-claim, Qwen runtime parity claim, or whole-Engine improvement is established.
+detail::try_gguf_projection_fp32(input, weight, output, stream).
 
-MAIN's workload clarification: the 2.00 bpw experts are predominantly IQ1_M,
-IQ2_XXS and IQ2_XS; IQ3_XXS/MXFP4 primarily serve non-expert projections. This
-contribution therefore accelerates only the IQ2_XS portion of those expert
-formats. IQ1_M/IQ2_XXS fast paths and Tensor Core GEMM remain higher-priority
-follow-ups before evaluating the end-to-end benchmark goals. They are not
-implemented or claimed by this turn.
+It consumes original contiguous GgufBlocks, BF16 x[K,T], FP32 out[N,T], positive
+N/K/T and whole format blocks. Every positive T is accepted, including decode
+and DSpark verification widths 1..6. x/out require 16-byte alignment; qdata
+requires 2 bytes (4 for Q5_K), containment in payload and disjoint active ranges.
+Supported malformed views throw before launch; unsupported formats return false.
+There is no allocation, workspace, synchronization, activation quantization,
+weight requantization, repacking or mutable state. Streams and CUDA Graphs are
+retained. This is SIMT GEMV, not an optimized prefill GEMM or a complete expert
+MLP/DSpark integration.
 
-## Integration by MAIN (not applied here)
+Four rows share a CTA. Each row preserves the canonical GPU linear_dispatch
+64-thread input visitation, per-lane progression and two-warp reduction.
+For 256-value blocks, each lane visits lane, lane+64, lane+128, lane+192.
+For MXFP4, only lanes 0..31 accumulate one value per 32-value block; upper lanes
+remain zero. Grouping MXFP4 into 256-value chunks would change association and
+is deliberately not done. Grid-stride jobs are 64-bit; tail rows still reach
+all CTA barriers. No atomics, SM-count queries or cross-CTA partials are used.
 
-Keep the current public dispatch unchanged and call the private API only from
-the explicitly authorized opt-in integration. A false return leaves the existing
-projection available; do not swallow validation/launch exceptions as fallbacks.
-Until integration, the suite invokes the candidate directly and the public entry
-as a baseline. Public correctness alone does not prove public route reachability.
-After a future production selection, requalify through its actual public route.
+IQ1_M reconstructs the FP16 scale from the high nibbles of its final four
+16-bit scale words, retains all sixteen local scale groups and each octet's
++/-1/8 shift, and uses the existing compressed GPU codebook. Q5_K reconstructs
+both six-bit scale/minimum fields and its high code plane; the multiply and
+minimum subtraction are separate RN operations. IQ2_XXS retains packed parity
+signs and local scales; IQ2_S uses all eight explicit sign bits. MXFP4 preserves
+the canonical exponent arithmetic, including exponents 0, 1 and 255.
 
-The following are proposed snippets for MAIN's existing manifests, **not new
-CMake files** and not commands executed by this contribution:
+Decode, products and accumulation use FP32 with explicit round-to-nearest
+multiply/add/subtract intrinsics, never BF16 weight narrowing or FMA. MAIN's
+existing candidate manifest sets --fmad=false and --ftz=false; do not enable
+fast math or flush-to-zero. The scalar GPU baseline is in
+src/ops/linear/gguf/{gguf_dispatch.cu,blocks_cuda.cuh}; its reduction and
+non-FMA policy are the bitwise regression target, not a mathematical oracle.
+The CPU projection's AVX2 FMA dot is not the GPU accumulation baseline.
 
-```cmake
-add_library(infernix_gguf_decode_fast STATIC
-  "${PROJECT_SOURCE_DIR}/src/ops/gguf_decode_fast/projection.cu")
-infernix_internal_includes(infernix_gguf_decode_fast)
-infernix_cuda_non_rdc_archive(infernix_gguf_decode_fast)
-target_include_directories(infernix_gguf_decode_fast PRIVATE
-  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
-target_compile_options(infernix_gguf_decode_fast PRIVATE
-  $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>
-  $<$<COMPILE_LANGUAGE:CUDA>:--ftz=false>)
-target_link_libraries(infernix_gguf_decode_fast PRIVATE
-  infernix_core infernix_cuda_runtime)
-target_link_libraries(infernix_ops PRIVATE infernix_gguf_decode_fast)
+## Independent oracle and tests
 
-infernix_add_op_test(infernix_gguf_decode_fast_test
-  SOURCES "${PROJECT_SOURCE_DIR}/tests/ops/gguf_decode_fast/test_projection.cpp"
-  LIBRARIES infernix_ops infernix_gguf_decode_fast)
-target_include_directories(infernix_gguf_decode_fast_test PRIVATE
-  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
-if(MSVC)
-  target_compile_options(infernix_gguf_decode_fast_test PRIVATE /fp:strict)
-endif()
-set_tests_properties(infernix_gguf_decode_fast_test PROPERTIES
-  LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
-```
+oracle.h reads little-endian wire fields directly. It shares fixed GGML
+codebooks, not production decoding or dot functions. IQ1_M uses the separate
+signed-byte CPU codebook, not compressed GPU words; MXFP4 uses a mathematical
+power of two and explicit FP4 levels. Decoding is evaluated in FP64 then rounded
+to the represented FP32 weight; the complete dot widens BF16 exactly to FP64.
+The original bound is retained:
 
-Use the already configured CUDA 13 / C++20 toolchain. The fixed GGML tables are
-included from their existing source, not copied; their license remains at
-`third_party/ggml-quants/LICENSE` (read before implementation).
+    abs(actual - dot64) <= sum(abs(w_hat * x_bf16)) * K * 2^-24
 
-Only after explicit permission that the machine is free: reconfigure MAIN's
-build with its existing options, then below-normal priority and at most 8 jobs:
+Gradual-underflow cases additionally allow (K+1)*2^-150. This allowance applies
+to explicit underflow cases and MXFP4, whose small exponents can create
+subnormal products even with ordinary activations. Zero bounds require zero.
+Finite input, represented weight, product and accumulation domains are assumed;
+nonfinite results fail. MXFP4 exponent/code combinations overflowing FP32 are
+explicitly rejected by the oracle, not clipped or silently sanitized. Arbitrary
+original-byte fixtures can therefore fail the finite-domain gate. The GPU
+candidate does not scan payloads on the host to reject such values.
 
-```powershell
-cmake --build build-windows --target infernix_gguf_decode_fast_test -j 8
-```
+The test's --host-only branch returns before any CUDA call, device probe,
+original-file read or GPU allocation. It checks:
 
-Before **each** GPU invocation, MAIN must acquire `C:\AI\infernix\gpu.lock`, write
-its owner, and satisfy all contract process/VRAM/game/power-plan gates. In
-particular do not run beside production Qwen PID31504. Do not kill it. Execute
-the produced test executable from its actual build output directory, one GPU at
-a time (use `$exe` for its verified path):
+- Wire sweeps for all seven formats against independent decoding and the
+  existing CPU scalar decode (an additional bitwise regression, not the oracle).
+- IQ1_M split-scale edges, all eight local scale codes (odd multipliers 1..15),
+  both shift signs and all columns; packed IQ sign parity for all 128 indices.
+- Q5_K all six-bit scale/minimum values across all eight groups and high planes.
+- MXFP4 all 256 exponents and 16 nibbles, including finite-domain rejections.
+- FP64 one-hot dot/extent indexing at T=1..6 across both sides of block boundaries.
 
-```powershell
-$env:CUDA_DEVICE_ORDER = 'PCI_BUS_ID'
-$env:INFERNIX_NUMERICS_SMS = '70'
-& $exe --device 0 --dump "$PWD\gguf-fast-gpu0.f32"
-& $exe --device 1 --dump "$PWD\gguf-fast-gpu1.f32"
-Get-FileHash .\gguf-fast-gpu0.f32, .\gguf-fast-gpu1.f32 -Algorithm SHA256
-```
+After MAIN rebuilds, an authorized CPU-only check is:
 
-Each dump destination must be new. Dumps contain every initial candidate output
-in deterministic case order. Compare their complete bytes/hashes; the test also
-checks every output against FP64 and the old/public GPU routes on each device.
-No lock is acquired automatically by the executable. Release only your verified
-lock ownership after each run, as required by the workspace contract.
+    & $exe --host-only
 
-## Cases and original bytes
+That compiled test was **not run during this extension**. Lightweight JavaScript
+source-derived arithmetic checks did run on the CPU: 99,072 assertions passed
+covering all 2,048 IQ1 CPU/GPU codebook entries and eight components, all parity
+signs, all 65,536 reconstructed scale bit patterns, all MXFP4 exponents,
+32/256-value lane visitation and sampled Q5_K column mapping. This checks the
+reviewed formulas/tables, not C++ compilation, CUDA execution or performance.
 
-The default suite does not open any model file. It covers both formats, small
-and ragged N, K=256/512/768/1280/2304/5120/16384, T=1/2/3/17/256, scale/sign/grid
-sweeps (including FP16 zeros/subnormals/max finite), basis vectors, cancellation,
-signed zeros, BF16/subnormal FP32 products, `[2304,5120]` and `[5120,2304]`, and a
-262145-row case forcing the capped-grid stride. Every column is also checked as
-an individual call. Graph cases replay three times, change the input between
-replays, and check candidate and public outputs with the complete FP64 oracle.
-Device input/weight bytes and input/output guards must remain unchanged.
-Invalid payload, alignment, layout, shape, dtype and alias views are rejected.
+The future GPU suite covers all seven formats, T=1/2/3/4/5/6/17/256, ragged N,
+K=256/512/768/1280/2304/5120/16384, basis/cancellation/signed-zero/underflow
+inputs, scale/sign/codebook sweeps, both [2304,5120] and [5120,2304], and a
+262145-row capped-grid-stride case. IQ1_M/IQ2_S add 2048/1024-row codebook
+sweeps. MXFP4 also covers K=32/96/288 at every T=1..6, including graph replay.
+Each output is independently checked against FP64 and bitwise against canonical
+GPU and public projection. Every column is also checked alone. Graphs replay
+three times with changed activations; input/weight bytes and guards must remain
+unchanged. Invalid payload/alignment/layout/shape/dtype/alias cases are retained.
+This expanded suite costs more verification time than the historical two-format
+suite; its existing timeout and runtime have not been measured here.
 
-MAIN can supply a **verified absolute byte offset of actual tensor/expert data**
-in an explicitly selected original shard. The test reads exactly
-`N*(K/256)*74` or `N*(K/256)*98` bytes, capped at 64 MiB, read-only, without
-repacking or dequantizing the file in advance. It does not guess names, locate
-tensor metadata, walk directories, or prove that a supplied offset has the
-declared type/shape. MAIN must resolve that metadata from the existing GGUF
-index. No stored tensor source has been read during this task.
+## Deferred execution — MAIN only
 
-```powershell
-& $exe --device 0 --original IQ2_XS $shard $absoluteByteOffset 2304 5120 3
-& $exe --device 1 --original IQ3_XXS $shard $absoluteByteOffset $N $K 3
-```
+No builds or GPU invocations are authorized by this contribution. MAIN owns
+build/test registration and opt-in/public selection. Leave production dispatch
+unchanged until explicitly authorized and qualified through the real route.
+Public correctness in this suite alone does not prove candidate reachability.
 
-Use separate verified extents for each type, both GPUs, and representative real
-projection shapes. Passing only synthetic cases is not originalbytes evidence.
-An original-mode run performs the same FP64/baseline/public/column/graph/guard
-checks over the exact supplied bytes; graph input changes do not alter weights.
+Before every future GPU invocation, acquire C:/AI/infernix/gpu.lock, write your
+owner.txt, satisfy all workspace process/VRAM/game/power-plan gates, and release
+only your own verified lock afterward. Never run beside production Qwen or kill
+it. Use the verified executable path, explicit device, and one GPU at a time:
 
-`--benchmark` is opt-in and follows conformance for each measured case:
+    $env:CUDA_DEVICE_ORDER = 'PCI_BUS_ID'
+    $env:INFERNIX_NUMERICS_SMS = '70'
+    & $exe --device 0 --dump "$PWD/gguf-fast-gpu0.f32"
+    & $exe --device 1 --dump "$PWD/gguf-fast-gpu1.f32"
+    Get-FileHash ./gguf-fast-gpu0.f32, ./gguf-fast-gpu1.f32 -Algorithm SHA256
 
-```powershell
-& $exe --device 0 --benchmark
-& $exe --device 1 --original IQ2_XS $shard $absoluteByteOffset 2304 5120 1 --benchmark
-```
+Dump destinations must be new. Compare complete outputs across devices, not just
+summary errors. The executable does not acquire the external lock itself.
 
-This temporary candidate comparison uses the old `gguf::linear_dispatch` and the
-private candidate with identical operands, stream and warm/reused device data:
-8 paired warmups, 7 alternating-order samples, 64 eager launches per sample,
-CUDA-event times per call. It reports median/min/max for both and
-candidate/baseline ratios at each case; include slowdowns, not just winners.
-It is not cold-weight bandwidth, graph latency, public opt-in-route timing or
-Engine throughput. MAIN must measure the eventual integrated route separately
-before any production performance/qualification claim.
+--original FORMAT FILE BYTE_OFFSET N K T accepts every format in the table.
+MAIN must supply a verified absolute data offset and type/shape from the index;
+the test never guesses a shard or reads metadata. It reads exactly
+N*(K/block_elements)*block_bytes, read-only, capped at 64 MiB, with separately
+bounded activation/output extents. Whole-block K is required (32 for MXFP4,
+otherwise 256). Graph/column/oracle/baseline/byte-preservation checks still apply.
+Do not confuse supplied synthetic bytes with real original-payload evidence.
+Examples for future individually authorized runs:
+
+    & $exe --device 0 --original IQ1_M $shard $absoluteByteOffset 2304 5120 6
+    & $exe --device 1 --original IQ2_XXS $shard $absoluteByteOffset $N $K 6
+    & $exe --device 0 --original Q5_K $shard $absoluteByteOffset $N $K 1
+
+--benchmark is opt-in, after conformance: identical warm/reused weights, inputs
+and stream for old GPU and candidate; 8 paired warmups, 7 alternating-order
+samples, 64 eager launches/sample, CUDA-event median/min/max and ratios. Report
+slowdowns and outliers as well as gains. This is not cold-weight bandwidth,
+graph latency, opt-in public-route timing or whole-Engine throughput.
+
+## Remaining risks and evidence gates
+
+- Compilation and linked host tests are unverified for this extension.
+- Canonical GPU bit association, signed zeros, subnormals, graph replay, tails
+  and cross-device identity are encoded requirements, not measured successes.
+- Real original-byte and public integrated expert/DSpark routes remain untested.
+- Larger source/instantiation count and four-row CTA register pressure may cost
+  compile time, occupancy or latency; small-N/high-T reuse remains unmeasured.
+- No speed, acceptance-rate, end-to-end quality or Qwen parity claim is made.
+  Fixed GGML tables retain their existing third_party/ggml-quants/LICENSE.

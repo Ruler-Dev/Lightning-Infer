@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -17,6 +18,10 @@
 #include "ggml-common.h"
 
 namespace infernix::test::gguf_fast {
+
+inline constexpr std::array formats = {
+    QType::GGUF_IQ1_M, QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS,
+    QType::GGUF_IQ2_S, QType::GGUF_IQ3_XXS, QType::GGUF_MXFP4, QType::GGUF_Q5_K};
 
 inline void require(bool condition, const char* message) {
     if (!condition) { throw std::runtime_error(message); }
@@ -58,9 +63,54 @@ inline double bf16_value(std::uint16_t bits) {
 }
 
 inline float represented_weight(QType format, std::span<const std::byte> block, int column) {
+    const auto shape = gguf_block_shape(format);
+    require(shape.bytes && block.size() == shape.bytes && column >= 0 &&
+                unsigned(column) < shape.elements, "incorrect oracle block extent/index");
     const int subgroup = column / 32;
     const int octet = (column / 8) % 4;
     const int component = column % 8;
+    if (format == QType::GGUF_IQ1_M) {
+        unsigned scale_bits = 0;
+        for (int part = 0; part < 4; ++part) {
+            scale_bits |= ((word(block, 48 + 2 * part) >> 12) & 15) << (4 * part);
+        }
+        const unsigned local = (word(block, 48 + 2 * (column / 64)) >>
+                                (3 * ((column / 16) % 4))) & 7;
+        const unsigned nibble = (byte(block, 32 + column / 16) >>
+                                 (4 * ((column / 8) % 2))) & 15;
+        const unsigned index = byte(block, column / 8) + 256 * (nibble & 7);
+        const unsigned packed_code = unsigned((iq1s_grid[index] >> (8 * component)) & 255);
+        const int code = packed_code < 128 ? int(packed_code) : int(packed_code) - 256;
+        const double shifted = double(code) + (nibble & 8 ? -0.125 : 0.125);
+        return static_cast<float>(half_value(scale_bits) * (2 * local + 1) * shifted);
+    }
+    if (format == QType::GGUF_Q5_K) {
+        unsigned scale;
+        unsigned minimum;
+        if (subgroup < 4) {
+            scale = byte(block, 4 + subgroup) & 63;
+            minimum = byte(block, 8 + subgroup) & 63;
+        } else {
+            scale = (byte(block, 8 + subgroup) & 15) +
+                    16 * (byte(block, subgroup) >> 6);
+            minimum = (byte(block, 8 + subgroup) >> 4) +
+                      16 * (byte(block, 4 + subgroup) >> 6);
+        }
+        const unsigned low = (byte(block, 48 + (column / 64) * 32 + column % 32) >>
+                              (4 * (subgroup % 2))) & 15;
+        const unsigned high = (byte(block, 16 + column % 32) >> subgroup) & 1;
+        return static_cast<float>(half_value(word(block, 0)) * scale * (low + 16 * high) -
+                                  half_value(word(block, 2)) * minimum);
+    }
+    if (format == QType::GGUF_MXFP4) {
+        constexpr std::array<int, 16> codes = {
+            0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+        const unsigned index = (byte(block, 1 + column % 16) >> (4 * (column / 16))) & 15;
+        const double decoded = std::ldexp(double(codes[index]), int(byte(block, 0)) - 128);
+        require(std::abs(decoded) <= double(std::numeric_limits<float>::max()),
+                "MXFP4 represented weight overflows FP32; outside the finite test domain");
+        return static_cast<float>(decoded);
+    }
     unsigned magnitude;
     unsigned signs;
     double factor;
@@ -70,6 +120,18 @@ inline float represented_weight(QType format, std::span<const std::byte> block, 
         magnitude = unsigned((grid >> (8 * component)) & 255);
         signs = ksigns_iq2xs[packed >> 9];
         factor = (double((byte(block, 66 + subgroup) >> (4 * (octet / 2))) & 15) + 0.5) / 4;
+    } else if (format == QType::GGUF_IQ2_XXS) {
+        const unsigned metadata = dword(block, 6 + 8 * subgroup);
+        const unsigned index = byte(block, 2 + 8 * subgroup + octet);
+        magnitude = unsigned((iq2xxs_grid[index] >> (8 * component)) & 255);
+        signs = ksigns_iq2xs[(metadata >> (7 * octet)) & 127];
+        factor = (double(metadata >> 28) + 0.5) / 4;
+    } else if (format == QType::GGUF_IQ2_S) {
+        const unsigned index = byte(block, 2 + column / 8) +
+                               256 * ((byte(block, 66 + subgroup) >> (2 * octet)) & 3);
+        magnitude = unsigned((iq2s_grid[index] >> (8 * component)) & 255);
+        signs = byte(block, 34 + column / 8);
+        factor = (double((byte(block, 74 + subgroup) >> (4 * (octet / 2))) & 15) + 0.5) / 4;
     } else {
         require(format == QType::GGUF_IQ3_XXS, "unsupported independent oracle format");
         const unsigned metadata = dword(block, 66 + 4 * subgroup);
@@ -90,15 +152,19 @@ struct Dot {
 inline std::vector<Dot> projection_oracle(QType format, std::span<const std::byte> encoded,
                                          int rows, int columns,
                                          std::span<const std::uint16_t> input, int tokens) {
-    const auto block_bytes = gguf_block_shape(format).bytes;
-    require(encoded.size() == std::size_t(rows) * (columns / 256) * block_bytes &&
+    const auto shape = gguf_block_shape(format);
+    const auto block_bytes = shape.bytes;
+    require(rows > 0 && columns > 0 && tokens > 0 && shape.elements &&
+                columns % shape.elements == 0, "incorrect oracle matrix shape");
+    require(encoded.size() == std::size_t(rows) * (columns / shape.elements) * block_bytes &&
                 input.size() == std::size_t(columns) * tokens, "incorrect oracle extent");
     std::vector<Dot> result(std::size_t(rows) * tokens);
     for (int row = 0; row < rows; ++row) {
         for (int column = 0; column < columns; ++column) {
-            const auto block_index = std::size_t(row) * (columns / 256) + column / 256;
+            const auto block_index = std::size_t(row) * (columns / shape.elements) + column / shape.elements;
             const double decoded = represented_weight(
-                format, encoded.subspan(block_index * block_bytes, block_bytes), column % 256);
+                format, encoded.subspan(block_index * block_bytes, block_bytes), column % shape.elements);
+            require(std::isfinite(decoded), "nonfinite represented weight is outside the test domain");
             for (int token = 0; token < tokens; ++token) {
                 const double product = decoded * bf16_value(input[std::size_t(token) * columns + column]);
                 auto& dot = result[std::size_t(token) * rows + row];

@@ -20,38 +20,99 @@ namespace {
 constexpr int kRowsPerCta = 4;
 constexpr int kThreadsPerRow = 64;
 
-template <QType Format>
-__device__ __forceinline__ float decode_value(const unsigned char* source, float delta,
-                                              int group, int octet, int component) {
-    unsigned sign_index;
-    unsigned local_scale;
-    unsigned magnitude;
-    if constexpr (Format == QType::GGUF_IQ2_XS) {
-        const auto* block = reinterpret_cast<const block_iq2_xs*>(source);
-        const unsigned packed = block->qs[4 * group + octet];
-        const auto grid = iq2xs_grid[packed & 511U];
-        magnitude = static_cast<unsigned>((grid >> (8 * component)) & 255U);
-        sign_index = packed >> 9;
-        local_scale = (block->scales[group] >> (4 * (octet / 2))) & 15U;
-    } else {
-        const auto* block = reinterpret_cast<const block_iq3_xxs*>(source);
-        const auto* words = reinterpret_cast<const std::uint16_t*>(block->qs + 64);
-        const unsigned packed = unsigned(words[2 * group]) | (unsigned(words[2 * group + 1]) << 16);
-        const auto grid = iq3xxs_grid[block->qs[8 * group + 2 * octet + component / 4]];
-        magnitude = (grid >> (8 * (component % 4))) & 255U;
-        sign_index = (packed >> (7 * octet)) & 127U;
-        local_scale = packed >> 28;
-    }
-    const unsigned signs = sign_index | ((__popc(sign_index) & 1U) << 7);
-    const float signed_code = static_cast<float>((signs & (1U << component))
-                                                     ? -static_cast<int>(magnitude)
-                                                     : static_cast<int>(magnitude));
-    const float scaled = __fmul_rn(delta, 0.5F + static_cast<float>(local_scale));
-    const float scale = __fmul_rn(scaled, Format == QType::GGUF_IQ2_XS ? 0.25F : 0.5F);
-    return __fmul_rn(scale, signed_code);
+__device__ __forceinline__ unsigned wire_word(const unsigned char* source) {
+    return unsigned(source[0]) | (unsigned(source[1]) << 8);
+}
+
+__device__ __forceinline__ float half_value(unsigned bits) {
+    return __half2float(__ushort_as_half(static_cast<unsigned short>(bits)));
 }
 
 template <QType Format>
+__device__ __forceinline__ float decode_value(const unsigned char* source, int column) {
+    const int group = column / 32;
+    const int octet = (column / 8) % 4;
+    const int component = column % 8;
+    if constexpr (Format == QType::GGUF_IQ1_M) {
+        const unsigned scale_bits = (wire_word(source + 48) >> 12) |
+                                   ((wire_word(source + 50) >> 8) & 0xF0U) |
+                                   ((wire_word(source + 52) >> 4) & 0xF00U) |
+                                   (wire_word(source + 54) & 0xF000U);
+        const int subblock = column / 16;
+        const unsigned local = (wire_word(source + 48 + 2 * (subblock / 4)) >>
+                                (3 * (subblock % 4))) & 7U;
+        const unsigned high = (source[32 + column / 16] >> (4 * ((column / 8) % 2))) & 15U;
+        const unsigned grid = iq1s_grid_gpu[source[column / 8] | ((high & 7U) << 8)];
+        const int code = int((grid >> (8 * (component % 4) + 4 * (component / 4))) & 15U) - 1;
+        const float scale = __fmul_rn(half_value(scale_bits), float(2 * local + 1));
+        const float shifted = __fadd_rn(float(code), high & 8U ? -0.125F : 0.125F);
+        return __fmul_rn(scale, shifted);
+    } else if constexpr (Format == QType::GGUF_Q5_K) {
+        const int subgroup = column / 32;
+        const auto* scales = source + 4;
+        const unsigned scale = subgroup < 4 ? scales[subgroup] & 63U :
+            (scales[subgroup + 4] & 15U) | ((scales[subgroup - 4] >> 6) << 4);
+        const unsigned minimum = subgroup < 4 ? scales[subgroup + 4] & 63U :
+            (scales[subgroup + 4] >> 4) | ((scales[subgroup] >> 6) << 4);
+        const unsigned packed = source[48 + 32 * (column / 64) + column % 32];
+        const unsigned code = ((packed >> (4 * (subgroup % 2))) & 15U) |
+                              (((source[16 + column % 32] >> subgroup) & 1U) << 4);
+        const float scaled = __fmul_rn(half_value(wire_word(source)), float(scale));
+        const float bias = __fmul_rn(half_value(wire_word(source + 2)), float(minimum));
+        return __fsub_rn(__fmul_rn(scaled, float(code)), bias);
+    } else if constexpr (Format == QType::GGUF_MXFP4) {
+        const unsigned exponent = source[0];
+        const unsigned bits = exponent < 2 ? 0x00200000U << exponent : (exponent - 1) << 23;
+        const unsigned code = (source[1 + column % 16] >> (4 * (column / 16))) & 15U;
+        return __fmul_rn(__uint_as_float(bits), float(kvalues_mxfp4[code]));
+    } else {
+        unsigned sign_index;
+        unsigned local_scale;
+        unsigned magnitude;
+        unsigned signs;
+        if constexpr (Format == QType::GGUF_IQ2_XS) {
+            const auto* block = reinterpret_cast<const block_iq2_xs*>(source);
+            const unsigned packed = block->qs[4 * group + octet];
+            const auto grid = iq2xs_grid[packed & 511U];
+            magnitude = static_cast<unsigned>((grid >> (8 * component)) & 255U);
+            sign_index = packed >> 9;
+            local_scale = (block->scales[group] >> (4 * (octet / 2))) & 15U;
+        } else if constexpr (Format == QType::GGUF_IQ2_XXS) {
+            const auto* codes = source + 2 + 8 * group;
+            const unsigned packed = wire_word(codes + 4) | (wire_word(codes + 6) << 16);
+            const auto grid = iq2xxs_grid[codes[octet]];
+            magnitude = static_cast<unsigned>((grid >> (8 * component)) & 255U);
+            sign_index = (packed >> (7 * octet)) & 127U;
+            local_scale = packed >> 28;
+        } else if constexpr (Format == QType::GGUF_IQ2_S) {
+            const unsigned index = source[2 + column / 8] |
+                                   (((source[66 + group] >> (2 * octet)) & 3U) << 8);
+            const auto grid = iq2s_grid[index];
+            magnitude = static_cast<unsigned>((grid >> (8 * component)) & 255U);
+            signs = source[34 + column / 8];
+            local_scale = (source[74 + group] >> (4 * (octet / 2))) & 15U;
+        } else {
+            const auto* block = reinterpret_cast<const block_iq3_xxs*>(source);
+            const auto* words = reinterpret_cast<const std::uint16_t*>(block->qs + 64);
+            const unsigned packed = unsigned(words[2 * group]) | (unsigned(words[2 * group + 1]) << 16);
+            const auto grid = iq3xxs_grid[block->qs[8 * group + 2 * octet + component / 4]];
+            magnitude = (grid >> (8 * (component % 4))) & 255U;
+            sign_index = (packed >> (7 * octet)) & 127U;
+            local_scale = packed >> 28;
+        }
+        if constexpr (Format != QType::GGUF_IQ2_S) {
+            signs = sign_index | ((__popc(sign_index) & 1U) << 7);
+        }
+        const float signed_code = static_cast<float>((signs & (1U << component))
+                                                         ? -static_cast<int>(magnitude)
+                                                         : static_cast<int>(magnitude));
+        const float scaled = __fmul_rn(half_value(wire_word(source)), 0.5F + float(local_scale));
+        const float scale = __fmul_rn(scaled, Format == QType::GGUF_IQ3_XXS ? 0.5F : 0.25F);
+        return __fmul_rn(scale, signed_code);
+    }
+}
+
+template <QType Format, int BlockElements, int BlockBytes>
 __global__ void projection_kernel(const unsigned char* encoded, const __nv_bfloat16* input,
                                    float* output, int rows, int columns, std::int64_t jobs) {
     __shared__ float upper_warp[kRowsPerCta];
@@ -59,10 +120,9 @@ __global__ void projection_kernel(const unsigned char* encoded, const __nv_bfloa
     const int thread_in_row = threadIdx.x % kThreadsPerRow;
     const int lane = thread_in_row % 32;
     const int warp = thread_in_row / 32;
-    const int octet = lane / 8;
-    const int component = lane % 8;
-    constexpr int block_bytes = Format == QType::GGUF_IQ2_XS ? 74 : 98;
-    const std::size_t row_bytes = std::size_t(columns / 256) * block_bytes;
+    constexpr int block_bytes = BlockBytes;
+    constexpr int block_elements = BlockElements;
+    const std::size_t row_bytes = std::size_t(columns / block_elements) * block_bytes;
     const std::int64_t stride = std::int64_t(gridDim.x) * kRowsPerCta;
     for (std::int64_t base = std::int64_t(blockIdx.x) * kRowsPerCta; base < jobs;
          base += stride) {
@@ -71,15 +131,11 @@ __global__ void projection_kernel(const unsigned char* encoded, const __nv_bfloa
         if (job < jobs) {
             const auto* source = encoded + std::size_t(job % rows) * row_bytes;
             const auto* activation = input + std::size_t(job / rows) * columns;
-            for (int start = 0; start < columns; start += 256, source += block_bytes) {
-                const float delta = __half2float(__ushort_as_half(
-                    *reinterpret_cast<const std::uint16_t*>(source)));
+            for (int start = 0; start < columns; start += block_elements, source += block_bytes) {
 #pragma unroll
-                for (int quarter = 0; quarter < 4; ++quarter) {
-                    const int group = warp + 2 * quarter;
-                    const float decoded = decode_value<Format>(source, delta, group, octet, component);
-                    const float value = __bfloat162float(
-                        activation[start + thread_in_row + 64 * quarter]);
+                for (int column = thread_in_row; column < block_elements; column += 64) {
+                    const float decoded = decode_value<Format>(source, column);
+                    const float value = __bfloat162float(activation[start + column]);
                     sum = __fadd_rn(sum, __fmul_rn(decoded, value));
                 }
             }
@@ -120,7 +176,8 @@ bool disjoint(Range first, Range second) {
 }
 
 void validate(const Tensor& input, const Weight& weight, const Tensor& output) {
-    require(weight.n > 0 && weight.k > 0 && weight.k % 256 == 0,
+    const auto block = gguf_block_shape(weight.qtype);
+    require(weight.n > 0 && weight.k > 0 && weight.k % block.elements == 0,
             "positive N and whole-block K required");
     require(weight.layout == QuantLayout::GgufBlocks && !weight.scales && !weight.qhigh,
             "original contiguous embedded-scale GGUF blocks required");
@@ -133,10 +190,10 @@ void validate(const Tensor& input, const Weight& weight, const Tensor& output) {
             "contiguous input [K,T] and output [N,T] required");
     require(reinterpret_cast<std::uintptr_t>(input.data) % 16 == 0 &&
                 reinterpret_cast<std::uintptr_t>(output.data) % 16 == 0 &&
-                reinterpret_cast<std::uintptr_t>(weight.qdata) % 2 == 0,
+                reinterpret_cast<std::uintptr_t>(weight.qdata) %
+                    (weight.qtype == QType::GGUF_Q5_K ? 4 : 2) == 0,
             "aligned operands required");
-    const auto bytes = std::uint64_t(weight.n) * (weight.k / 256) *
-                       gguf_block_shape(weight.qtype).bytes;
+    const auto bytes = std::uint64_t(weight.n) * (weight.k / block.elements) * block.bytes;
     const auto parent = range(weight.payload, weight.payload_bytes);
     const auto packed = range(weight.qdata, bytes);
     require(packed.begin >= parent.begin && packed.end <= parent.end,
@@ -151,7 +208,16 @@ void validate(const Tensor& input, const Weight& weight, const Tensor& output) {
 
 bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight, Tensor& output,
                                cudaStream_t stream) {
-    if (weight.qtype != QType::GGUF_IQ2_XS && weight.qtype != QType::GGUF_IQ3_XXS) { return false; }
+    switch (weight.qtype) {
+    case QType::GGUF_IQ1_M:
+    case QType::GGUF_IQ2_XXS:
+    case QType::GGUF_IQ2_XS:
+    case QType::GGUF_IQ2_S:
+    case QType::GGUF_IQ3_XXS:
+    case QType::GGUF_Q5_K:
+    case QType::GGUF_MXFP4: break;
+    default: return false;
+    }
     validate(input, weight, output);
     const auto jobs = std::int64_t(weight.n) * input.ne[1];
     const auto grid = static_cast<unsigned>(std::min<std::int64_t>(
@@ -159,12 +225,20 @@ bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight, Tensor&
     const auto* encoded = static_cast<const unsigned char*>(weight.qdata);
     const auto* activations = static_cast<const __nv_bfloat16*>(input.data);
     auto* result = static_cast<float*>(output.data);
-    if (weight.qtype == QType::GGUF_IQ2_XS) {
-        projection_kernel<QType::GGUF_IQ2_XS><<<grid, kRowsPerCta * kThreadsPerRow, 0, stream>>>(
+    const auto launch = [&]<QType Format>() {
+        projection_kernel<Format, gguf_block_shape(Format).elements, gguf_block_shape(Format).bytes>
+            <<<grid, kRowsPerCta * kThreadsPerRow, 0, stream>>>(
             encoded, activations, result, weight.n, weight.k, jobs);
-    } else {
-        projection_kernel<QType::GGUF_IQ3_XXS><<<grid, kRowsPerCta * kThreadsPerRow, 0, stream>>>(
-            encoded, activations, result, weight.n, weight.k, jobs);
+    };
+    switch (weight.qtype) {
+    case QType::GGUF_IQ1_M: launch.template operator()<QType::GGUF_IQ1_M>(); break;
+    case QType::GGUF_IQ2_XXS: launch.template operator()<QType::GGUF_IQ2_XXS>(); break;
+    case QType::GGUF_IQ2_XS: launch.template operator()<QType::GGUF_IQ2_XS>(); break;
+    case QType::GGUF_IQ2_S: launch.template operator()<QType::GGUF_IQ2_S>(); break;
+    case QType::GGUF_IQ3_XXS: launch.template operator()<QType::GGUF_IQ3_XXS>(); break;
+    case QType::GGUF_Q5_K: launch.template operator()<QType::GGUF_Q5_K>(); break;
+    case QType::GGUF_MXFP4: launch.template operator()<QType::GGUF_MXFP4>(); break;
+    default: break;
     }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) {

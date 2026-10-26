@@ -12,16 +12,19 @@ namespace infernix::ops::detail {
  * the semantic authority remains include/infernix/ops/projection_fp32.h.
  *
  * Returns false, without inspecting tensors or launching CUDA, for formats other
- * than GGUF_IQ2_XS and GGUF_IQ3_XXS. For a supported format, malformed views throw
+ * than GGUF_IQ1_M, GGUF_IQ2_XXS, GGUF_IQ2_XS, GGUF_IQ2_S, GGUF_IQ3_XXS,
+ * GGUF_MXFP4 and GGUF_Q5_K. For a supported format, malformed views throw
  * invalid_argument before launch; success enqueues the projection and returns true.
  * Original contiguous embedded-scale blocks, BF16 x[K,T], FP32 out[N,T], N,T>0,
- * K>0 divisible by 256. x/out are contiguous and 16-byte aligned; qdata is at
- * least 2-byte aligned and contained in payload. All three active ranges disjoint.
+ * K>0 divisible by the format block width (32 for MXFP4, otherwise 256).
+ * x/out are contiguous and 16-byte aligned; qdata is at least 2-byte aligned
+ * (4 for Q5_K) and contained in payload. MXFP4 retains its 17-byte block stride.
+ * All three active ranges disjoint. Every positive T, including decode/verify 1..6.
  * No workspace, allocation, synchronization, repacking, activation quantization,
  * or state; caller owns device storage/lifetimes and current-device selection.
  * Explicit streams and CUDA Graph capture/replay are supported.
  *
- * Numeric seam: decode stored FP16 scales/codes to FP32 without BF16 narrowing;
+ * Numeric seam: decode stored scales/codes to FP32 without BF16 narrowing;
  * widen BF16 x exactly, multiply and accumulate separately in round-to-nearest
  * FP32, write FP32. No FMA. Column results do not depend on T, column position,
  * CTA scheduling or physical/numerics SM count. The candidate retains the current

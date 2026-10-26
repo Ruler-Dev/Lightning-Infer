@@ -2,6 +2,7 @@
 #include "ops/gguf_decode_fast/projection.h"
 #include "infernix/ops/projection_fp32.h"
 #include "ops/linear/gguf/gguf_dispatch.h"
+#include "ops/linear/gguf/blocks_cpu.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
@@ -38,7 +39,16 @@ constexpr std::size_t kOutputGuard = 4;
 constexpr std::uint32_t kSentinel = 0x7FC12345;
 
 std::string_view name(QType format) {
-    return format == QType::GGUF_IQ2_XS ? "IQ2_XS" : "IQ3_XXS";
+    switch (format) {
+    case QType::GGUF_IQ1_M: return "IQ1_M";
+    case QType::GGUF_IQ2_XXS: return "IQ2_XXS";
+    case QType::GGUF_IQ2_XS: return "IQ2_XS";
+    case QType::GGUF_IQ2_S: return "IQ2_S";
+    case QType::GGUF_IQ3_XXS: return "IQ3_XXS";
+    case QType::GGUF_MXFP4: return "MXFP4";
+    case QType::GGUF_Q5_K: return "Q5_K";
+    default: throw std::invalid_argument("unsupported test format");
+    }
 }
 
 struct Event {
@@ -92,8 +102,9 @@ void benchmark(QType format, Shape shape, Baseline baseline, Candidate candidate
 }
 
 std::vector<std::byte> blocks(QType format, Shape shape) {
-    const auto size = gguf_block_shape(format).bytes;
-    std::vector<std::byte> result(std::size_t(shape.rows) * (shape.columns / 256) * size);
+    const auto layout = gguf_block_shape(format);
+    const auto size = layout.bytes;
+    std::vector<std::byte> result(std::size_t(shape.rows) * (shape.columns / layout.elements) * size);
     std::minstd_rand random(0xD541U + unsigned(format));
     for (auto& value : result) { value = std::byte(random() & 255); }
     constexpr std::array<unsigned, 16> edge_scales = {
@@ -103,7 +114,54 @@ std::vector<std::byte> blocks(QType format, Shape shape) {
         auto block = std::span(result).subspan(index * size, size);
         const unsigned delta = shape.pattern == Pattern::Sweep ? edge_scales[index % 16]
                                                                : 0x2000U | (random() & 0x83FFU);
+        if (format == QType::GGUF_MXFP4) {
+            constexpr std::array<unsigned, 12> exponents = {0, 1, 2, 3, 100, 126, 127, 128, 129, 160, 200, 220};
+            block[0] = std::byte(shape.pattern == Pattern::Sweep ? exponents[index % exponents.size()]
+                                                               : 110 + random() % 22);
+            if (shape.pattern == Pattern::Sweep) {
+                for (int pair = 0; pair < 16; ++pair) {
+                    block[1 + pair] = std::byte(((index + pair) & 15) |
+                                               (((index / 16 + pair) & 15) << 4));
+                }
+            }
+            continue;
+        }
+        if (format == QType::GGUF_IQ1_M) {
+            if (shape.pattern == Pattern::Sweep) {
+                for (int part = 0; part < 4; ++part) {
+                    unsigned local = 0;
+                    for (int subblock = 0; subblock < 4; ++subblock) {
+                        local |= unsigned((index + 4 * part + subblock) & 7) << (3 * subblock);
+                    }
+                    oracle::store_word(block, 48 + 2 * part, local);
+                }
+                for (int octet = 0; octet < 32; ++octet) {
+                    const unsigned grid = unsigned((index + 31 * octet) & 2047);
+                    block[octet] = std::byte(grid & 255);
+                    const unsigned shift = 4 * (octet % 2);
+                    const unsigned previous = oracle::byte(block, 32 + octet / 2);
+                    const unsigned high = (grid >> 8) | (unsigned((index / 8 + octet) & 1) << 3);
+                    block[32 + octet / 2] = std::byte((previous & ~(15U << shift)) | (high << shift));
+                }
+            }
+            for (int part = 0; part < 4; ++part) {
+                const unsigned previous = oracle::word(block, 48 + 2 * part);
+                oracle::store_word(block, 48 + 2 * part,
+                                   (previous & 4095) | (((delta >> (4 * part)) & 15) << 12));
+            }
+            continue;
+        }
         oracle::store_word(block, 0, delta);
+        if (format == QType::GGUF_Q5_K) {
+            oracle::store_word(block, 2, shape.pattern == Pattern::Sweep
+                ? edge_scales[(index + 5) % 16] : 0x2000U | (random() & 0x83FFU));
+            if (shape.pattern == Pattern::Sweep) {
+                for (int field = 4; field < 176; ++field) {
+                    block[field] = std::byte((index + 37 * field) & 255);
+                }
+            }
+            continue;
+        }
         if (shape.pattern != Pattern::Sweep) { continue; }
         for (int group = 0; group < 8; ++group) {
             unsigned metadata = unsigned((index + group) & 15) << 28;
@@ -112,18 +170,29 @@ std::vector<std::byte> blocks(QType format, Shape shape) {
                 if (format == QType::GGUF_IQ2_XS) {
                     const unsigned grid = unsigned((index + 17 * octet + 31 * group) & 511);
                     oracle::store_word(block, 2 + 8 * group + 2 * octet, grid | (signs << 9));
+                } else if (format == QType::GGUF_IQ2_S) {
+                    const unsigned grid = unsigned((index + 17 * octet + 31 * group) & 1023);
+                    block[2 + 4 * group + octet] = std::byte(grid & 255);
+                    block[34 + 4 * group + octet] = std::byte((index + 37 * octet + group) & 255);
+                    const unsigned previous = oracle::byte(block, 66 + group);
+                    block[66 + group] = std::byte((previous & ~(3U << (2 * octet))) |
+                                                  ((grid >> 8) << (2 * octet)));
+                } else if (format == QType::GGUF_IQ2_XXS) {
+                    block[2 + 8 * group + octet] = std::byte((index + 17 * octet + group) & 255);
+                    metadata |= signs << (7 * octet);
                 } else {
                     block[2 + 8 * group + 2 * octet] = std::byte((index + 17 * octet + group) & 255);
                     block[3 + 8 * group + 2 * octet] = std::byte((index + 31 * octet + group) & 255);
                     metadata |= signs << (7 * octet);
                 }
             }
-            if (format == QType::GGUF_IQ2_XS) {
-                block[66 + group] = std::byte(((index + group) & 15) |
+            if (format == QType::GGUF_IQ2_XS || format == QType::GGUF_IQ2_S) {
+                block[(format == QType::GGUF_IQ2_XS ? 66 : 74) + group] = std::byte(((index + group) & 15) |
                                                (((index / 16 + group) & 15) << 4));
             } else {
-                oracle::store_word(block, 66 + 4 * group, metadata);
-                oracle::store_word(block, 68 + 4 * group, metadata >> 16);
+                const auto offset = format == QType::GGUF_IQ2_XXS ? 6 + 8 * group : 66 + 4 * group;
+                oracle::store_word(block, offset, metadata);
+                oracle::store_word(block, offset + 2, metadata >> 16);
             }
         }
     }
@@ -206,7 +275,7 @@ void invalid_views(Tensor input, Weight weight, Tensor output, cudaStream_t stre
                         "supported format was declined");
     };
     auto bad_weight = weight;
-    bad_weight.payload_bytes = std::size_t(weight.n) * (weight.k / 256) *
+    bad_weight.payload_bytes = std::size_t(weight.n) * (weight.k / gguf_block_shape(weight.qtype).elements) *
                                gguf_block_shape(weight.qtype).bytes - 1;
     rejects([&] { invoke(input, bad_weight, output); });
     bad_weight = weight;
@@ -215,6 +284,11 @@ void invalid_views(Tensor input, Weight weight, Tensor output, cudaStream_t stre
     bad_weight = weight;
     bad_weight.qdata = static_cast<const std::byte*>(weight.qdata) + 1;
     rejects([&] { invoke(input, bad_weight, output); });
+    if (weight.qtype == QType::GGUF_Q5_K) {
+        bad_weight = weight;
+        bad_weight.qdata = static_cast<const std::byte*>(weight.qdata) + 2;
+        rejects([&] { invoke(input, bad_weight, output); });
+    }
     bad_weight = weight;
     bad_weight.k -= 1;
     rejects([&] { invoke(input, bad_weight, output); });
@@ -265,7 +339,7 @@ void invalid_views(Tensor input, Weight weight, Tensor output, cudaStream_t stre
 std::vector<float> run_case(QType format, Shape shape, const std::vector<std::byte>& encoded,
                              bool original, bool measure) {
     const auto original_copy = encoded;
-    const auto prefix = shape.pattern == Pattern::Sweep ? 18U : 16U;
+    const auto prefix = shape.pattern == Pattern::Sweep ? (format == QType::GGUF_Q5_K ? 20U : 18U) : 16U;
     std::vector<std::byte> packed(prefix + encoded.size() + 16, std::byte{0xA5});
     std::copy(encoded.begin(), encoded.end(), packed.begin() + prefix);
     auto represented = activations(shape);
@@ -298,7 +372,7 @@ std::vector<float> run_case(QType format, Shape shape, const std::vector<std::by
     old_route();
     public_route();
     cuda_synchronize(stream.value);
-    const bool underflow = shape.pattern == Pattern::Underflow;
+    const bool underflow = shape.pattern == Pattern::Underflow || format == QType::GGUF_MXFP4;
     auto expected = oracle::projection_oracle(format, encoded, shape.rows, shape.columns,
                                                represented, shape.tokens);
     const auto actual = read_output(device_fast, count);
@@ -386,6 +460,122 @@ std::uint64_t number(std::string_view text) {
     return result;
 }
 
+void host_checks() {
+    for (unsigned sign_index = 0; sign_index < 128; ++sign_index) {
+        const unsigned signs = sign_index | ((std::popcount(sign_index) & 1U) << 7);
+        oracle::require(signs == ksigns_iq2xs[sign_index], "IQ sign parity table mismatch");
+    }
+    for (const auto format : oracle::formats) {
+        const auto layout = gguf_block_shape(format);
+        const Shape sweep{format == QType::GGUF_IQ1_M ? 2048 : 1024, 256, 1, Pattern::Sweep};
+        const auto encoded = blocks(format, sweep);
+        std::vector<float> baseline(std::size_t(sweep.rows) * sweep.columns);
+        ops::gguf::decode_blocks(format, encoded, baseline);
+        for (std::size_t offset = 0; offset < encoded.size(); offset += layout.bytes) {
+            const auto block = std::span(encoded).subspan(offset, layout.bytes);
+            for (unsigned column = 0; column < layout.elements; ++column) {
+                const float decoded = oracle::represented_weight(format, block, column);
+                oracle::require(std::isfinite(decoded),
+                                "synthetic sweep generated a nonfinite weight");
+                const auto index = (offset / layout.bytes) * layout.elements + column;
+                oracle::require(std::bit_cast<std::uint32_t>(decoded) ==
+                                    std::bit_cast<std::uint32_t>(baseline[index]),
+                                "independent wire oracle/CPU scalar decode mismatch");
+            }
+        }
+        for (int tokens = 1; tokens <= 6; ++tokens) {
+            const Shape shape{3, int(2 * layout.elements), tokens, Pattern::Basis};
+            const auto weights = blocks(format, shape);
+            std::vector<std::uint16_t> input(std::size_t(shape.columns) * tokens, 0);
+            const std::array<int, 6> positions = {
+                0, int(layout.elements - 1), int(layout.elements),
+                int(2 * layout.elements - 1), int(layout.elements + 1), 15};
+            for (int token = 0; token < tokens; ++token) {
+                input[std::size_t(token) * shape.columns + positions[token]] = 0x3F80;
+            }
+            const auto dots = oracle::projection_oracle(format, weights, shape.rows, shape.columns,
+                                                         input, tokens);
+            for (int row = 0; row < shape.rows; ++row) {
+                for (int token = 0; token < tokens; ++token) {
+                    const auto block_index = row * 2 + positions[token] / layout.elements;
+                    const auto block = std::span(weights).subspan(block_index * layout.bytes, layout.bytes);
+                    const double expected = oracle::represented_weight(format, block,
+                                                                         positions[token] % layout.elements);
+                    const auto& dot = dots[std::size_t(token) * shape.rows + row];
+                    oracle::require(dot.value == expected && dot.magnitude == std::abs(expected),
+                                    "FP64 basis/token indexing mismatch");
+                }
+            }
+        }
+    }
+    std::array<std::byte, 56> iq1{};
+    constexpr std::array<unsigned, 8> half_edges = {0, 0x8000, 1, 0x8001, 0x3FF, 0x400, 0x3C00, 0xFBFF};
+    for (unsigned bits : half_edges) {
+        for (unsigned local = 0; local < 8; ++local) {
+            for (int part = 0; part < 4; ++part) {
+                oracle::store_word(iq1, 48 + 2 * part,
+                    local * 585U | (((bits >> (4 * part)) & 15) << 12));
+            }
+            for (unsigned shift : {0U, 8U}) {
+                std::fill(iq1.begin() + 32, iq1.begin() + 48, std::byte(shift * 17));
+                const float expected = float(oracle::half_value(bits) * (2 * local + 1) *
+                                              (shift ? -1.125 : -0.875));
+                for (int column = 0; column < 256; ++column) {
+                    oracle::require(oracle::represented_weight(QType::GGUF_IQ1_M, iq1, column) == expected,
+                                    "IQ1_M split scale/local scale/shift mismatch");
+                }
+            }
+        }
+    }
+    std::array<std::byte, 176> q5{};
+    oracle::store_word(q5, 0, 0x3C00);
+    oracle::store_word(q5, 2, 0x4000);
+    std::fill(q5.begin() + 16, q5.begin() + 48, std::byte{0x55});
+    std::fill(q5.begin() + 48, q5.end(), std::byte{0x1F});
+    for (unsigned pattern = 0; pattern < 64; ++pattern) {
+        std::array<unsigned, 8> scales;
+        std::array<unsigned, 8> minima;
+        for (int group = 0; group < 8; ++group) {
+            scales[group] = (pattern + 7 * group) & 63;
+            minima[group] = (63 - pattern + 11 * group) & 63;
+        }
+        for (int group = 0; group < 4; ++group) {
+            q5[4 + group] = std::byte(scales[group] | ((scales[group + 4] >> 4) << 6));
+            q5[8 + group] = std::byte(minima[group] | ((minima[group + 4] >> 4) << 6));
+            q5[12 + group] = std::byte((scales[group + 4] & 15) | ((minima[group + 4] & 15) << 4));
+        }
+        for (int column = 0; column < 256; ++column) {
+            const int group = column / 32;
+            const int code = group % 2 ? 1 : 31;
+            const float expected = float(int(scales[group]) * code - 2 * int(minima[group]));
+            oracle::require(oracle::represented_weight(QType::GGUF_Q5_K, q5, column) == expected,
+                            "Q5_K six-bit scale/minimum/high-plane mismatch");
+        }
+    }
+    constexpr std::array<int, 16> fp4 = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    std::array<std::byte, 17> mx{};
+    for (unsigned exponent = 0; exponent < 256; ++exponent) {
+        mx[0] = std::byte(exponent);
+        for (int code = 0; code < 16; ++code) {
+            std::fill(mx.begin() + 1, mx.end(), std::byte(code * 17));
+            const double expected = std::ldexp(double(fp4[code]), int(exponent) - 128);
+            if (std::abs(expected) > double(std::numeric_limits<float>::max())) {
+                bool rejected = false;
+                try {
+                    (void)oracle::represented_weight(QType::GGUF_MXFP4, mx, 0);
+                } catch (const std::runtime_error&) { rejected = true; }
+                oracle::require(rejected, "MXFP4 overflow was not rejected by the finite-domain oracle");
+                continue;
+            }
+            for (int column = 0; column < 32; ++column) {
+                const float actual = oracle::represented_weight(QType::GGUF_MXFP4, mx, column);
+                oracle::require(double(actual) == expected, "MXFP4 exponent/nibble mismatch");
+            }
+        }
+    }
+    std::cout << "PASS: host-only seven-format wire/oracle checks, basis T=1..6; no CUDA calls\n";
+}
+
 int extent(std::string_view text) {
     const auto result = number(text);
     oracle::require(result > 0 && result <= std::numeric_limits<int>::max(), "invalid matrix extent");
@@ -394,8 +584,9 @@ int extent(std::string_view text) {
 
 std::vector<std::byte> read_original(const std::filesystem::path& path, std::uint64_t offset,
                                      QType format, Shape shape) {
-    oracle::require(shape.columns % 256 == 0, "original K must be a multiple of 256");
-    const auto bytes = std::uint64_t(shape.rows) * (shape.columns / 256) *
+    const auto layout = gguf_block_shape(format);
+    oracle::require(shape.columns % layout.elements == 0, "original K must contain whole format blocks");
+    const auto bytes = std::uint64_t(shape.rows) * (shape.columns / layout.elements) *
                        gguf_block_shape(format).bytes;
     const auto size = std::filesystem::file_size(path);
     oracle::require(bytes > 0 && bytes <= 64 * 1024 * 1024 && offset <= size && bytes <= size - offset &&
@@ -419,6 +610,7 @@ int main(int argc, char** argv) {
     try {
         bool measure = false;
         bool original = false;
+        bool host_only = false;
         int device = 0;
         QType original_format = QType::GGUF_IQ2_XS;
         Shape original_shape{1, 256, 1, Pattern::Random, true};
@@ -428,6 +620,7 @@ int main(int argc, char** argv) {
         for (int argument = 1; argument < argc; ++argument) {
             const std::string_view option(argv[argument]);
             if (option == "--benchmark") { measure = true; }
+            else if (option == "--host-only") { host_only = true; }
             else if (option == "--device") {
                 oracle::require(argument + 1 < argc, "--device requires an ordinal");
                 const auto ordinal = number(argv[++argument]);
@@ -441,8 +634,10 @@ int main(int argc, char** argv) {
                                 "--original FORMAT FILE BYTE_OFFSET N K T");
                 original = true;
                 const std::string_view format(argv[++argument]);
-                oracle::require(format == "IQ2_XS" || format == "IQ3_XXS", "unsupported original format");
-                original_format = format == "IQ2_XS" ? QType::GGUF_IQ2_XS : QType::GGUF_IQ3_XXS;
+                const auto found = std::find_if(oracle::formats.begin(), oracle::formats.end(),
+                    [&](QType candidate) { return name(candidate) == format; });
+                oracle::require(found != oracle::formats.end(), "unsupported original format");
+                original_format = *found;
                 original_path = argv[++argument];
                 original_offset = number(argv[++argument]);
                 original_shape.rows = extent(argv[++argument]);
@@ -450,7 +645,13 @@ int main(int argc, char** argv) {
                 original_shape.tokens = extent(argv[++argument]);
             } else { throw std::invalid_argument("unknown option"); }
         }
-        for (const auto format : {QType::BF16, QType::GGUF_IQ2_XXS, QType::GGUF_MXFP4}) {
+        if (host_only) {
+            oracle::require(!original && !measure && dump_path.empty(),
+                            "--host-only cannot read originals, benchmark or dump GPU outputs");
+            host_checks();
+            return 0;
+        }
+        for (const auto format : {QType::BF16, QType::GGUF_Q8_0, QType::GGUF_IQ1_S, QType::GGUF_IQ4_NL}) {
             Weight unsupported;
             unsupported.qtype = format;
             Tensor absent;
@@ -483,16 +684,30 @@ int main(int argc, char** argv) {
         } else {
             const std::array shapes = {
                 Shape{1, 256, 1}, Shape{3, 512, 2}, Shape{4, 768, 3},
+                Shape{5, 768, 4, Pattern::Random, true}, Shape{7, 512, 5, Pattern::Cancellation, true},
+                Shape{3, 256, 6, Pattern::Random, true},
                 Shape{5, 768, 17, Pattern::Random, true}, Shape{31, 1280, 3},
                 Shape{17, 2304, 2, Pattern::Cancellation}, Shape{7, 5120, 1},
                 Shape{3, 16384, 1}, Shape{512, 256, 1, Pattern::Sweep},
                 Shape{2, 256, 256, Pattern::Basis}, Shape{5, 512, 2, Pattern::Zero},
                 Shape{5, 768, 2, Pattern::Underflow, true},
                 Shape{2304, 5120, 1}, Shape{5120, 2304, 1}, Shape{262145, 256, 1}};
-            for (const auto format : {QType::GGUF_IQ2_XS, QType::GGUF_IQ3_XXS}) {
+            for (const auto format : oracle::formats) {
                 for (const auto shape : shapes) {
                     retain(run_case(format, shape, blocks(format, shape), false,
                                     measure && shape.pattern == Pattern::Random && shape.rows < 262145));
+                }
+                if (format == QType::GGUF_IQ1_M || format == QType::GGUF_IQ2_S) {
+                    const Shape sweep{format == QType::GGUF_IQ1_M ? 2048 : 1024, 256, 1, Pattern::Sweep};
+                    retain(run_case(format, sweep, blocks(format, sweep), false, false));
+                }
+                if (format == QType::GGUF_MXFP4) {
+                    for (int tokens = 1; tokens <= 6; ++tokens) {
+                        for (int columns : {32, 96, 288}) {
+                            const Shape narrow{5, columns, tokens, Pattern::Random, true};
+                            retain(run_case(format, narrow, blocks(format, narrow), false, measure));
+                        }
+                    }
                 }
             }
         }
