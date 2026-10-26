@@ -12,10 +12,20 @@ struct LayerTrace {
     std::span<const float> residual;
 };
 
+struct SublayerTrace {
+    std::uint32_t position, layer;
+    bool attention;
+    std::span<const float> before, input, output, pre, post, comb, after;
+    std::span<const std::int32_t> routes;
+    std::span<const float> route_weights;
+};
+
 class Program {
 public:
     using Trace = std::function<void(const LayerTrace&)>;
-    Program(const Model& model, DeviceContext& device, std::uint32_t context, Trace trace = {});
+    using Audit = std::function<void(const SublayerTrace&)>;
+    Program(const Model& model, DeviceContext& device, std::uint32_t context, Trace trace = {},
+            Audit audit = {});
     ~Program();
     Program(const Program&)            = delete;
     Program& operator=(const Program&) = delete;

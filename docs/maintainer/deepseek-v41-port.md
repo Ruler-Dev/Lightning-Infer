@@ -849,7 +849,7 @@ few-points held-out quality result. No scoring boundary or tolerance was adjuste
 to hide it. A representative fixed text and independent layer oracle are still
 needed to interpret numerical quality beyond the sensible continuation.
 
-Phase-4 design direction (not implemented): per-segment VRAM and RAM frame pools
+Phase-4 decision (approved 2026-10-26; not implemented): option (a), per-segment VRAM and RAM frame pools
 by exact record-size class, with per-layer role offsets/formats retained, one
 global byte budget per device/segment and adaptive redistribution between classes.
 Independent fixed class budgets could strand memory; VMM chunk slack, spare landing frames and
@@ -927,6 +927,105 @@ without compiler warnings/errors. The final API-lifetime change and test logging
 do not change any Op or forward arithmetic. Formatting and git diff --check passed;
 all guarded GPU runs exited zero and released their own lock. No public Engine
 numerical/performance qualification or phase-3 completion is claimed.
+
+### 2026-10-26: composition and quality investigation
+
+The quality gate remains open. The five-target English/Italian diagnostics above
+are retained, not replaced by a changed scoring span or acceptance threshold.
+`tests/models/deepseek_v41/prepare_perplexity.py` fixes BOS 0 plus the first 512
+ordinary tokens, with every ordinary token scored against the previous position,
+without a chat template, EOS, warmup exclusion or prompt truncation after scoring.
+The official tokenizer JSON is consumed read-only; the helper records its digest,
+source digest, exact IDs and decoded prefix in an external fixture JSON. Corpus
+sources are the pinned NInfer perplexity corpus WikiText `wikitext/00.txt` and
+source-code `ninfer/00.txt`, not a five-token conversational prompt. The same
+official tokenizer independently reproduces both earlier bilingual prompt IDs.
+
+The semantic inspection uses read-only NInfer revision
+`7c80f1553e41c207eff762073f74822accdc832b` and the official DeepSeek model at
+HF revision `1bae0e1088993b9b82de08f59de5be5a34e42170`, particularly
+`inference/model.py`, `inference/kernel.py` and `inference/engram.py` (MIT
+license inspected; no source copied into this implementation). Findings:
+
+- Attention scale is `512**-0.5`, with a raw-logit sink in the denominator and
+  K=V. The official source does **not** apply a YaRN attention mscale. Adding one
+  speculatively would diverge from both references. Window-only layers 0/1 use
+  theta 10000 without YaRN; compressed layers use theta 160000, factor 16,
+  original context 65536 and beta 32/1. Compressed positions start at each
+  compression group first token, not its completion token.
+- Compression ratios are 0 for layers 0/1, 2 for 2..19 and 1 for 20..39. KV
+  source layers are 2/8/14/20; index sources are 2/8/14/20/24/28/32/36.
+- HC collapse uses the preceding sublayer pre mix, not the newly computed one:
+  previous FFN into attention, attention into its FFN, final FFN into the head.
+  Sinkhorn uses initial row softmax plus epsilon, column normalization, then
+  the remaining row/column iterations (20 total). Engram precedes HC at 1/14.
+- Routing is sqrt-softplus with correction bias for selection only; normalize
+  unbiased top-six scores, scale by 1.5, add the shared expert and clamp routed
+  SwiGLU gate above by 10 and up symmetrically by 10. RMS epsilon comes from the
+  stored metadata (approximately 1e-20), not a substituted conventional value.
+
+Known numerical differences are not semantic bug fixes: official PyTorch uses
+BF16 residual seams and weights expert activations before down projection; this
+native route uses FP32 HC residuals/branch sums and weights the down result.
+NInfer has q8_1 activation projection seams, absent from the current native GGUF
+projection, and a BF16 vocabulary-head output rather than native FP32. Pure
+FP64 is therefore a diagnostic reference, not a bitwise target for this route.
+
+The optional Program Audit callback borrows its host spans only for the callback
+duration. With no callback it adds no snapshots; with one it synchronizes and
+copies full sublayer cutpoints, and is not a serving/performance path. The
+forward harness `--audit-boundaries` checks HC coefficients, previous-mix wiring,
+semantic BF16 collapse plus normalization and residual recomposition against
+FP64 using the existing qualified Op error criteria. `--trace-file=PATH` writes
+an exclusive binary cutpoint/logit/route dump. Replay and audit/dump are separate
+runs; duplicate dump positions are rejected by the reader.
+
+`tests/models/deepseek_v41/reference_forward.py` can consume the unmodified
+NInfer NumPy FP64 forward directly over original GGUF shards and Engram rows.
+It pins the reference commit and isolates only the converter GGUFShards class
+from an otherwise unnecessary Torch import; no numerical formulas are changed.
+An external NPZ contains all layers and logits; comparison reports attention,
+Engram and FFN cutpoint errors, route agreement, argmax and NLL differences.
+Unlike the local HC boundary oracle, this separately implemented full forward
+also checks original-byte loading and complete sublayer composition. Neither
+test invokes Strata, which remains prohibited without fresh user approval.
+
+Verified checkpoint (GPU0, 70 SMs): both six-token prompts pass all 480 HC
+boundary checks each, with all logits/residuals finite. Worst criterion ratios
+are coefficients 0.0112466039, norm 0.497627547, residual 0.497921446 (English),
+and 0.0112466039 / 0.497260362 / 0.526276137 (Italian). All 240 layer hashes
+per prompt are exactly unchanged from commit 31501724 despite audit snapshots;
+the first greedy tokens remain 11111 and 4228. Final Release build passes for
+the harness, CLI, server and three sidecar targets, without compiler warnings.
+The two earlier integration build failures (test codebook include and MSVC
+JSON/string_view overload) were fixed; an explicit exact route-ID float cast
+also removes the diagnostic dump conversion warnings.
+
+The independent original-GGUF FP64 runs finish in 495.187 / 472.015 seconds,
+with two expert workers and one BLAS thread per worker. Their five-target
+English PPL is 58.5095784 (NLL 20.3459524), versus native 59.3815994
+(20.4199220); Italian is 345.2953211 (29.2220003), versus native 351.8806935
+(29.3164609). All six position argmax IDs agree in each language. Thus the
+large short-context PPL is independently reproduced, not established as a native
+composition bug. This is not representative held-out quality qualification.
+
+Do not hide drift behind batch norms dominated by the BOS residual: worst
+per-token relative L2 is 0.140704324 English and 0.189307128 Italian, both at
+layer 8 FFN / position 5; respective cosine minima are 0.990967580 and
+0.982090382. Route-set overlaps total 1411/1440 and 1416/1440 selected slots.
+Logit RMSE maxima are 0.304137308 and 0.263541791. These accumulated pure-FP64
+versus BF16/route-seam discrepancies are diagnostic, not a passed numerical
+bound or proven harmless rounding; a full seam-matched layer oracle is still
+an open qualification gap. No forward arithmetic was changed speculatively.
+
+Evidence: external phase3-forward-audit-{english,italian}-gpu0-20261026.log,
+phase3-fp64-{english,italian}-20261026.log and corresponding comparison logs
+(English comparison-per-token). The first 512-target WikiText attempt was
+interrupted by the existing guard after 125 scored targets when an Epic online
+services installer appeared; its lock was released, no foreign process killed,
+and phase3-ppl-wikitext-baseline-gpu0-20261026.log is retained as incomplete.
+Its partial PPL 2.021750924 is **not** the requested 512-target result. The
+queued code run consequently did not start in that attempt.
 
 
 

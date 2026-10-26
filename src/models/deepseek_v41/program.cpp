@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <numbers>
@@ -90,6 +91,7 @@ struct Program::Impl {
     std::uint32_t capacity, next = 0;
     bool poisoned = false;
     Trace trace;
+    Audit audit;
     std::vector<LayerState> layers;
     DeviceArena workspace;
     DeviceBuffer metadata{64}, frequency_window, frequency_compressed, expert_device, engram_device;
@@ -103,9 +105,11 @@ struct Program::Impl {
     Tensor token, position, sequence, count, group_position, compressed_position, source_row, one;
     Tensor row_ids;
 
-    Impl(const Model& source, DeviceContext& execution_device, std::uint32_t context, Trace hook)
+    Impl(const Model& source, DeviceContext& execution_device, std::uint32_t context, Trace hook,
+         Audit audit_hook)
         : model(source), device(execution_device), c(source.config()), capacity(context),
-          trace(std::move(hook)), workspace(workspace_capacity(source, execution_device, context)),
+          trace(std::move(hook)), audit(std::move(audit_hook)),
+          workspace(workspace_capacity(source, execution_device, context)),
           engram_rows(source.storage(), c.engram), engram_workspace(c.engram.columns()),
           hashes(source.hasher().rows_per_token()),
           engram_host(c.engram.columns() * EngramRows::row_bytes), read_ring(65 * 4096) {
@@ -202,6 +206,43 @@ struct Program::Impl {
 
     void project(const Tensor& input, const std::string& name, Tensor& out) {
         ops::projection_fp32(input, model.weight(name), out, stream());
+    }
+
+    std::vector<float> snapshot(const Tensor& value) {
+        device.synchronize();
+        std::vector<float> result(value.numel());
+        if (value.dtype == DType::FP32) {
+            CUDA_CHECK(
+                cudaMemcpy(result.data(), value.data, value.bytes(), cudaMemcpyDeviceToHost));
+        } else if (value.dtype == DType::BF16) {
+            std::vector<std::uint16_t> bits(value.numel());
+            CUDA_CHECK(cudaMemcpy(bits.data(), value.data, value.bytes(), cudaMemcpyDeviceToHost));
+            for (std::size_t index = 0; index < bits.size(); ++index) {
+                result[index] = std::bit_cast<float>(std::uint32_t(bits[index]) << 16);
+            }
+        } else {
+            throw std::logic_error("DeepSeek audit: unsupported snapshot dtype");
+        }
+        return result;
+    }
+
+    void audit_sublayer(std::uint32_t layer, bool attention, std::span<const float> before,
+                        const Tensor& input, const Tensor& output, const Coefficients& coefficients,
+                        const Tensor& after, const Tensor* route_ids = nullptr,
+                        const Tensor* route_weights = nullptr) {
+        if (!audit) { return; }
+        const auto x = snapshot(input), y = snapshot(output), pre = snapshot(coefficients.pre),
+                   post = snapshot(coefficients.post), comb = snapshot(coefficients.comb),
+                   residual = snapshot(after);
+        std::vector<std::int32_t> ids;
+        std::vector<float> weights;
+        if (route_ids != nullptr && route_weights != nullptr) {
+            ids.resize(route_ids->numel());
+            CUDA_CHECK(cudaMemcpy(ids.data(), route_ids->data, route_ids->bytes(),
+                                  cudaMemcpyDeviceToHost));
+            weights = snapshot(*route_weights);
+        }
+        audit({next, layer, attention, before, x, y, pre, post, comb, residual, ids, weights});
     }
 
     Tensor normalize(const Tensor& input, const std::string& name, Tensor* wide = nullptr,
@@ -323,6 +364,7 @@ struct Program::Impl {
                    const Coefficients& coefficients, Tensor& topk, Tensor& candidates,
                    const std::string& prefix) {
         auto scope           = workspace.scope();
+        const auto before    = audit ? snapshot(residual) : std::vector<float>{};
         const auto attention = prefix + "attention/";
         const auto freq      = frequencies_for(layer);
         auto input32         = alloc(DType::FP32, c.hidden_size);
@@ -383,6 +425,7 @@ struct Program::Impl {
         project(latent16, attention + "output_b", result);
         ops::manifold_hc_post(result, coefficients.post, coefficients.comb, c.hc_mult, residual,
                               stream());
+        audit_sublayer(layer, true, before, input, result, coefficients, residual);
     }
 
     void read_matrix(const StoredMatrix& stored, std::span<std::byte> destination) {
@@ -437,10 +480,11 @@ struct Program::Impl {
 
     void ffn(std::uint32_t layer, Tensor& residual, const Tensor& previous,
              const Coefficients& coefficients, const std::string& prefix) {
-        auto scope     = workspace.scope();
-        const auto moe = prefix + "moe/";
-        auto input32   = alloc(DType::FP32, c.hidden_size);
-        auto input     = normalize(residual, prefix + "ffn_norm", &input32, &previous, c.hc_mult);
+        auto scope        = workspace.scope();
+        const auto before = audit ? snapshot(residual) : std::vector<float>{};
+        const auto moe    = prefix + "moe/";
+        auto input32      = alloc(DType::FP32, c.hidden_size);
+        auto input  = normalize(residual, prefix + "ffn_norm", &input32, &previous, c.hc_mult);
         auto logits = alloc(DType::FP32, c.num_experts), ids = alloc(DType::I32, c.top_k_experts),
              weights = alloc(DType::FP32, c.top_k_experts);
         project(input32, moe + "router", logits);
@@ -466,6 +510,7 @@ struct Program::Impl {
         }
         ops::manifold_hc_post(result, coefficients.post, coefficients.comb, c.hc_mult, residual,
                               stream());
+        audit_sublayer(layer, false, before, input, result, coefficients, residual, &ids, &weights);
     }
 
     std::vector<float> step(std::int32_t id) {
@@ -531,8 +576,9 @@ struct Program::Impl {
     }
 };
 
-Program::Program(const Model& model, DeviceContext& device, std::uint32_t context, Trace trace)
-    : impl_(std::make_unique<Impl>(model, device, context, std::move(trace))) {}
+Program::Program(const Model& model, DeviceContext& device, std::uint32_t context, Trace trace,
+                 Audit audit)
+    : impl_(std::make_unique<Impl>(model, device, context, std::move(trace), std::move(audit))) {}
 
 Program::~Program() = default;
 

@@ -1,4 +1,5 @@
 #include "models/deepseek_v41/program.h"
+#include "forward_boundary_oracle.h"
 
 #include <algorithm>
 #include <array>
@@ -8,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <type_traits>
@@ -41,11 +44,52 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("invalid prompt/generation extent");
         }
         std::vector<std::uint64_t> hashes;
+        const bool audit_enabled =
+            std::any_of(argv + std::min(argc, 4), argv + argc, [](const char* argument) {
+                return std::string_view(argument) == "--audit-boundaries";
+            });
+        std::ofstream trace_output;
+        const bool replay_enabled = argc >= 5 && std::string_view(argv[4]) == "--replay";
+        if (replay_enabled && audit_enabled) {
+            throw std::invalid_argument("boundary audit and chunk replay must run separately");
+        }
+        for (int index = 4; index < argc; ++index) {
+            const std::string_view argument(argv[index]);
+            if (argument.starts_with("--trace-file=")) {
+                if (replay_enabled || trace_output.is_open()) {
+                    throw std::invalid_argument("one trace file without chunk replay is required");
+                }
+                const std::filesystem::path path(argument.substr(13));
+                if (std::filesystem::exists(path)) {
+                    throw std::invalid_argument("trace output already exists");
+                }
+                trace_output.open(path, std::ios::binary);
+                if (!trace_output) { throw std::runtime_error("cannot create trace output"); }
+                const auto& config = model.config();
+                const std::array<std::uint32_t, 4> dimensions{config.hidden_size, config.hc_mult,
+                                                              config.num_hidden_layers,
+                                                              config.vocab_size};
+                trace_output.write("DS41TRC1", 8);
+                trace_output.write(reinterpret_cast<const char*>(dimensions.data()),
+                                   sizeof(dimensions));
+            }
+        }
+        const auto emit = [&](std::uint32_t kind, std::uint32_t position, std::uint32_t layer,
+                              std::span<const float> values) {
+            if (!trace_output.is_open()) { return; }
+            const std::array<std::uint32_t, 4> header{kind, position, layer,
+                                                      static_cast<std::uint32_t>(values.size())};
+            trace_output.write(reinterpret_cast<const char*>(header.data()), sizeof(header));
+            trace_output.write(reinterpret_cast<const char*>(values.data()), values.size_bytes());
+            if (!trace_output) { throw std::runtime_error("cannot write native trace"); }
+        };
+        ForwardBoundaryOracle oracle(model);
         bool replaying           = false;
         std::size_t replay_index = 0;
         Program program(
             model, device, static_cast<std::uint32_t>(prompt.size() + generated),
             [&](const LayerTrace& trace) {
+                emit(1, trace.position, trace.layer, trace.residual);
                 std::uint64_t hash = 14695981039346656037ULL;
                 double squares     = 0;
                 for (const auto value : trace.residual) {
@@ -65,7 +109,30 @@ int main(int argc, char** argv) {
                             static_cast<unsigned long long>(hash),
                             std::sqrt(squares / trace.residual.size()));
                 std::fflush(stdout);
-            });
+            },
+            (audit_enabled || trace_output.is_open())
+                ? Program::Audit([&](const SublayerTrace& trace) {
+                      if (audit_enabled) { oracle.check(trace); }
+                      if (trace.attention) {
+                          emit(4, trace.position, trace.layer, trace.after);
+                          emit(5, trace.position, trace.layer, trace.before);
+                      } else {
+                          std::vector<float> routes;
+                          for (const auto id : trace.routes) {
+                              routes.push_back(static_cast<float>(id));
+                          }
+                          routes.insert(routes.end(), trace.route_weights.begin(),
+                                        trace.route_weights.end());
+                          emit(3, trace.position, trace.layer, routes);
+                      }
+                  })
+                : Program::Audit{});
+        const auto forward = [&](std::int32_t token) {
+            const auto position = program.position();
+            auto result         = program.step(token);
+            emit(2, position, std::numeric_limits<std::uint32_t>::max(), result);
+            return result;
+        };
         std::vector<float> logits;
         double negative_log_likelihood = 0;
         for (std::size_t index = 0; index < prompt.size(); ++index) {
@@ -80,7 +147,7 @@ int main(int argc, char** argv) {
                 std::printf("prompt_target position=%zu id=%d nll=%.9g probability=%.9g\n", index,
                             prompt[index], loss, std::exp(-loss));
             }
-            logits = program.step(prompt[index]);
+            logits = forward(prompt[index]);
         }
         if (prompt.size() > 1) {
             std::printf("prompt_perplexity=%.9g scored_tokens=%zu nll=%.9g\n",
@@ -114,10 +181,11 @@ int main(int argc, char** argv) {
             greedy_ids.push_back(order[0]);
             std::fflush(stdout);
             if (order[0] == 1 || index + 1 == generated) { break; }
-            logits = program.step(order[0]);
+            logits = forward(order[0]);
         }
         std::printf("greedy_ids=%s\n", artifact::Json(greedy_ids).dump().c_str());
-        if (argc >= 5 && std::string_view(argv[4]) == "--replay") {
+        if (audit_enabled) { oracle.report(); }
+        if (replay_enabled) {
             program.reset();
             replaying = true;
             std::vector<float> repeated;
