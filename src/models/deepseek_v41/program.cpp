@@ -1,4 +1,5 @@
 #include "models/deepseek_v41/program.h"
+#include "models/deepseek_v41/expert_initial_state.h"
 
 #include "core/read_only_file.h"
 #include "core/handoff.h"
@@ -9,6 +10,7 @@
 #include "models/deepseek_v41/engram_rows.h"
 #include "models/deepseek_v41/expert.h"
 #include "models/deepseek_v41/expert_state.h"
+#include "models/deepseek_v41/expert_host_budget.h"
 #include "models/deepseek_v41/cpu/canonical_expert.h"
 #include "models/deepseek_v41/prefill_plan.h"
 #include "models/deepseek_v41/prefill_memory.h"
@@ -188,7 +190,9 @@ struct SegmentExecution {
           ordinal(segment), route_prediction(c.num_hidden_layers), capacity(context),
           trace(std::move(hook)), audit(std::move(audit_hook)), options(execution_options),
           workspace(workspace_capacity(source, execution_device, context)),
-          engram_rows(source.storage(), c.engram), engram_workspace(c.engram.columns()),
+          engram_rows(source.storage(), c.engram),
+          engram_workspace(c.engram.columns(),
+                           static_cast<std::size_t>(options.engram_hot_bytes.value_or(0))),
           hashes(source.hasher().rows_per_token()),
           engram_host(c.engram.columns() * EngramRows::row_bytes), read_ring(65 * 4096) {
         device.bind_to_current_thread();
@@ -259,6 +263,18 @@ struct SegmentExecution {
             }
         }
         if (source_service) {
+            if (options.experts.device_auto) {
+                std::size_t free = 0, total = 0;
+                CUDA_CHECK(cudaMemGetInfo(&free, &total));
+                constexpr std::uint64_t frame_headroom = 1ULL << 30;
+                const auto reserve                     = options.prefill_headroom_bytes;
+                if (reserve > std::numeric_limits<std::uint64_t>::max() - frame_headroom ||
+                    free <= reserve + frame_headroom) {
+                    throw std::runtime_error("DeepSeek: insufficient free VRAM for expert pool");
+                }
+                options.experts.device_bytes = (free - reserve - frame_headroom) / 256 * 256;
+                options.experts.device_auto  = false;
+            }
             residency = std::make_unique<ExpertResidency>(model.storage(), 0, c.num_hidden_layers,
                                                           c.num_experts, device, options.experts);
         } else {
@@ -1052,42 +1068,79 @@ struct Program::Impl {
                 "DeepSeek Program: one context and cache budget per segment required");
         }
         std::vector<ExpertCacheOptions> budgets = options.segment_experts;
-        if (budgets.empty()) {
-            budgets.assign(devices.size(), options.experts);
-            if (devices.size() > 1 && (options.experts.host_auto || options.experts.host_bytes)) {
-                if (options.experts.host_auto && options.experts.host_bytes) {
-                    throw std::invalid_argument(
-                        "DeepSeek: automatic and explicit RAM budgets conflict");
+        const bool inherited_host_budgets       = budgets.empty();
+        if (budgets.empty()) { budgets.assign(devices.size(), options.experts); }
+        auto host_reserve =
+            (std::max<std::uint64_t>)(options.experts.host_reserve_bytes, 16ULL << 30);
+        for (auto& budget : budgets) {
+            budget.host_reserve_bytes =
+                (std::max<std::uint64_t>)(budget.host_reserve_bytes, 16ULL << 30);
+            host_reserve = std::max(host_reserve, budget.host_reserve_bytes);
+        }
+        const auto host_available = available_host_memory_bytes();
+        std::vector<bool> has_engram(devices.size());
+        std::uint64_t engram_owners = 0;
+        for (std::size_t index = 0; index < devices.size(); ++index) {
+            const auto range = model.segments()[index];
+            has_engram[index] =
+                std::any_of(c.engram.layers.begin(), c.engram.layers.end(),
+                            [&](auto layer) { return layer >= range.begin && layer < range.end; });
+            engram_owners += has_engram[index];
+        }
+        const auto host_usable = host_available > host_reserve ? host_available - host_reserve : 0;
+        const auto expected_hot_bytes = std::uint64_t(context) * c.engram.columns() *
+                                        (EngramRows::row_bytes + 32) * engram_owners;
+        const auto hot_total =
+            options.engram_hot_bytes.value_or(std::min(host_usable / 64, expected_hot_bytes));
+        if (hot_total > host_usable || (hot_total && !engram_owners)) {
+            throw std::invalid_argument(
+                "DeepSeek Engram hot-row budget exceeds shared Host ledger");
+        }
+        std::vector<std::uint64_t> hot_budgets(devices.size());
+        auto hot_remaining    = hot_total;
+        auto owners_remaining = engram_owners;
+        for (std::size_t index = 0; index < devices.size(); ++index) {
+            if (!has_engram[index]) { continue; }
+            hot_budgets[index] = hot_remaining / owners_remaining;
+            hot_remaining -= hot_budgets[index];
+            --owners_remaining;
+        }
+        if (std::any_of(budgets.begin(), budgets.end(),
+                        [](const auto& budget) { return budget.host_auto || budget.host_bytes; })) {
+            std::vector<std::uint64_t> useful(devices.size());
+            std::uint64_t total_useful = 0;
+            auto reserve               = host_reserve;
+            for (std::size_t index = 0; index < devices.size(); ++index) {
+                const auto range = model.segments()[index];
+                for (auto layer = range.begin; layer < range.end; ++layer) {
+                    useful[index] += model.storage().expert(layer, 0).bytes() * c.num_experts;
                 }
-                std::uint64_t useful = 0;
-                std::vector<std::uint64_t> sizes(devices.size());
-                for (std::size_t segment = 0; segment < devices.size(); ++segment) {
-                    const auto range = model.segments()[segment];
-                    for (auto layer = range.begin; layer < range.end; ++layer) {
-                        sizes[segment] += model.storage().expert(layer, 0).bytes() * c.num_experts;
-                    }
-                    useful += sizes[segment];
-                }
-                const auto available = available_host_memory_bytes();
-                const auto reserve   = options.experts.host_reserve_bytes;
-                if (reserve < (4ULL << 30) || reserve > (8ULL << 30) || available < reserve) {
-                    throw std::invalid_argument("DeepSeek: unavailable host reserve");
-                }
-                const auto headroom =
-                    std::min<std::uint64_t>(256ULL << 20, (available - reserve) / 16);
-                auto remaining = options.experts.host_auto
-                                     ? std::min(available - reserve - headroom, useful)
-                                     : options.experts.host_bytes;
-                for (std::size_t segment = 0; segment < devices.size(); ++segment) {
-                    const auto share = segment + 1 == devices.size()
+                total_useful += useful[index];
+                reserve = std::max(reserve, budgets[index].host_reserve_bytes);
+            }
+            if (inherited_host_budgets && options.experts.host_bytes &&
+                !options.experts.host_auto) {
+                auto remaining = options.experts.host_bytes;
+                for (std::size_t index = 0; index < devices.size(); ++index) {
+                    const auto share = index + 1 == devices.size()
                                            ? remaining
                                            : std::uint64_t(static_cast<long double>(remaining) *
-                                                           sizes[segment] / useful);
-                    budgets[segment].host_auto  = false;
-                    budgets[segment].host_bytes = share;
+                                                           useful[index] / total_useful);
+                    budgets[index].host_bytes = share;
                     remaining -= share;
-                    useful -= sizes[segment];
+                    total_useful -= useful[index];
                 }
+            }
+            std::vector<ExpertHostBudget> requests;
+            for (std::size_t index = 0; index < devices.size(); ++index) {
+                requests.push_back(
+                    {budgets[index].host_bytes, useful[index], budgets[index].host_auto});
+            }
+            const auto planned =
+                plan_expert_host_budgets(host_available - hot_total, reserve, requests);
+            for (std::size_t index = 0; index < devices.size(); ++index) {
+                budgets[index].host_auto  = false;
+                budgets[index].host_bytes = planned[index];
             }
         }
         const bool source_service =
@@ -1097,16 +1150,17 @@ struct Program::Impl {
                 [](const CpuMissOptions& cpu) { return cpu.mode != CpuMissMode::disabled; }) ||
             (options.layer_walk_prefill && devices.size() > 1) ||
             std::any_of(budgets.begin(), budgets.end(), [](const ExpertCacheOptions& budget) {
-                return budget.device_bytes || budget.host_bytes || budget.host_auto ||
-                       budget.prefetch;
+                return budget.device_bytes || budget.device_auto || budget.host_bytes ||
+                       budget.host_auto || budget.prefetch;
             });
         for (std::size_t index = 0; index < devices.size(); ++index) {
             if (!devices[index] || devices[index]->device != model.segments()[index].device) {
                 throw std::invalid_argument(
                     "DeepSeek Program: contexts differ from Model segments");
             }
-            auto per_segment    = options;
-            per_segment.experts = budgets[index];
+            auto per_segment             = options;
+            per_segment.experts          = budgets[index];
+            per_segment.engram_hot_bytes = hot_budgets[index];
             if (!options.segment_cpu_miss.empty()) {
                 per_segment.cpu_miss = options.segment_cpu_miss[index];
             }
@@ -1119,6 +1173,20 @@ struct Program::Impl {
                                                                     devices[index]->device,
                                                                     segments[index]->carry.bytes));
             }
+        }
+        for (std::size_t index = 0; index < segments.size(); ++index) {
+            if (!segments[index]->residency) { continue; }
+            segments[index]->residency->set_host_reader([this, index](std::uint32_t layer,
+                                                                      std::uint32_t expert,
+                                                                      std::span<std::byte> target) {
+                for (std::size_t peer = 0; peer < segments.size(); ++peer) {
+                    if (peer == index || !segments[peer]->residency) { continue; }
+                    if (segments[peer]->residency->copy_host_resident(layer, expert, target)) {
+                        return true;
+                    }
+                }
+                return false;
+            });
         }
         std::size_t worker = segments.size() - 1;
         if (options.prefill_moe_device >= 0) {
@@ -1144,6 +1212,13 @@ struct Program::Impl {
     }
 
     ~Impl() {
+        for (auto& segment : segments) {
+            if (segment->residency) {
+                try {
+                    segment->residency->cancel_prefetch();
+                } catch (...) {}
+            }
+        }
         for (auto& segment : segments) {
             segment->device.bind_to_current_thread_noexcept();
             cudaStreamSynchronize(segment->stream());
@@ -1500,7 +1575,7 @@ ProgramState Program::save_state() const {
         reserve = std::max(reserve, options.host_reserve_bytes);
     }
     if (available < reserve || estimate > available - reserve) {
-        throw std::runtime_error("DeepSeek snapshot: host reserve would be consumed");
+        throw ProgramStateCapacityError("DeepSeek snapshot: host reserve would be consumed");
     }
     const auto download = [&](const DeviceBuffer& source, std::vector<std::byte>& target,
                               std::size_t bytes) {
@@ -1612,7 +1687,12 @@ std::uint64_t Program::expert_read_bytes() const noexcept {
 std::vector<ProgramStats> Program::segment_stats() const {
     std::vector<ProgramStats> result;
     for (const auto& segment : impl_->segments) {
-        auto counters = segment->counters;
+        auto counters                = segment->counters;
+        const auto engram            = segment->engram_workspace.counters();
+        counters.engram_hot_bytes    = segment->engram_workspace.hot_cache_bytes();
+        counters.engram_hits         = engram.cache_hits;
+        counters.engram_misses       = engram.cache_misses;
+        counters.engram_mapped_bytes = engram.bytes;
         if (segment->residency) {
             counters.experts = segment->residency->stats();
         } else {
@@ -1623,11 +1703,55 @@ std::vector<ProgramStats> Program::segment_stats() const {
     return result;
 }
 
+MemorySummary Program::memory_summary() const {
+    MemorySummary result;
+    result.device      = impl_->segments.front()->device.device;
+    result.max_context = result.kv_capacity = impl_->capacity;
+    result.kv_cache                         = KvCacheStorage::BFloat16;
+    result.weights.capacity_bytes           = impl_->model.stats().device_capacity_bytes;
+    for (const auto& segment : impl_->segments) {
+        result.sequence.capacity_bytes += segment->carry.bytes + segment->metadata.bytes;
+        result.weights.capacity_bytes +=
+            segment->frequency_window.bytes + segment->frequency_compressed.bytes;
+        const auto scratch = segment->expert_device.bytes + segment->engram_device.bytes;
+        result.workspace.capacity_bytes += segment->workspace.capacity() + scratch;
+        result.workspace.used_bytes += segment->workspace.used() + scratch;
+        result.workspace.peak_used_bytes += segment->workspace.peak_used() + scratch;
+        if (segment->residency) {
+            const auto cache = segment->residency->stats();
+            result.weights.capacity_bytes += cache.device_capacity;
+            result.workspace.capacity_bytes += cache.landing_bytes;
+            result.workspace.used_bytes += cache.landing_bytes;
+            result.workspace.peak_used_bytes += cache.landing_bytes;
+        }
+        for (const auto& layer : segment->layers) {
+            const auto bytes = layer.window.bytes + layer.latents.bytes + layer.keys.bytes +
+                               layer.tail_values.bytes + layer.tail_logits.bytes;
+            result.kv_payload_bytes += bytes;
+            result.sequence.capacity_bytes += bytes;
+        }
+    }
+    result.weights.used_bytes = result.weights.peak_used_bytes = result.weights.capacity_bytes;
+    result.sequence.used_bytes = result.sequence.peak_used_bytes = result.sequence.capacity_bytes;
+    result.workspace_logical_peak_bytes                          = result.workspace.peak_used_bytes;
+    result.runtime_reservation_bytes =
+        result.sequence.capacity_bytes + result.workspace.capacity_bytes;
+    return result;
+}
+
+void Program::reset_memory_peaks() noexcept {
+    for (const auto& segment : impl_->segments) { segment->workspace.reset_peak(); }
+}
+
 ProgramStats Program::stats() const {
     ProgramStats result;
     result.handoff_seconds = impl_->handoff_seconds;
     result.handoff_bytes   = impl_->handoff_bytes;
     for (const auto& counters : segment_stats()) {
+        result.engram_hot_bytes += counters.engram_hot_bytes;
+        result.engram_hits += counters.engram_hits;
+        result.engram_misses += counters.engram_misses;
+        result.engram_mapped_bytes += counters.engram_mapped_bytes;
         result.attention_seconds += counters.attention_seconds;
         result.shared_expert_seconds += counters.shared_expert_seconds;
         result.routed_compute_seconds += counters.routed_compute_seconds;
@@ -1659,6 +1783,28 @@ ExpertClassCache::SavedState Program::expert_state() const {
         states.push_back(segment->residency->saved_state());
     }
     return merge_expert_device_states(states, impl_->c.num_hidden_layers, impl_->c.num_experts);
+}
+
+std::uint32_t Program::initialize_experts(const ExpertClassCache::SavedState& profile) {
+    if (impl_->next != 0 || impl_->poisoned) {
+        throw std::logic_error("DeepSeek: initial expert fill requires an unused Program");
+    }
+    const auto ranked =
+        expert_initial_state(profile, impl_->c.num_hidden_layers, impl_->c.num_experts);
+    std::uint32_t loaded = 0;
+    for (const auto& segment : impl_->segments) {
+        if (!segment->residency) {
+            throw std::logic_error("DeepSeek: initial expert fill requires residency");
+        }
+        auto local = ranked;
+        std::erase_if(local.ranked, [&](std::uint32_t key) {
+            const auto layer = key / impl_->c.num_experts;
+            return layer < segment->ownership.begin || layer >= segment->ownership.end;
+        });
+        loaded += segment->residency->warm_start(local, 64,
+                                                 static_cast<std::uint32_t>(local.ranked.size()));
+    }
+    return loaded;
 }
 
 std::uint32_t Program::warm_start_experts(const ExpertClassCache::SavedState& state,

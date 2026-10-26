@@ -1,0 +1,175 @@
+#include "runtime/engine/deepseek_v41_instance.h"
+
+#include "artifact/reader.h"
+#include "core/startup.h"
+#include "models/registry.h"
+#include "models/deepseek_v41/frontend/artifact_adapter.h"
+#include "runtime/engine/deepseek_v41_options.h"
+#include "runtime/engine/deepseek_v41_score.h"
+#include "runtime/engine/deepseek_v41_native_options.h"
+#include "models/qwen4_exp/program/expert_cache/expert_state.h"
+#include "runtime/engine/device_set.h"
+
+#include <chrono>
+#include <cstdlib>
+#include <cstdio>
+#include <set>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+
+namespace infernix::runtime {
+
+bool artifact_is_deepseek_v41(const std::filesystem::path& path) {
+    const artifact::Reader reader(path);
+    const auto& config = reader.directory().component("text").config;
+    return config.value("model_type", "") == "deepseek_v41" &&
+           config.at("architectures") == artifact::Json::array({"DeepseekV41ForCausalLM"});
+}
+
+DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
+                                       std::span<DeviceContext* const> devices,
+                                       const EngineOptions& options)
+    : capacity_(options.max_context), vocab_size_(model.config().vocab_size) {
+    namespace native     = models::deepseek_v41;
+    auto program_options = deepseek_v41_native_options(
+        options, [](std::string_view key) -> std::optional<std::string> {
+            const std::string name(key);
+            if (const auto* value = std::getenv(name.c_str())) { return std::string(value); }
+            return {};
+        });
+    profile_ = program_options.profile;
+    native_ =
+        std::make_unique<native::Program>(model, devices, capacity_, native::Program::Trace{},
+                                          native::Program::Audit{}, std::move(program_options));
+    initialize_generation(options);
+    native::ExpertClassCache::SavedState initial_profile;
+    expert_state_path_ = options.expert_state_path;
+    if (!expert_state_path_.empty()) {
+        artifact::Reader identity_reader(options.artifact_path);
+        expert_identity_               = "deepseek_v41:";
+        static constexpr char digits[] = "0123456789abcdef";
+        for (const auto byte : identity_reader.artifact_id()) {
+            const auto value = std::to_integer<unsigned>(byte);
+            expert_identity_ += digits[value >> 4];
+            expert_identity_ += digits[value & 15];
+        }
+        const auto keys  = model.config().num_hidden_layers * model.config().num_experts;
+        const auto saved = models::qwen4_exp::expert_cache::load_expert_state(
+            expert_state_path_, expert_identity_, keys);
+        if (saved.state) { initial_profile = *saved.state; }
+    }
+    const auto fill_started = std::chrono::steady_clock::now();
+    const auto initialized  = native_->initialize_experts(initial_profile);
+    if (profile_) {
+        std::fprintf(
+            stderr, "deepseek_initial_fill keys=%u read_bytes=%llu seconds=%.6f\n", initialized,
+            static_cast<unsigned long long>(native_->expert_read_bytes()),
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_started).count());
+    }
+}
+
+ScoreResult DeepSeekV41Program::causal_score(models::deepseek_v41::PreparedPrompt&& prompt,
+                                             std::uint32_t first_target,
+                                             const ScoreOptions& options) {
+    return score_deepseek_v41_sequence(*native_, prompt.token_ids(), capacity_, vocab_size_,
+                                       first_target, options);
+}
+
+MemorySummary DeepSeekV41Program::memory_summary() const {
+    auto summary      = native_->memory_summary();
+    const auto prefix = physical_usage();
+    summary.host_context_capacity_bytes += prefix.capacity.host_bytes;
+    summary.host_context_occupied_bytes += prefix.occupied.host_bytes;
+    return summary;
+}
+
+void DeepSeekV41Program::reset_memory_peaks() noexcept {
+    try {
+        native_->reset_memory_peaks();
+    } catch (...) {}
+}
+
+void DeepSeekV41Program::persist_expert_state() noexcept {
+    if (expert_state_path_.empty() || expert_state_saved_ || !native_) { return; }
+    try {
+        const auto error = models::qwen4_exp::expert_cache::save_expert_state(
+            expert_state_path_, expert_identity_, native_->expert_state());
+        expert_state_saved_ = error.empty();
+    } catch (...) {}
+}
+
+DeepSeekV41Instance::DeepSeekV41Instance(std::unique_ptr<models::deepseek_v41::Model> source,
+                                         std::span<DeviceContext* const> devices,
+                                         const EngineOptions& options)
+    : model(std::move(source)),
+      frontend(models::deepseek_v41::make_artifact_frontend(
+          options.artifact_path, model->config().vocab_size, options.max_context,
+          options.chat_template_path, options.purpose == EnginePurpose::Generation)),
+      capacity(options.max_context),
+      program(std::make_unique<DeepSeekV41Program>(*model, devices, options)) {
+    const auto memory                               = program->memory_summary();
+    kv_capacity_resolution.mode                     = memory.kv_capacity_mode;
+    kv_capacity_resolution.resolved_tokens          = memory.kv_capacity;
+    kv_capacity_resolution.main_page_groups         = memory.kv_capacity_page_groups;
+    kv_capacity_resolution.maximum_main_page_groups = memory.kv_capacity_max_page_groups;
+    kv_capacity_resolution.minimum_runtime_reservation_bytes =
+        memory.minimum_runtime_reservation_bytes;
+    kv_capacity_resolution.bytes_per_additional_main_page_group =
+        memory.kv_capacity_increment_bytes;
+    kv_capacity_resolution.runtime_reservation_bytes     = memory.runtime_reservation_bytes;
+    kv_capacity_resolution.available_after_weights_bytes = memory.available_after_weights_bytes;
+    kv_capacity_resolution.available_after_startup_bytes = memory.available_after_startup_bytes;
+    kv_capacity_resolution.automatic_headroom_bytes      = memory.vram_headroom_bytes;
+    kv_capacity_resolution.planned_slack_bytes           = memory.planned_slack_bytes;
+}
+
+ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options,
+                                              std::span<DeviceContext* const> devices) {
+    validate_deepseek_v41_options(options);
+    if (devices.empty() || devices.size() != options.devices.size()) {
+        throw std::invalid_argument(
+            "DeepSeek Engine device contexts do not match selected devices");
+    }
+    const auto started = std::chrono::steady_clock::now();
+    StartupPhaseScope phase(options.startup_observer, StartupPhase::TargetPlan);
+    artifact::Reader reader(options.artifact_path);
+    const auto config =
+        models::deepseek_v41::parse_text_config(reader.directory().component("text").config);
+    if (options.max_context > config.max_position_embeddings) {
+        throw std::invalid_argument("DeepSeek max_context exceeds the artifact context limit");
+    }
+    auto ends = layer_split_ends(options, config.num_hidden_layers);
+    if (ends.empty()) { ends.push_back(config.num_hidden_layers); }
+    auto model =
+        std::make_unique<models::deepseek_v41::Model>(options.artifact_path, devices, ends);
+    auto instance     = std::make_unique<DeepSeekV41Instance>(std::move(model), devices, options);
+    const auto& stats = instance->model->stats();
+    LoadSummary load;
+    load.architecture = models::architecture_name(models::Architecture::DeepSeekV41);
+    load.model_name   = "deepseek-v4.1-flash";
+    load.load_seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    load.upload_seconds       = stats.upload_seconds;
+    load.artifact_bytes_read  = stats.read_bytes;
+    load.host_to_device_bytes = stats.h2d_bytes;
+    load.peak_staging_bytes   = stats.peak_staging_bytes;
+    load.device_object_count  = stats.device_object_count;
+    load.host_object_count    = stats.host_object_count;
+    std::set<std::string> formats;
+    for (const auto& object : reader.directory().objects) {
+        if (const auto* tensor = std::get_if<artifact::TensorObject>(&object)) {
+            formats.insert(tensor->format);
+        }
+    }
+    load.weight_formats.assign(formats.begin(), formats.end());
+    ModelMetadata metadata;
+    metadata.model_id       = load.model_name;
+    metadata.vocab_size     = config.vocab_size;
+    metadata.embedding_size = config.hidden_size;
+    metadata.native_context = config.max_position_embeddings;
+    phase.complete();
+    return {std::move(instance), std::move(load), std::move(metadata)};
+}
+
+} // namespace infernix::runtime

@@ -1,0 +1,259 @@
+#include "runtime/engine/deepseek_v41_options.h"
+#include "runtime/engine/deepseek_v41_score.h"
+#include "runtime/engine/deepseek_v41_sampling.h"
+#include "runtime/engine/deepseek_v41_native_options.h"
+#include "runtime/engine/deepseek_v41_runtime_types.h"
+#include <map>
+#include <type_traits>
+#include "models/registry.h"
+
+#include <array>
+#include <cmath>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+
+namespace {
+
+using namespace infernix;
+namespace runtime = infernix::runtime;
+
+void require(bool condition, const char* message) {
+    if (!condition) { throw std::runtime_error(message); }
+}
+
+template <class Action>
+void rejects(Action action) {
+    try {
+        action();
+    } catch (const std::exception&) { return; }
+    throw std::runtime_error("invalid adapter request accepted");
+}
+
+struct NativeOracle {
+    std::vector<TokenId> consumed;
+    std::uint32_t resets = 0;
+
+    void reset() {
+        consumed.clear();
+        ++resets;
+    }
+
+    std::vector<float> step(TokenId token) {
+        consumed.push_back(token);
+        const float center = static_cast<float>(consumed.size());
+        return {center, 0, -center, 0};
+    }
+
+    std::vector<float> prefill(std::span<const TokenId> tokens) {
+        std::vector<float> result;
+        for (const auto token : tokens) { result = step(token); }
+        return result;
+    }
+};
+
+void score_alignment() {
+    const std::vector<TokenId> tokens{3, 2, 1, 0};
+    ScoreOptions options;
+    options.top_k                   = 3;
+    options.candidates_per_position = 2;
+    options.candidates              = {0, 3, 2, 2};
+    NativeOracle native;
+    const auto result = runtime::score_deepseek_v41_sequence(native, tokens, 4, 4, 2, options);
+    require(native.consumed == std::vector<TokenId>({3, 2, 1}),
+            "target leaked into its predictors");
+    require(native.resets == 1 && result.logprobs.size() == 2, "score reset/count");
+    require(result.top_ids == std::vector<TokenId>({0, 1, 3, 0, 1, 3}),
+            "top-k ties must use token ID");
+    for (std::size_t row = 0; row < 2; ++row) {
+        const double center = static_cast<double>(row + 2);
+        const std::array<double, 4> probabilities{std::exp(center), 1, std::exp(-center), 1};
+        const double partition =
+            probabilities[0] + probabilities[1] + probabilities[2] + probabilities[3];
+        const auto expected = std::log(probabilities[tokens[row + 2]] / partition);
+        require(std::abs(result.logprobs[row] - expected) < 1e-6, "independent causal probability");
+        for (std::size_t column = 0; column < 2; ++column) {
+            const auto candidate            = options.candidates[row * 2 + column];
+            const double candidate_expected = std::log(probabilities[candidate] / partition);
+            require(std::abs(result.candidate_logprobs[row * 2 + column] - candidate_expected) <
+                        1e-6,
+                    "position-major candidates");
+        }
+    }
+    const auto repeated = runtime::score_deepseek_v41_sequence(native, tokens, 4, 4, 2, options);
+    require(native.resets == 2 && result.logprobs == repeated.logprobs,
+            "score windows must reset state");
+    options.candidates[0] = 4;
+    rejects([&] { (void)runtime::score_deepseek_v41_sequence(native, tokens, 4, 4, 2, options); });
+    require(native.resets == 2, "invalid request must not advance or reset Program");
+    rejects([&] {
+        (void)runtime::score_deepseek_v41_sequence(native, tokens, 4, 4, 0, ScoreOptions{});
+    });
+    rejects([&] {
+        (void)runtime::score_deepseek_v41_sequence(native, tokens, 3, 4, 1, ScoreOptions{});
+    });
+    const auto all = runtime::score_deepseek_v41_sequence(native, tokens, 4, 4, 1, ScoreOptions{});
+    require(all.logprobs.size() == 3 && native.consumed.size() == 3, "first target one alignment");
+    const auto last = runtime::score_deepseek_v41_sequence(native, tokens, 4, 4, 3, ScoreOptions{});
+    require(last.logprobs.size() == 1 && native.consumed.size() == 3, "last target alignment");
+}
+
+void score_boundaries() {
+    ScoreResult result;
+    const std::array<float, 4> logits{10000, -10000, 10000, 0};
+    runtime::append_deepseek_v41_scores(logits, 0, 4, {}, result);
+    require(result.top_ids == std::vector<TokenId>({0, 2, 3, 1}), "large logits order");
+    require(std::abs(result.logprobs.front() + std::log(2.0)) < 1e-6, "stable logsumexp");
+    const auto count = result.logprobs.size();
+    rejects([&] { runtime::append_deepseek_v41_scores(logits, -1, 1, {}, result); });
+    rejects([&] { runtime::append_deepseek_v41_scores(logits, 0, 5, {}, result); });
+    const std::array<float, 2> nan{0, std::numeric_limits<float>::quiet_NaN()};
+    rejects([&] { runtime::append_deepseek_v41_scores(nan, 0, 0, {}, result); });
+    const std::array<float, 2> infinity{0, std::numeric_limits<float>::infinity()};
+    rejects([&] { runtime::append_deepseek_v41_scores(infinity, 0, 0, {}, result); });
+    require(result.logprobs.size() == count, "invalid score rows must not publish");
+}
+
+void options_and_dispatch() {
+    namespace models = infernix::models;
+    require(models::resolve_architecture("DeepseekV41ForCausalLM", "deepseek_v41") ==
+                models::Architecture::DeepSeekV41,
+            "DeepSeek pair");
+    require(models::resolve_architecture("Qwen4ExpForCausalLM", "qwen4_exp_text") ==
+                models::Architecture::Qwen4Exp,
+            "Qwen pair");
+    rejects([] { (void)models::resolve_architecture("DeepseekV41ForCausalLM", "qwen4_exp_text"); });
+    EngineOptions options;
+    options.artifact_path = "synthetic.infernix";
+    runtime::validate_deepseek_v41_options(options);
+    const auto generation = runtime::normalize_deepseek_v41_options(options);
+    require(generation.max_pending_requests == options.max_pending_requests &&
+                generation.context_cache.enabled,
+            "generation uses common bounded FIFO and Host prefix cache");
+    options.purpose       = EnginePurpose::CausalScoring;
+    const auto normalized = runtime::normalize_deepseek_v41_options(options);
+    require(normalized.devices == std::vector<int>{0} && !normalized.context_cache.enabled &&
+                !normalized.use_cuda_graph && normalized.max_concurrency == 1,
+            "scoring must not advertise generation resources");
+    options.devices = {0, 1};
+    rejects([&] { runtime::validate_deepseek_v41_options(options); });
+    options.layer_split = 20;
+    runtime::validate_deepseek_v41_options(options);
+    options.devices = {0, 0};
+    rejects([&] { runtime::validate_deepseek_v41_options(options); });
+    options.devices          = {0, 1};
+    options.layer_split_auto = true;
+    rejects([&] { runtime::validate_deepseek_v41_options(options); });
+    options.layer_split_auto = false;
+    options.max_concurrency  = 2;
+    rejects([&] { runtime::validate_deepseek_v41_options(options); });
+    options.max_concurrency = 1;
+    options.kv_cache        = KvCacheStorage::Int8Group64;
+    rejects([&] { runtime::validate_deepseek_v41_options(options); });
+}
+
+void sampling_and_contract() {
+    const std::array<float, 4> logits{2, 2, 1, -1};
+    std::array<std::uint32_t, 4> frequencies{};
+    ResolvedSamplingParameters sampling;
+    std::mt19937_64 random(42);
+    require(runtime::sample_deepseek_logits(logits, sampling, frequencies, random) == 0,
+            "greedy ties use ascending IDs");
+    frequencies[0]             = 3;
+    sampling.frequency_penalty = 1;
+    require(runtime::sample_deepseek_logits(logits, sampling, frequencies, random) == 1,
+            "history penalties applied before greedy");
+    sampling.temperature = 1;
+    sampling.top_k       = 1;
+    for (int draw = 0; draw < 10; ++draw) {
+        require(runtime::sample_deepseek_logits(logits, sampling, frequencies, random) == 1,
+                "top-k singleton support");
+    }
+    sampling.top_k = 0;
+    sampling.min_p = 1;
+    require(runtime::sample_deepseek_logits(logits, sampling, frequencies, random) == 1,
+            "min-p maximum support");
+    sampling.min_p = 0;
+    sampling.top_p = 0.01F;
+    require(runtime::sample_deepseek_logits(logits, sampling, frequencies, random) == 1,
+            "top-p retains one token");
+    sampling.top_p = 0;
+    rejects([&] { runtime::validate_deepseek_sampling(sampling); });
+    sampling.top_p = 1;
+    const std::array<float, 4> invalid{0, 1, std::numeric_limits<float>::quiet_NaN(), 2};
+    rejects([&] { (void)runtime::sample_deepseek_logits(invalid, sampling, frequencies, random); });
+    namespace contract = runtime::deepseek_v41_contract;
+    static_assert(!std::is_copy_constructible_v<contract::PendingBatch>);
+    contract::PendingBatch source;
+    source.owner_       = &random;
+    source.row_count_   = 1;
+    source.transaction_ = 4;
+    contract::PendingBatch moved(std::move(source));
+    require(moved.row_count() == 1 && source.row_count() == 0 && !source.owner_,
+            "pending ownership moves exactly once");
+    contract::RequestBasePlan plan;
+    plan.tokens = {1, 2, 3};
+    require(plan.prefix_shortlist_key(2) == plan.prefix_shortlist_key(2) &&
+                !plan.prefix_shortlist_key(4),
+            "bounded prefix key");
+    EngineOptions engine;
+    engine.devices          = {0, 1};
+    engine.expert_ram_bytes = 1024;
+    std::map<std::string, std::string> environment{{"INFERNIX_DEEPSEEK_EXPERT_VRAM_BYTES", "4096"},
+                                                   {"INFERNIX_DEEPSEEK_CPU_WORKERS", "6"},
+                                                   {"INFERNIX_DEEPSEEK_CPU_MISS_1", "upload"},
+                                                   {"INFERNIX_DEEPSEEK_PROMOTION_BYTES", "64"}};
+    const auto read = [&](std::string_view name) -> std::optional<std::string> {
+        const auto found = environment.find(std::string(name));
+        return found == environment.end() ? std::nullopt : std::optional(found->second);
+    };
+    const auto native = runtime::deepseek_v41_native_options(engine, read);
+    require(native.experts.host_bytes == 1024 && !native.experts.host_auto &&
+                native.experts.device_bytes == 4096 && !native.experts.device_auto,
+            "native receives total Host budget and per-device VRAM cap");
+    require(native.experts.host_reserve_bytes >= (16ULL << 30),
+            "DeepSeek always leaves the user-requested 16 GiB RAM reserve");
+    require(native.cpu_miss.workers == 6 && native.segment_cpu_miss.size() == 2 &&
+                native.segment_cpu_miss[1].mode == models::deepseek_v41::CpuMissMode::upload,
+            "global and segment CPU options");
+    environment["INFERNIX_DEEPSEEK_EXPERT_VRAM_BYTES_0"] = "512";
+    const auto split = runtime::deepseek_v41_native_options(engine, read);
+    require(split.segment_experts.size() == 2 && split.segment_experts[0].device_bytes == 512 &&
+                split.segment_experts[0].host_bytes + split.segment_experts[1].host_bytes == 1024,
+            "per-device VRAM overrides preserve a single total Host budget");
+    engine.expert_ram_bytes.reset();
+    const auto automatic = runtime::deepseek_v41_native_options(engine, read);
+    require(automatic.segment_experts[0].host_auto && automatic.segment_experts[1].host_auto,
+            "per-device VRAM overrides preserve global automatic Host budgeting");
+    environment.erase("INFERNIX_DEEPSEEK_EXPERT_VRAM_BYTES");
+    const auto automatic_vram = runtime::deepseek_v41_native_options(engine, read);
+    require(!automatic_vram.segment_experts[0].device_auto &&
+                automatic_vram.segment_experts[1].device_auto,
+            "only unspecified GPU pools use automatic free-VRAM budgets");
+    environment["INFERNIX_DEEPSEEK_EXPERT_RAM_BYTES_0"] = "128";
+    const auto mixed = runtime::deepseek_v41_native_options(engine, read);
+    require(!mixed.segment_experts[0].host_auto && mixed.segment_experts[0].host_bytes == 128 &&
+                mixed.segment_experts[1].host_auto,
+            "explicit segment Host budget overrides only that segment");
+    environment["INFERNIX_DEEPSEEK_CPU_WORKERS"] = "7";
+    rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
+    environment.erase("INFERNIX_DEEPSEEK_CPU_WORKERS");
+    environment["INFERNIX_DEEPSEEK_CPU_GFLOPS"] = "nan";
+    rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
+}
+
+} // namespace
+
+int main() {
+    try {
+        score_alignment();
+        score_boundaries();
+        options_and_dispatch();
+        sampling_and_contract();
+        std::cout << "DeepSeek Engine adapter CPU checks passed\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

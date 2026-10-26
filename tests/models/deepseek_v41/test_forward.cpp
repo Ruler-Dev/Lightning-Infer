@@ -81,7 +81,9 @@ int main(int argc, char** argv) {
         std::vector<std::uint64_t> segment_upload_bytes;
         std::vector<double> segment_upload_seconds;
         std::filesystem::path expert_state_path;
-        const bool replay_enabled = argc >= 5 && std::string_view(argv[4]) == "--replay";
+        bool expert_initialize           = false;
+        std::uint64_t initial_read_bytes = 0;
+        const bool replay_enabled        = argc >= 5 && std::string_view(argv[4]) == "--replay";
         if (replay_enabled && audit_enabled) {
             throw std::invalid_argument("boundary audit and chunk replay must run separately");
         }
@@ -103,7 +105,14 @@ int main(int argc, char** argv) {
                 execution_options.experts.host_bytes = bytes_option(argument.substr(18));
             }
             if (argument == "--expert-host-auto") { execution_options.experts.host_auto = true; }
+            if (argument == "--expert-initialize") { expert_initialize = true; }
+            if (argument == "--expert-device-auto") {
+                execution_options.experts.device_auto = true;
+            }
             if (argument == "--expert-prefetch") { execution_options.experts.prefetch = true; }
+            if (argument.starts_with("--engram-hot-mib=")) {
+                execution_options.engram_hot_bytes = bytes_option(argument.substr(17));
+            }
             if (argument.starts_with("--prefill-moe-device=")) {
                 execution_options.prefill_moe_device = std::stoi(std::string(argument.substr(21)));
             }
@@ -296,6 +305,7 @@ int main(int argc, char** argv) {
                 : Program::Audit{},
             execution_options);
         std::string expert_identity;
+        ExpertClassCache::SavedState initial_profile;
         if (!expert_state_path.empty()) {
             artifact::Reader identity_reader(argv[1]);
             expert_identity             = "deepseek_v41:";
@@ -308,7 +318,9 @@ int main(int argc, char** argv) {
             const auto state = expert_state_io::load_expert_state(
                 expert_state_path, expert_identity,
                 model.config().num_hidden_layers * model.config().num_experts);
-            if (state.state) {
+            if (state.state && expert_initialize) {
+                initial_profile = *state.state;
+            } else if (state.state) {
                 const auto loaded = program.warm_start_experts(*state.state, 64,
                                                                model.config().num_hidden_layers *
                                                                    model.config().num_experts);
@@ -316,6 +328,16 @@ int main(int argc, char** argv) {
             } else {
                 std::printf("expert_warm_start=none reason=%s\n", state.message.c_str());
             }
+        }
+        if (expert_initialize) {
+            const auto started = std::chrono::steady_clock::now();
+            const auto loaded  = program.initialize_experts(initial_profile);
+            initial_read_bytes = program.expert_read_bytes();
+            std::printf(
+                "expert_initial_fill keys=%u read_bytes=%llu seconds=%.6f\n", loaded,
+                static_cast<unsigned long long>(initial_read_bytes),
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+            std::fflush(stdout);
         }
         const auto write_logits = [&](std::uint32_t position, const std::vector<float>& values) {
             emit(2, position, std::numeric_limits<std::uint32_t>::max(), values);
@@ -329,9 +351,16 @@ int main(int argc, char** argv) {
             }
         };
         const auto forward = [&](std::int32_t token) {
-            const auto position = program.position();
-            const auto started  = std::chrono::steady_clock::now();
-            auto result         = program.step(token);
+            const auto position     = program.position();
+            const auto started      = std::chrono::steady_clock::now();
+            const auto bytes_before = program.expert_read_bytes();
+            auto result             = program.step(token);
+            if (expert_initialize) {
+                std::printf(
+                    "expert_step_spill position=%u bytes=%llu\n", position,
+                    static_cast<unsigned long long>(program.expert_read_bytes() - bytes_before));
+                std::fflush(stdout);
+            }
             if (execution_options.profile) {
                 std::printf(
                     "forward_wall position=%u seconds=%.6f\n", position,
@@ -442,8 +471,18 @@ int main(int argc, char** argv) {
             }
             std::puts("reset_and_irregular_chunks=BIT_IDENTICAL");
         }
+        std::printf(
+            "expert_runtime_read_bytes=%llu initial_read_bytes=%llu\n",
+            static_cast<unsigned long long>(program.expert_read_bytes() - initial_read_bytes),
+            static_cast<unsigned long long>(initial_read_bytes));
         const auto profile = program.stats();
         const auto& cache  = profile.experts;
+        std::printf("engram_hot bytes=%llu hits=%llu misses=%llu mapped_row_bytes=%llu "
+                    "physical_disk_bytes=unknown\n",
+                    static_cast<unsigned long long>(profile.engram_hot_bytes),
+                    static_cast<unsigned long long>(profile.engram_hits),
+                    static_cast<unsigned long long>(profile.engram_misses),
+                    static_cast<unsigned long long>(profile.engram_mapped_bytes));
         std::printf(
             "expert_cache requests=%llu gpu_hits=%llu host_hits=%llu source_loads=%llu "
             "gpu_capacity=%llu host_capacity=%llu upload_bytes=%llu landing_each_tier=%llu\n",

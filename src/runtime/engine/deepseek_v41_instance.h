@@ -1,0 +1,185 @@
+#pragma once
+
+#include "models/deepseek_v41/frontend/execution_adapter.h"
+#include "models/deepseek_v41/program.h"
+#include "runtime/contract/resources.h"
+#include "runtime/engine/deepseek_v41_runtime_types.h"
+
+namespace infernix::runtime {
+
+[[nodiscard]] bool artifact_is_deepseek_v41(const std::filesystem::path& path);
+
+class DeepSeekV41Program {
+public:
+    DeepSeekV41Program(const models::deepseek_v41::Model& model,
+                       std::span<DeviceContext* const> devices, const EngineOptions& options);
+    [[nodiscard]] ScoreResult causal_score(models::deepseek_v41::PreparedPrompt&& prompt,
+                                           std::uint32_t first_target, const ScoreOptions& options);
+    [[nodiscard]] MemorySummary memory_summary() const;
+    void reset_memory_peaks() noexcept;
+    ~DeepSeekV41Program();
+    deepseek_v41_contract::RequestBasePlan plan_request(models::deepseek_v41::PreparedPrompt&&,
+                                                        const ResolvedExecutionOptions&);
+    std::optional<deepseek_v41_contract::SourceCandidate>
+    inspect_source(const deepseek_v41_contract::RequestBasePlan&,
+                   std::optional<deepseek_v41_contract::CheckpointHandle>, bool = false,
+                   std::span<const deepseek_v41_contract::CheckpointHandle> = {},
+                   std::span<const deepseek_v41_contract::CheckpointHandle> = {}) const;
+    deepseek_v41_contract::BindingReservation start_binding(
+        const deepseek_v41_contract::RequestBasePlan&, LaneId,
+        const deepseek_v41_contract::SourceCandidate&,
+        deepseek_v41_contract::ResumeState*      = nullptr,
+        deepseek_v41_contract::ExecutionUnitKind = deepseek_v41_contract::ExecutionUnitKind::Decode,
+        std::uint32_t                            = 1);
+    deepseek_v41_contract::ContextProgress poll_context(CancellationFlagView);
+    bool has_context_transaction() const noexcept;
+    bool context_blocks(deepseek_v41_contract::SequenceHandle) const noexcept;
+
+    bool recovery_pending(deepseek_v41_contract::SequenceHandle) const noexcept { return false; }
+
+    ResourceReservation reserve_units(std::span<const deepseek_v41_contract::ExecutionUnit>);
+
+    void release_units(std::span<const deepseek_v41_contract::SequenceHandle>) noexcept {}
+
+    deepseek_v41_contract::PrefillProgress advance_prefill(deepseek_v41_contract::SequenceHandle,
+                                                           ExecutionTiming*   = nullptr,
+                                                           TokenMaskProvider* = nullptr);
+    deepseek_v41_contract::PendingBatch
+    decode(std::span<const deepseek_v41_contract::SequenceHandle>, std::span<const RoundBudget>,
+           ExecutionTiming* = nullptr, TokenMaskProvider* = nullptr);
+    deepseek_v41_contract::CommitResult commit(deepseek_v41_contract::PendingBatch&&,
+                                               std::span<const CommitDecision>,
+                                               CommitObservation = CommitObservation::AllRows,
+                                               ExecutionTiming*  = nullptr);
+    deepseek_v41_contract::DiscardResult
+    abort_pending(deepseek_v41_contract::PendingBatch&&) noexcept;
+    deepseek_v41_contract::FinishResult finish(deepseek_v41_contract::SequenceHandle) noexcept;
+    deepseek_v41_contract::AbortResult abort(deepseek_v41_contract::SequenceHandle) noexcept;
+    void fail_all_cleanup() noexcept;
+    void shutdown_cleanup() noexcept;
+    bool recover_after_failure(bool);
+    deepseek_v41_contract::PhysicalUsageSnapshot physical_usage() const noexcept;
+    deepseek_v41_contract::ReplayProgress advance_replay(deepseek_v41_contract::SequenceHandle,
+                                                         ExecutionTiming* = nullptr);
+    ExecutionTiming append_forced_tokens(std::span<const deepseek_v41_contract::SequenceHandle>,
+                                         std::span<const TokenId>, std::uint32_t,
+                                         std::span<const std::optional<std::uint32_t>>,
+                                         ExecutionTiming* = nullptr);
+
+    bool valid_checkpoint(deepseek_v41_contract::CheckpointHandle) const noexcept { return false; }
+
+    bool release_checkpoint(deepseek_v41_contract::CheckpointHandle) noexcept { return false; }
+
+    deepseek_v41_contract::CheckpointMetadata
+        checkpoint_metadata(deepseek_v41_contract::CheckpointHandle) const;
+    deepseek_v41_contract::PrefixShortlistKey
+    checkpoint_key(deepseek_v41_contract::CheckpointHandle, std::uint32_t) const;
+
+    ContextResourceUsage
+    checkpoint_footprint(std::span<const deepseek_v41_contract::CheckpointHandle>) const {
+        return {};
+    }
+
+    std::uint32_t checkpoint_recovery_frontier(deepseek_v41_contract::CheckpointHandle,
+                                               const deepseek_v41_contract::RequestBasePlan&,
+                                               std::uint32_t) const {
+        return 0;
+    }
+
+    std::uint64_t
+    checkpoint_recovery_loss(std::span<const deepseek_v41_contract::CheckpointHandle>,
+                             std::span<const deepseek_v41_contract::CheckpointHandle>) const {
+        return 0;
+    }
+
+    bool revoke_snapshot(deepseek_v41_contract::ResumeState&) noexcept { return false; }
+
+    ContextResourceUsage snapshot_resources(const deepseek_v41_contract::ResumeState&) const {
+        return {};
+    }
+
+    std::size_t
+    host_bytes_released(std::span<const deepseek_v41_contract::CheckpointHandle>) const {
+        return 0;
+    }
+
+    std::optional<std::size_t> pause_host_bytes(deepseek_v41_contract::SequenceHandle) const {
+        return {};
+    }
+
+    std::size_t release_redundant_host(std::span<const deepseek_v41_contract::CheckpointHandle>,
+                                       std::optional<deepseek_v41_contract::SequenceHandle> = {}) {
+        return 0;
+    }
+
+    bool reclaim_capture_reservation(ContextResourceUsage) { return false; }
+
+    bool start_capture(deepseek_v41_contract::SequenceHandle) { return false; }
+
+    bool capture_is_input(deepseek_v41_contract::SequenceHandle) const { return false; }
+
+    std::optional<deepseek_v41_contract::CapturePreparation>
+    prepare_capture(deepseek_v41_contract::SequenceHandle) {
+        return {};
+    }
+
+    void skip_capture(deepseek_v41_contract::SequenceHandle) {}
+
+    deepseek_v41_contract::ContextReclaimPlan
+    plan_reclaim(std::span<const deepseek_v41_contract::CheckpointHandle>,
+                 std::span<const deepseek_v41_contract::CheckpointHandle>,
+                 ContextResourceUsage) const {
+        return {};
+    }
+
+    std::vector<deepseek_v41_contract::ContextRelease>
+    plan_releases(std::span<const deepseek_v41_contract::CheckpointHandle>,
+                  std::span<const deepseek_v41_contract::CheckpointHandle>,
+                  ContextResourceUsage) const {
+        return {};
+    }
+
+    bool start_demote(const deepseek_v41_contract::ContextDemotion&) { return false; }
+
+    bool start_pause(deepseek_v41_contract::SequenceHandle, bool, ExecutionTiming* = nullptr);
+
+
+private:
+    struct Generation;
+    std::shared_ptr<Generation> generation_;
+    void initialize_generation(const EngineOptions&);
+    void persist_expert_state() noexcept;
+    std::filesystem::path expert_state_path_;
+    std::string expert_identity_;
+    bool expert_state_saved_ = false;
+    bool profile_            = false;
+    void require_sequence(deepseek_v41_contract::SequenceHandle) const;
+    deepseek_v41_contract::PendingBatch sample_pending(std::span<const float>);
+    const std::uint32_t capacity_;
+    const std::uint32_t vocab_size_;
+    std::unique_ptr<models::deepseek_v41::Program> native_;
+};
+
+struct DeepSeekV41Instance {
+    using ModelContract = deepseek_v41_contract::RuntimeTypes;
+
+    std::unique_ptr<models::deepseek_v41::Model> model;
+    models::deepseek_v41::Frontend frontend;
+    KvCapacityResolution kv_capacity_resolution;
+    const std::uint32_t capacity;
+    std::unique_ptr<DeepSeekV41Program> program;
+
+    DeepSeekV41Instance(std::unique_ptr<models::deepseek_v41::Model> source,
+                        std::span<DeviceContext* const> devices, const EngineOptions& options);
+};
+
+struct ConstructedDeepSeekV41 {
+    std::unique_ptr<DeepSeekV41Instance> instance;
+    LoadSummary load;
+    ModelMetadata model_metadata;
+};
+
+[[nodiscard]] ConstructedDeepSeekV41
+construct_deepseek_v41(const EngineOptions& options, std::span<DeviceContext* const> devices);
+
+} // namespace infernix::runtime

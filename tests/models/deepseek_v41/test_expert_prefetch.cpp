@@ -42,6 +42,42 @@ std::byte original(std::uint32_t key, std::size_t offset) {
     return std::byte((key * 31 + offset * 7 + 19) % 256);
 }
 
+void peer_host_and_initial_fill() {
+    const std::array<std::uint64_t, 2> sizes{8, 8};
+    std::array<std::byte, 8> owner_bytes{}, worker_bytes{}, output{};
+    const std::array owner_regions{std::span<std::byte>(owner_bytes)};
+    const std::array worker_regions{std::span<std::byte>(worker_bytes)};
+    unsigned source_reads = 0;
+    ExpertPrefetch owner(sizes, owner_regions, [&](std::uint32_t key, std::span<std::byte> bytes) {
+        ++source_reads;
+        for (std::size_t offset = 0; offset < bytes.size(); ++offset) {
+            bytes[offset] = original(key, offset);
+        }
+        return bytes.size();
+    });
+    require(!owner.copy_resident(0, output), "absent peer unexpectedly read source");
+    const auto first = owner.load(0, {}, false);
+    require(first.has_value(), "initial host fill failed");
+    owner.release(*first);
+    const std::array<std::uint32_t, 1> hot{1};
+    for (int round = 0; round < 8; ++round) { owner.touch(hot); }
+    require(!owner.load(1, {}, false) && source_reads == 1,
+            "initial host fill evicted or read spill");
+    ExpertPrefetch worker(sizes, worker_regions,
+                          [&](std::uint32_t key, std::span<std::byte> bytes) {
+                              require(owner.copy_resident(key, bytes), "peer resident copy missed");
+                              return std::uint64_t(0);
+                          });
+    const auto copied = worker.load(0);
+    require(copied.has_value() && source_reads == 1, "peer copy read source again");
+    worker.release(*copied);
+    require(worker.stats().read_bytes == 0 && worker.stats().source_loads == 0,
+            "RAM peer copy counted as SSD traffic");
+    require(worker.copy_resident(0, output) && output == owner_bytes,
+            "peer copy changed original bytes");
+    rejects([&] { worker.copy_resident(0, std::span<std::byte>(output).first(7)); });
+}
+
 void verify(const ExpertPrefetch& cache, const ExpertPrefetch::Lease& lease) {
     const auto bytes = cache.bytes(lease);
     for (std::size_t offset = 0; offset < bytes.size(); ++offset) {
@@ -510,6 +546,7 @@ void multiple_borrowed_regions() {
 
 int main() {
     try {
+        peer_host_and_initial_fill();
         disabled_and_no_host_tier();
         completion_dedupe_and_bounds();
         loading_and_held_ownership();
@@ -522,7 +559,7 @@ int main() {
         destructor_joins_reader();
         warm_state_and_prediction_serials();
         multiple_borrowed_regions();
-        std::puts("expert_prefetch=PASS groups=12 CUDA=none payload_IO=none");
+        std::puts("expert_prefetch=PASS groups=13 CUDA=none payload_IO=none");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "expert_prefetch=FAIL %s\n", error.what());

@@ -17,7 +17,14 @@ target_sources(infernix_model_runtime PRIVATE deepseek_v41/expert_class_cache.cp
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/expert_residency.cpp)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/expert_prefetch.cpp)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/cpu_miss_policy.cpp)
-target_sources(infernix_model_runtime PRIVATE deepseek_v41/program.cpp)
+target_sources(infernix_model_runtime PRIVATE deepseek_v41/program.cpp
+  deepseek_v41/frontend/chat_template.cpp
+  deepseek_v41/frontend/dsml.cpp
+  deepseek_v41/frontend/output_session.cpp
+  deepseek_v41/frontend/execution_adapter.cpp
+  deepseek_v41/frontend/artifact_adapter.cpp
+  deepseek_v41/frontend/tokenizer.cpp)
+target_include_directories(infernix_model_runtime PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
 infernix_internal_includes(infernix_model_runtime)
 target_link_libraries(infernix_model_runtime PRIVATE infernix_deepseek_canonical_cpu)
 target_link_libraries(infernix_model_runtime

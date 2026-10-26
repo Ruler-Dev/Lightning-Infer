@@ -46,6 +46,7 @@ struct ExpertResidency::Impl {
     const ExpertCacheOptions options;
     ExpertPromotionBudget promotion_budget;
     std::unique_ptr<ExpertPrefetch> host_cache;
+    ExpertResidency::HostReader host_reader;
 
     Impl(const GgufStorage& source, std::uint32_t first, std::uint32_t last,
          std::uint32_t expert_count, DeviceContext& execution_device,
@@ -55,8 +56,8 @@ struct ExpertResidency::Impl {
           promotion_budget(options.promotion_bytes_per_round, options.promotion_seconds_per_round) {
         if (begin >= end || !experts ||
             std::uint64_t(end - begin) * experts > std::numeric_limits<std::uint32_t>::max() ||
-            options.host_reserve_bytes < (4ULL << 30) ||
-            options.host_reserve_bytes > (8ULL << 30) ||
+            options.host_reserve_bytes < (16ULL << 30) ||
+            options.host_reserve_bytes > (64ULL << 30) ||
             !std::isfinite(options.promotion_seconds_per_round) ||
             options.promotion_seconds_per_round < 0 ||
             (options.prefetch &&
@@ -115,6 +116,10 @@ struct ExpertResidency::Impl {
         host_cache = std::make_unique<ExpertPrefetch>(
             sizes, host_regions,
             [this](std::uint32_t selected, std::span<std::byte> target) {
+                if (host_reader &&
+                    host_reader(begin + selected / experts, selected % experts, target)) {
+                    return std::uint64_t(0);
+                }
                 const auto record = storage.expert(begin + selected / experts, selected % experts);
                 const auto positions = offsets(record);
                 if (positions[3] != target.size()) {
@@ -315,6 +320,16 @@ void ExpertResidency::prefetch(std::uint32_t layer, std::span<const std::int32_t
     impl_->host_cache->prefetch(missing);
 }
 
+void ExpertResidency::set_host_reader(HostReader reader) {
+    drain_prefetch();
+    impl_->host_reader = std::move(reader);
+}
+
+bool ExpertResidency::copy_host_resident(std::uint32_t layer, std::uint32_t expert,
+                                         std::span<std::byte> destination) {
+    return impl_->host_cache->copy_resident(impl_->key(layer, expert), destination);
+}
+
 void ExpertResidency::cancel_prefetch() { impl_->host_cache->cancel(); }
 
 void ExpertResidency::drain_prefetch() { impl_->host_cache->drain(); }
@@ -388,18 +403,39 @@ std::uint32_t ExpertResidency::warm_start(const ExpertClassCache::SavedState& st
     impl_->gpu_cache->seed_counts(state, count_cap);
     impl_->host_cache->seed_counts(state, count_cap);
     std::uint32_t loaded = 0;
-    std::vector<std::uint32_t> protected_keys;
+    std::vector<bool> visited(impl_->sizes.size());
     for (auto key : state.ranked) {
         if (loaded >= max_keys) { break; }
         const auto bytes = impl_->sizes.at(key);
-        const auto host  = impl_->host_cache->stats();
-        if (bytes > impl_->gpu_cache->capacity_bytes() - impl_->gpu_cache->used_bytes() &&
-            bytes > host.capacity_bytes - host.used_bytes) {
+        if (visited[key]) { continue; }
+        visited[key] = true;
+        impl_->settle();
+        if (auto existing = impl_->gpu_cache->acquire(key)) {
+            impl_->gpu_cache->release(*existing);
+            ++loaded;
             continue;
         }
-        if (impl_->load(impl_->begin + key / impl_->experts, key % impl_->experts, protected_keys,
-                        true)) {
-            protected_keys.push_back(key);
+        if (auto destination = impl_->gpu_cache->reserve(key, {}, false)) {
+            try {
+                auto* landing = static_cast<std::byte*>(impl_->landing->data());
+                impl_->host_cache->read_into(key, {landing, static_cast<std::size_t>(bytes)});
+                const auto started = Clock::now();
+                CUDA_CHECK(cudaMemcpyAsync(
+                    static_cast<std::byte*>(impl_->resident.p) + destination->offset, landing,
+                    static_cast<std::size_t>(bytes), cudaMemcpyHostToDevice, impl_->device.stream));
+                impl_->device.synchronize();
+                impl_->counters.upload_seconds += elapsed(started);
+                impl_->counters.upload_bytes += bytes;
+                impl_->gpu_cache->publish(*destination);
+                impl_->gpu_cache->release(*destination);
+                ++loaded;
+            } catch (...) {
+                cudaStreamSynchronize(impl_->device.stream);
+                impl_->gpu_cache->cancel(*destination);
+                throw;
+            }
+        } else if (auto host = impl_->host_cache->load(key, {}, false)) {
+            impl_->host_cache->release(*host);
             ++loaded;
         }
     }

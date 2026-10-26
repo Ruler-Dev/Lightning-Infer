@@ -10,6 +10,22 @@ else()
     -fno-fast-math -ffp-contract=off -frounding-math)
 endif()
 set_tests_properties(infernix_deepseek_v41_canonical_cpu_test PROPERTIES SKIP_RETURN_CODE 77)
+infernix_add_test(infernix_deepseek_v41_tokenizer_adapter_cpu_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tokenizer_adapter_cpu.cpp"
+  LIBRARIES infernix_model_runtime)
+infernix_add_test(infernix_deepseek_v41_engine_generation_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_generation.cpp"
+  LIBRARIES infernix_engine)
+set_tests_properties(infernix_deepseek_v41_engine_generation_test PROPERTIES
+  LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 1800)
+infernix_add_test(infernix_deepseek_v41_frontend_execution_adapter_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_frontend_execution_adapter.cpp"
+  LIBRARIES infernix_model_runtime)
+infernix_add_test(infernix_deepseek_v41_engine_adapter_cpu_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_adapter_cpu.cpp"
+  LIBRARIES infernix_engine infernix_artifact)
+infernix_add_test(infernix_deepseek_v41_expert_host_budget_test
+  SOURCES "${PROJECT_SOURCE_DIR}/tests/test_expert_host_budget.cpp")
 infernix_add_test(infernix_deepseek_v41_prefix_state_cache_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_state_cache.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/prefix_cache/block_hash.cpp")

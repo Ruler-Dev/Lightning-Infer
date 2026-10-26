@@ -3,13 +3,16 @@
 #include "models/deepseek_v41/engram_rows.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <fstream>
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <sstream>
 
@@ -36,7 +39,7 @@ struct Fixture {
     TextConfig config;
     Json resource;
 
-    Fixture() {
+    explicit Fixture(unsigned seed = 0) {
         const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
         path             = std::filesystem::temp_directory_path() /
                            ("infernix-engram-rows-" + std::to_string(nonce) + ".gguf");
@@ -51,7 +54,7 @@ struct Fixture {
         const auto second_offset = table_offset + 317 * EngramRows::row_bytes;
         bytes.resize(second_offset + 53 * EngramRows::row_bytes);
         for (std::size_t index = 0; index < bytes.size(); ++index) {
-            bytes[index] = std::byte((index * 131 + index / 37) % 256);
+            bytes[index] = std::byte((index * 131 + index / 37 + seed) % 256);
         }
         rewrite();
         std::uint64_t hash = 14695981039346656037ULL;
@@ -87,6 +90,7 @@ struct Fixture {
                                             {"header_fnv1a64", fingerprint.str()}}})},
                     {"experts", experts},
                     {"engram", Json::array({first, second})}};
+        std::cout << "Synthetic Engram fixture retained: " << path << '\n';
     }
 
     void rewrite() const {
@@ -94,11 +98,6 @@ struct Fixture {
         output.write(reinterpret_cast<const char*>(bytes.data()),
                      static_cast<std::streamsize>(bytes.size()));
         require(bool(output), "cannot write own Engram fixture");
-    }
-
-    ~Fixture() {
-        std::error_code error;
-        std::filesystem::remove(path, error);
     }
 };
 
@@ -120,7 +119,7 @@ void check(const EngramRows& service, const GgufStorage& storage, std::uint32_t 
                 "buffered oracle short read");
         require(std::memcmp(payload.data() + index * expected.size(), expected.data(),
                             expected.size()) == 0,
-                "Engram direct row bytes differ from independent buffered read");
+                "Engram mapped/hot row bytes differ from independent buffered read");
         blocks.insert(extent.offset / 4096);
         blocks.insert((extent.offset + extent.bytes - 1) / 4096);
     }
@@ -129,9 +128,89 @@ void check(const EngramRows& service, const GgufStorage& storage, std::uint32_t 
                     actual[actual.size() - index - 1] == std::byte{0xa5},
                 "Engram row service overwrote host guards");
     }
-    require(workspace.counters().rows - before.rows == rows.size() &&
-                workspace.counters().blocks - before.blocks == blocks.size(),
-            "Engram reader did not coalesce repeated physical blocks");
+    const auto after   = workspace.counters();
+    const auto misses  = after.cache_misses - before.cache_misses;
+    const auto hits    = after.cache_hits - before.cache_hits;
+    const auto touched = after.blocks - before.blocks;
+    require(after.rows - before.rows == rows.size() && hits + misses == rows.size() &&
+                after.bytes - before.bytes == misses * EngramRows::row_bytes &&
+                touched <= blocks.size() && (misses != 0 || touched == 0),
+            "Engram mapped/hot accounting differs from requested rows");
+    if (misses == rows.size()) {
+        require(touched == blocks.size(), "Engram mapped block accounting did not deduplicate");
+    }
+}
+
+void cache_policy(const EngramRows& service, const GgufStorage& storage, const Fixture& fixture) {
+    {
+        EngramRows::Workspace defaults(1);
+        require(defaults.hot_cache_bytes() <= EngramRows::default_hot_cache_bytes &&
+                    defaults.hot_rows_capacity() != 0,
+                "default hot cache exceeds 64 MiB or is empty");
+    }
+    EngramRows::Workspace disabled(16, 0);
+    check(service, storage, 0, {0, 28, 316, 0, 28}, disabled);
+    require(disabled.hot_cache_bytes() == 0 && disabled.counters().cache_hits == 0 &&
+                disabled.counters().cache_misses == 5,
+            "zero cache budget did not leave rows mapped");
+    EngramRows::Workspace subrow(1, 1);
+    check(service, storage, 0, {0}, subrow);
+    require(subrow.hot_rows_capacity() == 0, "sub-row budget allocated a hot row");
+
+    EngramRows::Workspace hot(16, 1024);
+    const auto capacity = hot.hot_rows_capacity();
+    require(hot.hot_cache_bytes() <= 1024 && capacity >= 2 && capacity <= 4,
+            "small cache is not one bounded associative set");
+    std::vector<std::uint64_t> fill(capacity);
+    std::iota(fill.begin(), fill.end(), 0);
+    check(service, storage, 0, fill, hot);
+    check(service, storage, 0, {0}, hot);
+    check(service, storage, 0, {capacity}, hot);
+    const auto evicted = hot.counters();
+    require(evicted.cache_misses == capacity + 1 && evicted.cache_hits == 1 &&
+                evicted.evictions == 1,
+            "cold fills or bounded eviction accounting differs");
+    check(service, storage, 0, {0, 0}, hot);
+    require(hot.counters().bytes == evicted.bytes && hot.counters().blocks == evicted.blocks &&
+                hot.counters().cache_hits == evicted.cache_hits + 2,
+            "warm duplicate rows touched mapped bytes");
+    check(service, storage, 0, {1}, hot);
+    require(hot.counters().cache_misses == evicted.cache_misses + 1 &&
+                hot.counters().evictions == 2,
+            "recently used row was not retained over the least-recent row");
+
+    EngramRows::Workspace layers(16, 8192);
+    check(service, storage, 0, {0, 28}, layers);
+    check(service, storage, 1, {0, 28}, layers);
+    const auto cold = layers.counters();
+    check(service, storage, 0, {28, 0}, layers);
+    check(service, storage, 1, {28, 0}, layers);
+    require(layers.counters().cache_hits == cold.cache_hits + 4 &&
+                layers.counters().bytes == cold.bytes,
+            "layer-specific warm rows were aliased or missed");
+
+    Fixture other(17);
+    const GgufStorage other_storage(other.resource, other.config);
+    EngramRows::Workspace reused(16, 1024);
+    std::optional<EngramRows> replaced;
+    replaced.emplace(storage, fixture.config.engram);
+    check(*replaced, storage, 0, {0}, reused);
+    replaced.reset();
+    replaced.emplace(other_storage, other.config.engram);
+    check(*replaced, other_storage, 0, {0}, reused);
+    check(service, storage, 0, {0}, reused);
+    require(reused.counters().cache_misses == 3 && reused.counters().cache_hits == 0,
+            "workspace reused stale hot rows across source owners");
+
+    auto split = fixture.resource;
+    split["files"].push_back(other.resource.at("files").at(0));
+    split["engram"][1]["file"] = 1;
+    const GgufStorage split_storage(split, fixture.config);
+    const EngramRows split_service(split_storage, fixture.config.engram);
+    check(split_service, split_storage, 0, {0, 28, 316}, layers);
+    check(split_service, split_storage, 1, {0, 28, 52}, layers);
+    check(split_service, split_storage, 0, {0, 28, 316}, layers);
+    check(split_service, split_storage, 1, {0, 28, 52}, layers);
 }
 
 void synthetic() {
@@ -139,7 +218,7 @@ void synthetic() {
     const GgufStorage storage(fixture.resource, fixture.config);
     storage.validate_files();
     EngramRows service(storage, fixture.config.engram);
-    EngramRows::Workspace workspace(640);
+    EngramRows::Workspace workspace(640, 64 * 1024);
     for (std::uint32_t layer = 0; layer < 2; ++layer) {
         const auto count = fixture.config.engram.layer_rows[layer];
         std::vector<std::uint64_t> rows(count);
@@ -150,8 +229,9 @@ void synthetic() {
     }
     check(service, storage, 0, {}, workspace);
     auto concurrent = std::async(std::launch::async, [&] {
-        EngramRows::Workspace own(64);
+        EngramRows::Workspace own(64, 8192);
         check(service, storage, 1, {0, 1, 28, 51, 52, 0, 52}, own);
+        require(own.counters().cache_misses != 0, "independent workspace inherited hot rows");
     });
     check(service, storage, 0, {0, 28, 316, 0, 28}, workspace);
     concurrent.get();
@@ -163,15 +243,48 @@ void synthetic() {
     invalid[1] = 1;
     rejects([&] { service.read(2, invalid, out, workspace); });
     rejects([&] { service.read(0, invalid, std::span<std::byte>(out).first(144), workspace); });
-    EngramRows::Workspace small(1);
+    EngramRows::Workspace small(1, 0);
     rejects([&] { service.read(0, invalid, out, small); });
     rejects([&] { EngramRows::Workspace empty(0); });
-    std::filesystem::resize_file(fixture.path, fixture.bytes.size() - 1);
-    rejects([&] { service.read(0, invalid, out, workspace); });
-    fixture.rewrite();
+    rejects([&] { EngramRows::Workspace overflow(std::numeric_limits<std::size_t>::max(), 0); });
+    cache_policy(service, storage, fixture);
+
+    Fixture truncated;
+    const GgufStorage truncated_storage(truncated.resource, truncated.config);
+    std::filesystem::resize_file(truncated.path, truncated.bytes.size() - 1);
+    rejects([&] { EngramRows invalid_extent(truncated_storage, truncated.config.engram); });
+    truncated.rewrite();
+
+    check(service, storage, 0, invalid, workspace);
+    std::error_code resize_error;
+    std::filesystem::resize_file(fixture.path, fixture.bytes.size() - 1, resize_error);
+    if (!resize_error) {
+        const auto before = workspace.counters();
+        rejects([&] { service.read(0, invalid, out, workspace); });
+        require(out == unchanged && workspace.counters().rows == before.rows &&
+                    workspace.counters().cache_hits == before.cache_hits,
+                "source truncation was not rejected before hot lookup/output");
+        std::filesystem::resize_file(fixture.path, fixture.bytes.size());
+        std::fstream restore(fixture.path, std::ios::binary | std::ios::in | std::ios::out);
+        restore.seekp(static_cast<std::streamoff>(fixture.bytes.size() - 1));
+        restore.write(reinterpret_cast<const char*>(&fixture.bytes.back()), 1);
+        require(bool(restore), "cannot restore own synthetic source tail");
+    } else {
+        require(std::filesystem::file_size(fixture.path) == fixture.bytes.size(),
+                "failed mapped-file resize changed source size");
+        std::cout << "OS prevented resizing the live read-only mapping: " << resize_error.message()
+                  << '\n';
+    }
     check(service, storage, 1, {52, 0, 52}, workspace);
-    std::cout << "Engram direct rows: crossing 4KiB boundaries, unaligned EOF, duplicates, "
-                 "concurrent workspaces, guards and invalid inputs: PASS\n";
+    std::vector<std::byte> unchanged_source(fixture.bytes.size());
+    std::ifstream source(fixture.path, std::ios::binary);
+    source.read(reinterpret_cast<char*>(unchanged_source.data()), unchanged_source.size());
+    require(source.gcount() == static_cast<std::streamsize>(unchanged_source.size()) &&
+                unchanged_source == fixture.bytes,
+            "mapped/hot row service modified original source bytes");
+    std::cout << "Engram mapped/hot rows: exact bytes, crossing 4KiB boundaries, unaligned EOF, "
+                 "bounded LRU eviction, owner/layer isolation, concurrent workspaces, guards "
+                 "and extent validation: PASS\n";
 }
 
 void actual(const std::filesystem::path& artifact) {
@@ -211,11 +324,12 @@ void actual(const std::filesystem::path& artifact) {
     }
     std::cout << "Actual Engram layers 1/14: " << workspace.counters().rows
               << " original IQ4_NL rows, " << workspace.counters().blocks
-              << " coalesced source blocks, " << workspace.counters().bytes
-              << " read bytes: PASS\n";
+              << " distinct mapped 4KiB blocks per request, " << workspace.counters().bytes
+              << " mapped row bytes (not physical SSD bytes), " << workspace.counters().cache_hits
+              << " RAM hot hits: PASS\n";
 }
 
-}
+} // namespace
 
 int main(int argc, char** argv) {
     try {

@@ -1,4 +1,5 @@
 #include "models/deepseek_v41/expert_class_cache.h"
+#include "models/deepseek_v41/expert_initial_state.h"
 
 #include <algorithm>
 #include <array>
@@ -35,6 +36,34 @@ ExpertClassCache::Lease fill(ExpertClassCache& cache, std::uint32_t key) {
     cache.publish(*lease);
     cache.release(*lease);
     return *lease;
+}
+
+void initial_tier_fill() {
+    using infernix::models::deepseek_v41::expert_initial_state;
+    ExpertClassCache::SavedState profile;
+    profile.counts     = {1, 2, 3, 4, 5, 6};
+    profile.ranked     = {5, 1, 5};
+    const auto planned = expert_initial_state(profile, 2, 3);
+    require(planned.ranked == std::vector<std::uint32_t>({5, 1, 4, 3, 2, 0}),
+            "initial profile priority or layer fairness changed");
+    require(planned.counts == profile.counts, "initial profile counts changed");
+    require(expert_initial_state({}, 2, 3).ranked == std::vector<std::uint32_t>({0, 3, 1, 4, 2, 5}),
+            "cold initial fill was not distributed across layers");
+    rejects([&] { expert_initial_state(profile, 1, 3); });
+    profile.ranked.push_back(6);
+    rejects([&] { expert_initial_state(profile, 2, 3); });
+    rejects([&] { expert_initial_state({}, 0, 3); });
+    const std::array<std::uint64_t, 2> sizes{8, 8};
+    const std::array<std::uint64_t, 1> capacity{8};
+    ExpertClassCache cache(sizes, capacity);
+    fill(cache, 0);
+    const std::array<std::uint32_t, 1> hot{1};
+    for (int round = 0; round < 8; ++round) { cache.touch(hot); }
+    require(!cache.reserve(1, {}, false), "initial fill evicted resident bytes");
+    const auto original = cache.acquire(0);
+    require(original.has_value(), "initial fill lost original resident");
+    cache.release(*original);
+    require(cache.reserve(1).has_value(), "runtime adaptive replacement was disabled");
 }
 
 void budgets_and_lifetimes() {
@@ -193,12 +222,13 @@ void validation() {
 
 int main() {
     try {
+        initial_tier_fill();
         budgets_and_lifetimes();
         failed_admission_is_atomic();
         warm_and_segment_state();
         randomized_original_bytes();
         validation();
-        std::puts("class_cache=PASS groups=5 randomized_rounds=20000 CUDA=none payload_IO=none");
+        std::puts("class_cache=PASS groups=6 randomized_rounds=20000 CUDA=none payload_IO=none");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "class_cache=FAIL %s\n", error.what());

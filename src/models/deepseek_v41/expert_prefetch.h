@@ -30,8 +30,10 @@ public:
     ExpertPrefetch& operator=(const ExpertPrefetch&) = delete;
 
     void prefetch(std::span<const std::uint32_t> keys, std::span<const std::uint32_t> protect = {});
-    std::optional<Lease> load(std::uint32_t key, std::span<const std::uint32_t> protect = {});
+    std::optional<Lease> load(std::uint32_t key, std::span<const std::uint32_t> protect = {},
+                              bool allow_eviction = true);
     void read_into(std::uint32_t key, std::span<std::byte> destination);
+    bool copy_resident(std::uint32_t key, std::span<std::byte> destination);
     std::span<std::byte> bytes(const Lease& lease) const;
     void release(const Lease& lease);
     void touch(std::span<const std::uint32_t> keys);

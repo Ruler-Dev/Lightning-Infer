@@ -3,9 +3,12 @@
 #include "models/deepseek_v41/model.h"
 #include "models/deepseek_v41/expert_residency.h"
 #include "models/deepseek_v41/cpu_miss_policy.h"
+#include "infernix/types.h"
 
 #include <functional>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 
 namespace infernix::models::deepseek_v41 {
 
@@ -26,6 +29,7 @@ struct ProgramOptions {
     ExpertCacheOptions experts;
     CpuMissOptions cpu_miss;
     std::vector<CpuMissOptions> segment_cpu_miss;
+    std::optional<std::uint64_t> engram_hot_bytes;
     std::uint64_t prefill_scratch_bytes  = 0;
     std::uint64_t prefill_headroom_bytes = 1ULL << 30;
     bool profile                         = false;
@@ -38,6 +42,7 @@ struct ProgramOptions {
 
 struct ProgramStats {
     ExpertCacheStats experts;
+    std::uint64_t engram_hot_bytes = 0, engram_hits = 0, engram_misses = 0, engram_mapped_bytes = 0;
     double attention_seconds = 0, shared_expert_seconds = 0, routed_compute_seconds = 0;
     double trace_seconds = 0, handoff_seconds = 0;
     std::uint64_t handoff_bytes = 0;
@@ -47,6 +52,11 @@ struct ProgramStats {
     double predicted_cpu_seconds = 0, predicted_upload_seconds = 0;
     double observed_cpu_load = 0, calibrated_cpu_gflops = 0;
     std::uint64_t prefill_chunks = 0, maximum_prefill_chunk = 0;
+};
+
+class ProgramStateCapacityError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
 };
 
 class ProgramState {
@@ -83,9 +93,12 @@ public:
     std::vector<float> prefill(std::span<const std::int32_t> tokens);
     std::uint32_t position() const noexcept;
     std::uint64_t expert_read_bytes() const noexcept;
+    MemorySummary memory_summary() const;
+    void reset_memory_peaks() noexcept;
     ProgramStats stats() const;
     std::vector<ProgramStats> segment_stats() const;
     ExpertClassCache::SavedState expert_state() const;
+    std::uint32_t initialize_experts(const ExpertClassCache::SavedState& profile = {});
     std::uint32_t warm_start_experts(const ExpertClassCache::SavedState& state,
                                      std::uint32_t count_cap, std::uint32_t max_keys);
 

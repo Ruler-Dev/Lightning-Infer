@@ -32,7 +32,8 @@ public:
                      std::span<const std::uint64_t> regions);
     void touch(std::span<const std::uint32_t> keys);
     std::optional<Lease> acquire(std::uint32_t key);
-    std::optional<Lease> reserve(std::uint32_t key, std::span<const std::uint32_t> protect = {});
+    std::optional<Lease> reserve(std::uint32_t key, std::span<const std::uint32_t> protect = {},
+                                 bool allow_eviction = true);
     void publish(const Lease& lease);
     void cancel(const Lease& lease);
     void release(const Lease& lease);

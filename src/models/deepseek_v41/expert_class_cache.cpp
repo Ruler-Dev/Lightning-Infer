@@ -9,8 +9,8 @@ namespace infernix::models::deepseek_v41 {
 std::vector<std::uint64_t> plan_expert_host_blocks(std::uint64_t available, std::uint64_t reserve,
                                                    std::uint64_t requested, bool automatic,
                                                    std::uint64_t useful_bytes) {
-    if (reserve < (4ULL << 30) || reserve > (8ULL << 30)) {
-        throw std::invalid_argument("DeepSeek pinned RAM: reserve must be 4..8 GiB");
+    if (reserve < (4ULL << 30) || reserve > (64ULL << 30)) {
+        throw std::invalid_argument("DeepSeek pinned RAM: reserve must be 4..64 GiB");
     }
     const auto allowed = available > reserve ? available - reserve : 0;
     if (!automatic && requested > allowed) {
@@ -119,7 +119,8 @@ std::optional<ExpertClassCache::Lease> ExpertClassCache::acquire(std::uint32_t k
 }
 
 std::optional<ExpertClassCache::Lease>
-ExpertClassCache::reserve(std::uint32_t key, std::span<const std::uint32_t> protect) {
+ExpertClassCache::reserve(std::uint32_t key, std::span<const std::uint32_t> protect,
+                          bool allow_eviction) {
     check_key(key);
     for (auto protected_key : protect) { check_key(protected_key); }
     if (entries_[key].state != State::absent) { return {}; }
@@ -129,6 +130,7 @@ ExpertClassCache::reserve(std::uint32_t key, std::span<const std::uint32_t> prot
     auto planned = free_;
     auto range   = take(planned, sizes_[key]);
     std::vector<std::uint32_t> candidates, victims;
+    if (!range && !allow_eviction) { return {}; }
     if (!range) {
         for (const auto candidate : policy_.residents()) {
             const auto& entry = entries_[candidate];

@@ -1349,6 +1349,52 @@ These are short-prompt correctness runs including cold reads/model setup, not
 a warm autoregressive decode benchmark. Logs: phase4-gpu-20261026-234527.
 Split, prefix restoration, new GPU kernels and code-512 remain in progress.
 
+### Public Engine integration and global RAM planning, source gate pending
+
+DeepSeek now has an architecture-specific adapter into the existing common
+EngineCore/ResourceManager (one resident lane), not a second scheduler/server.
+Causal scoring, strict artifact tokenizer, chat template and DSML OutputSession
+are connected to public Engine dispatch. Prefix snapshots use the bounded host
+cache above; prefill captures P-1 before its final token, so an identical request
+can reuse all but one token. Optional prefix admission failure never suppresses
+CUDA errors. Warm state uses the existing exact-identity expert state file helper.
+Unsupported speculation, preemption, forced control suffixes, constrained output
+and hybrid/persistent prefix modes remain explicit, not silent fallbacks.
+
+INFERNIX_DEEPSEEK_CPU_MISS accepts disabled/automatic/cpu/upload; CPU_WORKERS
+is bounded to six. Native options expose CPU_GFLOPS, GPU_GFLOPS, CPU_LOAD,
+CPU_MARGIN, CPU_CALIBRATION_INTERVAL and PCIE_BYTES_PER_SECOND. EXPERT_VRAM_BYTES,
+PROMOTION_BYTES and PROMOTION_SECONDS support per-segment _0/_1 suffixes, as
+do CPU costs and EXPERT_RAM_BYTES. PROFILE=1 emits cumulative, overlapping
+attention/shared/routed-GPU/CPU/source/upload/handoff scopes to server stderr;
+these are not additive percentages. All names have the INFERNIX_DEEPSEEK_ prefix.
+LAYER_WALK_PREFILL and PREFILL_SCRATCH_BYTES control the budgeted native path.
+Product binaries stay in bin-ds41; no production launcher/preset is changed.
+
+A second CPU planner centralizes Host RAM across automatic and explicit segment
+budgets, including configurations that override only PRO promotion/VRAM limits.
+Without this correction the first automatic cache could consume the entire RAM
+allowance and starve the 5080 cache. Global reserve and headroom are charged
+once, automatic shares are useful-byte weighted, fixed shares are preserved,
+and all segments receive final explicit budgets before allocating pinned blocks.
+The public memory summary now reports aggregate persistent model/cache, KV/carry
+and workspace ownership across segments; temporary prefill peaks are not claimed
+as complete historical accounting.
+
+The live K24 split with 1-MiB upload admission forces all 1,440 routed experts to
+CPU and remains bit-identical on all six full-vocabulary records: 71.737 s total,
+32.441 s CPU compute, 29.348 s source scopes, 0.760 s activation transfers,
+1.838 s attention, 0.375 s shared experts and 0.0061 s handoff (514,560 bytes).
+There are zero weight uploads and zero admission overrides. This deliberately
+forced-miss cold test is not a realistic warm decode speed measurement.
+
+The subsequent GPU kernel queue was correctly blocked before queries by an
+independent HyperQwen build at 23:52. It was not stopped or modified. Public
+Engine/template compilation and new host-budget/tokenizer tests are the next
+source gate; GPU prefix/borrowed-pool/cache-warm-state, kernel candidates,
+code-512 perplexity and short/4K profiles remain pending until the full guard
+admits them. No push or Strata oracle.
+
 Final source-gate refinement: if any segment uses residency/prefetch, every
 segment uses the same source service, including zero-resident-budget segments.
 This prevents legacy uncached demand reads from bypassing the shared admission
@@ -1356,6 +1402,60 @@ gate in mixed-budget configurations. A staging-only segment still has no
 resident frames. Final rebuild/relink and seven CPU suites pass again (0.50 s),
 with seven-format GEMV host checks passing, recorded in
 phase4-source-gate-final-20261026-2258.log.
+
+### RAM/VRAM-first initialization (2026-10-27, source gate pending)
+
+The clarified disk contract permits demand reads only for the spill remainder,
+not streaming the entire selected-expert working set per position. Startup fills
+disjoint tiers: profile-ranked experts go directly through one pinned landing
+frame into VRAM, then remaining experts fill Host frames without GPU staging or
+evicting previously initialized records. Saved counts rank remaining keys; without
+a profile the fallback order distributes capacity across layers. Initial segment
+fills cover owned layers only. Borrowed MoE can copy an already resident peer Host
+record instead of reopening the GGUF. This does not claim permanent exclusive
+placement: later adaptive promotions can duplicate records, and spill remains.
+
+Public Engine initializes these tiers before requests. Unspecified VRAM limits
+use currently free memory after persistent Program allocations, less the configured
+VRAM reserve and 1 GiB for prompt frames. Explicit zero remains zero. Host planning
+retains the shared 4--8 GiB reserve and pinned allocations no larger than 8 GiB.
+Native test flag --expert-initialize enables the same initial fill; startup read
+bytes/time and subsequent per-position expert spill bytes are logged separately.
+These are original-expert direct-read bytes, not total physical Engram disk bytes.
+
+Engram uses read-only mappings of the original file plus a workspace-owned 64 MiB
+hot-row cache. Mapping does not pin the 111 GB table; cold rows and OS eviction may
+still fault from disk. Its counters measure logical mapped rows, not physical SSD
+traffic. GPU runs require short shared-lock leases, disk sampling and a bounded
+steady-state expert spill budget; the old zero-cache reference is forbidden.
+Archived numerical records can serve as the reference without rerunning it.
+
+The embedded shard chat template is never selected. Chat requires the external
+chat_template-ista-20261025.jinja through --chat-template; token IDs/raw encoding
+remain usable without a configured chat template. Vision/mmproj is still a
+required dedicated phase after speed work, not implemented by this adapter.
+
+Latest steering supersedes the earlier 4--8 GiB reserve: DeepSeek now leaves at
+least 16 GiB available for the PC, including native test defaults and per-segment
+budgets. Pure planner tests still exercise smaller hypothetical reserves. Engram
+hot-row capacity in Program is calculated from the same Host ledger and context
+working-set bound (conservative cold-start share 1/64 of usable RAM), then removed
+before expert pin planning. Only segments owning an Engram layer receive a cache.
+ENGRAM_HOT_BYTES (native --engram-hot-mib) forces the total byte allowance, including
+zero. Measured hit/miss and mapped-row counters are exposed. Automatic marginal
+rebalancing using measured misses/bytes saved is not yet implemented or qualified;
+the cold-start fraction is explicitly not a measured optimal allocation.
+
+Rebuild of server, native forward and public Engine smoke passes with BelowNormal
+four-job compilation. All 15 selected CPU suites pass (1.24 s), including tokenizer,
+Engine options/scoring/sampling, frontend execution, shared Host budgets, original
+Engram mapped-row bytes and cache isolation, class planning, peer RAM reuse and
+the prior canonical/memory/prefix/routing-policy gates. Two first-run test defects
+were corrected: tokenizer fixture omitted required added_tokens_decoder; failed
+source attempts must still count after separating zero-I/O peer RAM copies. Log:
+phase4-engine-build-20261027-16g.log. This is a CPU/build checkpoint, not GPU
+qualification of the new initial fill, borrowed pools, layer-walk or public Engine.
+Qwen has GPU priority again; no process or production binary is changed.
 
 
 

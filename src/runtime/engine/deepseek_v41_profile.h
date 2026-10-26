@@ -1,0 +1,50 @@
+#pragma once
+
+#include "models/deepseek_v41/program.h"
+
+#include <cstdio>
+
+namespace infernix::runtime {
+
+inline void emit_deepseek_v41_profile(const models::deepseek_v41::Program& program) noexcept {
+    try {
+        const auto segments = program.segment_stats();
+        for (std::size_t index = 0; index < segments.size(); ++index) {
+            const auto& state = segments[index];
+            std::fprintf(stderr,
+                         "deepseek_engram segment=%zu hot_bytes=%llu hits=%llu misses=%llu "
+                         "mapped_row_bytes=%llu physical_disk_bytes=unknown\n",
+                         index, static_cast<unsigned long long>(state.engram_hot_bytes),
+                         static_cast<unsigned long long>(state.engram_hits),
+                         static_cast<unsigned long long>(state.engram_misses),
+                         static_cast<unsigned long long>(state.engram_mapped_bytes));
+            std::fprintf(
+                stderr,
+                "deepseek_profile cumulative=1 overlapping_scopes=1 segment=%zu attention_s=%.6f "
+                "shared_s=%.6f gpu_experts_s=%.6f cpu_miss_s=%.6f cpu_transfer_s=%.6f "
+                "source_s=%.6f upload_s=%.6f wait_s=%.6f cpu_misses=%llu gpu_choices=%llu "
+                "read_bytes=%llu upload_bytes=%llu device_hits=%llu host_hits=%llu "
+                "borrowed_hits=%llu upload_budget_overrides=%llu\n",
+                index, state.attention_seconds, state.shared_expert_seconds,
+                state.routed_compute_seconds, state.cpu_miss_seconds, state.cpu_transfer_seconds,
+                state.experts.source_seconds, state.experts.upload_seconds,
+                state.experts.wait_seconds, static_cast<unsigned long long>(state.cpu_misses),
+                static_cast<unsigned long long>(state.gpu_expert_choices),
+                static_cast<unsigned long long>(state.experts.read_bytes),
+                static_cast<unsigned long long>(state.experts.upload_bytes),
+                static_cast<unsigned long long>(state.experts.device_hits),
+                static_cast<unsigned long long>(state.experts.host_hits),
+                static_cast<unsigned long long>(state.borrowed_decode_hits),
+                static_cast<unsigned long long>(state.experts.upload_budget_overrides));
+        }
+        const auto total = program.stats();
+        std::fprintf(stderr,
+                     "deepseek_profile cumulative=1 handoff_s=%.6f handoff_bytes=%llu "
+                     "prefill_chunks=%llu max_chunk=%llu\n",
+                     total.handoff_seconds, static_cast<unsigned long long>(total.handoff_bytes),
+                     static_cast<unsigned long long>(total.prefill_chunks),
+                     static_cast<unsigned long long>(total.maximum_prefill_chunk));
+    } catch (...) {}
+}
+
+} // namespace infernix::runtime

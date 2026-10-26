@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <exception>
 #include <mutex>
 #include <stdexcept>
@@ -186,7 +187,7 @@ struct ExpertPrefetch::Impl {
             std::lock_guard lock(mutex);
             counters.source_seconds += elapsed(start);
             counters.read_bytes += received;
-            ++counters.source_loads;
+            if (received || failure) { ++counters.source_loads; }
             if (prediction) { ++counters.reads; }
             if (failure && prediction) { ++counters.errors; }
         }
@@ -278,7 +279,8 @@ void ExpertPrefetch::prefetch(std::span<const std::uint32_t> keys,
 }
 
 std::optional<ExpertPrefetch::Lease> ExpertPrefetch::load(std::uint32_t key,
-                                                          std::span<const std::uint32_t> protect) {
+                                                          std::span<const std::uint32_t> protect,
+                                                          bool allow_eviction) {
     auto& state = *impl_;
     std::unique_lock lock(state.mutex);
     state.rethrow();
@@ -302,7 +304,7 @@ std::optional<ExpertPrefetch::Lease> ExpertPrefetch::load(std::uint32_t key,
         return lease;
     }
     if (state.capacity) { ++state.counters.misses; }
-    const auto lease = state.cache.reserve(key, protect);
+    const auto lease = state.cache.reserve(key, protect, allow_eviction);
     if (!lease) { return {}; }
     ++state.demand_reads;
     lock.unlock();
@@ -350,6 +352,21 @@ void ExpertPrefetch::read_into(std::uint32_t key, std::span<std::byte> destinati
         state.changed.notify_all();
     }
     if (failure) { std::rethrow_exception(failure); }
+}
+
+bool ExpertPrefetch::copy_resident(std::uint32_t key, std::span<std::byte> destination) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->rethrow();
+    impl_->check_key(key);
+    if (destination.size() != impl_->sizes[key]) {
+        throw std::invalid_argument("DeepSeek peer host copy: destination size");
+    }
+    const auto lease = impl_->cache.acquire(key);
+    if (!lease) { return false; }
+    std::memcpy(destination.data(), impl_->bytes(*lease).data(), destination.size());
+    impl_->cache.release(*lease);
+    ++impl_->counters.host_hits;
+    return true;
 }
 
 std::span<std::byte> ExpertPrefetch::bytes(const Lease& lease) const { return impl_->bytes(lease); }
