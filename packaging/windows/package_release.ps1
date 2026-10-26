@@ -42,6 +42,7 @@ $compiled = [ordered]@{
     'third_party\spdlog\LICENSE'                                  = 'spdlog-LICENSE.txt'
     'third_party\spdlog\include\spdlog\fmt\bundled\fmt.license.rst' = 'fmt-LICENSE.txt'
     'third_party\utf8proc\LICENSE.md'                             = 'utf8proc-LICENSE.txt'
+    'third_party\ggml-quants\LICENSE'                            = 'ggml-quants-LICENSE.txt'
 }
 
 foreach ($exe in $Executables) {

@@ -1,0 +1,782 @@
+# DeepSeek-V4.1 branch port
+
+This is the active migration map for the isolated `deepseek` branch, not a claim that
+DeepSeek inference is implemented. The implementation and verification contract is
+`C:\AI\infernix\DEEPSEEK-BRANCH-PROMPT.md`, revised on 2026-10-25.
+
+User continuation on 2026-10-25 supersedes its Strata comparison gates: no Strata
+comparison or benchmark is required. Continue implementation with independent
+mathematical oracles, original stored bytes, internal state/graph checks, and
+eventual public-Engine prefill/decode measurements. This does not waive numerical
+correctness, precision, Qwen protection, branch isolation or resource limits.
+Historical Strata references and earlier adverse findings below remain evidence,
+not a permission gate or a claim that new comparisons have been run.
+
+## Scope and immutable boundaries
+
+- Base: Lightning-Infer commit `69ef2495d30808366d5fd6c7a4618b8dc67fb3ea`, shared by
+  `github/master` and `github/wave8-dflash2`; `wave1` is two commits behind.
+- Never merge, rebase, cherry-pick, copy patches, or otherwise transfer this branch's
+  changes into any other branch. Only incoming updates from the selected base are allowed.
+- Worktree and build: `C:\AI\infernix\deepseek` and its `build-windows`.
+  User binaries go only to `C:\AI\infernix\bin-ds41`, never production `bin`.
+- Preserve Qwen's public routes, numerical behavior, and performance. All new model
+  behavior must be selected by the DeepSeek architecture, not by changing Qwen defaults.
+- Preserve stored quantized blocks exactly; do not requantize weights or silently lower
+  cache precision. Document semantic activation boundaries and qualify the native
+  arithmetic independently; do not make unmeasured cross-engine equivalence claims.
+- Do not duplicate the model or Engram weights. Prefer a small native metadata artifact
+  with explicit GGUF-backed expert and table extents. Writes above approximately 20 GB
+  require separate user approval.
+- No recursive deletion. Do not stop another user's process, modify a reference checkout,
+  alter antivirus settings, or change the launcher without its separate approval.
+
+## Reference revisions and provenance
+
+The primary port source is `iamwavecut/ninfer-all`, cloned and inspected at
+`7c80f1553e41c207eff762073f74822accdc832b` (master, 2026-10-25). The local,
+read-only reference checkout is `C:\AI\ninfer-all`; its clean checkout matches that revision.
+Do not track a moving master implicitly.
+
+The primary source's root license is Apache-2.0. Its `third_party/ggml-quants` sources
+come from llama.cpp commit `a25c9865fe03c954c93fd755b5d79ae86ba99750` under MIT, with
+additional changes documented in `third_party/ggml-quants/README.ninfer.md`.
+Read full licenses and file notices before copying; retain them and record all imported
+files and modifications in Lightning-Infer's third-party notices.
+
+The secondary, numerical and DSpark reference is the read-only
+`C:\AI\strata-0.2` checkout. Its DeepSeek code comes from Project Maya, with the MIT
+copyright and permission notices in `third_party/project-maya/NOTICE.md` and `LICENSE`.
+Source-only GGUF readers, configuration and hash validation are now adapted from the
+pinned primary source, with prominent modification notices. GGML block layouts, tables
+and CPU/CUDA decoders are now ported under their retained MIT license. No Strata
+implementation or complete DeepSeek runtime has been imported.
+
+## Inventory corrections found before porting
+
+The prompt's format estimates are not the actual current pack inventory. Reading only
+GGUF metadata from all four explicitly named 2.00 bpw shards confirms:
+
+| Shard | Tensor descriptors | Quantized matrix formats in its header |
+|---|---:|---|
+| 1 | 42 | IQ1_M, IQ2_XXS |
+| 2 | 36 | IQ1_M, IQ2_XXS, IQ2_XS |
+| 3 | 34 | IQ1_M, IQ2_XXS, IQ2_XS |
+| 4 | 896 | IQ1_M, IQ2_XXS, IQ2_XS, Q5_K, Q8_0; also BF16/F32 |
+
+The first shard also contains integer metadata tensors (GGML types 26 and 27). Do not
+interpret those as expert formats or drop their model metadata accidentally.
+
+Strata's current `tensors.txt` has 48,488 expanded records including backbone, Engram,
+and drafter. Exact sums of its recorded byte sizes are:
+
+| Format | Expanded records | Stored bytes |
+|---|---:|---:|
+| IQ1_M | 23,040 | 59,454,259,200 |
+| IQ2_XXS | 16,128 | 49,049,763,840 |
+| IQ2_XS | 6,912 | 23,569,367,040 |
+| IQ4_NL | 2 | 110,595,290,400 |
+| MXFP4 | 1,152 | 7,219,445,760 |
+| Q5_K | 524 | 5,329,223,680 |
+| Q8_0 | 126 | 989,888,512 |
+| BF16 | 73 | 413,564,928 |
+| F32 | 531 | 179,193,160 |
+
+IQ2_S and IQ3_XXS do not appear in this current pack. Keep the prompt's earlier inventory
+as historical input, not a reason to dispatch the wrong decoder. Validate each selected
+physical tensor against its actual GGUF descriptor and the pack's offsets, shapes and sizes.
+
+The newer primary source already has GPU dispatch and translation units for IQ2_XS and
+IQ3_XXS. Its CPU support predicate includes IQ2_S and IQ3_XXS, but not IQ1_M, IQ2_XXS or
+IQ2_XS. It has no MXFP4 linear format. These are source-level findings, not correctness or
+performance qualification of the kernels on this machine.
+
+## File-by-file model mapping
+
+The source prefix below is the pinned ninfer-all checkout. Namespace and public include
+prefixes change from `ninfer` to `infernix`; mathematical behavior is not changed by renaming.
+
+| Primary source | Lightning-Infer destination | Adaptation and verification |
+|---|---|---|
+| `src/models/deepseek_v41/config.h` | Same path | DeepSeek-owned geometry and source-layer relationships; compare every field with GGUF and Strata geometry. |
+| `src/models/deepseek_v41/config.cpp` | Same path | Preserve architecture/model-type validation, checked dimensions, compression and index source sets. |
+| `src/models/deepseek_v41/engram.{h,cpp}` | `src/models/deepseek_v41/engram_hash.{h,cpp}` and model-owned external storage | Immutable checked hash metadata, caller-owned history and layer-local original GGUF rows; neural gating remains a central Op. |
+| `src/models/deepseek_v41/model.h` | Same path | Immutable model and weight bindings; replace unavailable generic delivery assumptions with explicit DeepSeek expert records. |
+| `src/models/deepseek_v41/model.cpp` | Same path | Bind small tensors and byte-exact native block views; external expert/Engram extents avoid full conversion. |
+| `src/models/deepseek_v41/executor.h` | `src/models/deepseek_v41/program/program.h` | Expose state/checkpoint semantics through this fork's Program ownership; do not adopt a second public API. |
+| `src/models/deepseek_v41/executor.cpp` | `src/models/deepseek_v41/program/program.cpp` | Port forward mathematics first; retain DeepSeek-only sequence state, then add segments and layer walk in later phases. |
+| `src/models/deepseek_v41/kernels.h` | `include/infernix/ops/` | Closed mathematical contracts, not model-local kernel APIs. |
+| `src/models/deepseek_v41/kernels.cu` | `src/ops/` | Port attention, compression, indexer, routing, HC and rounding into central families; qualify independently and apply MSVC static-constexpr lambda rule. |
+| `src/models/deepseek_v41/sources.cmake` | `src/models/deepseek_v41/program_sources.cmake` | Match this fork's separate loading/runtime target ownership and explicit CUDA::cublas linkage. |
+| `src/runtime/engine/deepseek_v41_core.h` | `src/runtime/engine/deepseek_v41_instance.h` plus DeepSeek Program | Adapt immutable construction and request/state responsibilities to current interfaces. |
+| `src/runtime/engine/deepseek_v41_core.cpp` | `src/runtime/engine/deepseek_v41_instance.cpp` plus DeepSeek Program | Do not replace shared Engine scheduling or import newer unrelated runtime/public APIs wholesale. |
+
+## Converter, blocks and frontend mapping
+
+| Primary source | Destination / integration point | Required work |
+|---|---|---|
+| `tools/convert/deepseek_v41.py` | Same path | Port mappings, geometry and Engram gate derivation; emit GGUF references instead of copying expert/table payloads. |
+| `tools/convert/gguf_blocks.py` | Same path | Preserve block arithmetic and stored byte interpretation; add the actual missing formats. |
+| `tools/convert/sources/gguf.py` | `tools/convert/sources/gguf_file.py` | Adapted header-only reader, checked split identities and integer metadata; leave the existing Qwen dequantizing source unchanged. |
+| `tools/convert/sources/gguf_source.py` | Same path where required by recipe | Keep encoded sources distinct from dequantized tensor paths. |
+| `tools/convert/templates/deepseek_v41/chat_template.jinja` | Same path | Compare transcription with the GGUF-embedded template and explicit DSML fixtures. |
+| `tools/convert/templates/deepseek_v41/generation_config.json` | Same path | DeepSeek-only defaults; no Qwen default changes. |
+| `src/models/qwen3_5/frontend/deepseek_output.h` | Same path | Architecture-selected output dialect. |
+| `src/models/qwen3_5/frontend/deepseek_output.cpp` | Same path | DSML and reasoning parsing; preserve Qwen's existing parser route exactly. |
+| `src/ops/linear/gguf/*` | Same directory | Byte-exact GGML format products, separate source ownership; qualify GPU paths on sm_120a. |
+| `src/ops/moe_experts/gguf_expert_cpu*` | DeepSeek expert Op CPU path | Compose the qualified primary-derived CPU block decoders with expert products; full CPU expert execution and AVX2 tuning remain. No Strata implementation has been imported. |
+| `third_party/ggml-quants` | Same directory with its license and notices | Preserve source provenance; compile only required bridge dependencies. |
+
+The actual 2.00 backbone requires IQ1_M, IQ2_XXS, IQ2_XS, Q5_K and Q8_0 matrix paths.
+Engram needs IQ4_NL row decoding. The separate drafter GGUF header confirms nine MXFP4
+expert banks: three layers, each with gate/up/down banks for 128 experts, intermediate 2304
+and hidden size 5120. Its remaining matrices comprise 25 Q8_0 and two BF16 descriptors,
+plus 42 F32 descriptors. These are stored-format observations, not numerical qualification.
+BF16/F32 small tensors must preserve their represented values. Broader upstream support
+must not be mistaken for tested support on the target model.
+
+The original Engram file has exactly two IQ4_NL tensors, with shapes
+`[384006168, 256]` and `[384016682, 256]` in row-major interpretation. The backbone's
+integer tensors contain the complete 129280-entry token map, two 24-entry prime/offset
+rows, and two four-entry multiplier rows. Read those small tensors, not the table payload,
+when constructing the index.
+
+The backbone also contains the tokenizer's 129280 tokens, token types, 127741 merges,
+BOS/EOS/pad IDs and its chat template. This provides a possible local frontend-resource
+source without downloading HF files. The Strata pack template differs from the embedded
+7423-byte UTF-8 template only by its 147 CRLF line endings. The primary source's
+6734-byte template is a separate transcription: test rendered prompts and DSML fixtures,
+not just template text, before selecting it.
+
+The tokenizer port also touches the architecture-selected pre-tokenizer branch in
+`src/models/qwen3_5/frontend/tokenizer.{h,cpp}` and DeepSeek-only output setup in
+`frontend.cpp`. Preserve the existing Qwen split, normalization and added-token rules;
+do not replace this shared frontend wholesale with the newer fork.
+
+For CPU misses, Strata's `ds4_iq_cpu.cpp` alone is not a complete source for the actual
+backbone: its AVX2 lane omits IQ1_M and IQ2_XS. Inspect `ds4_gg_cpu.cpp`,
+`ds4_gguf_cpu.{hpp,cpp}` and their pinned ggml CPU dependencies as well. Their arithmetic
+and activation boundaries require independent format and real-shape qualification.
+
+## Integration gaps, not a drop-in copy
+
+The reference executor includes `core/growable_region.h`, `core/vmm.h`,
+`core/expert_delivery.h`, `models/expert_profile.h` and
+`models/qwen4_exp/ngram_table.h`, which do not exist at those paths in this fork.
+Nearest existing owners are `core/vmm_arena.*`, `core/cuda_vmm.h`,
+`core/host_memory.*`, `core/direct_read_queue.*`, Qwen4's `expert_store.*`, and its
+`program/ngram_volume.*`, `program/host_expert_tier.*` and `program/expert_cache/*`.
+Adapt the required physical primitives; do not import the reference fork's whole runtime.
+
+The newer reference Engine core also assumes public `request.h`, `types_fwd.h`,
+observability headers, lookup-draft and grammar-mask helpers absent here. This fork instead
+owns construction in `runtime/engine/model_instance.*` and `qwen4_exp_instance.*`,
+with architecture selection in `runtime/engine/engine.cpp` and `models/registry.*`.
+A DeepSeek adapter must preserve the existing public Engine and Qwen variant alternatives.
+
+Native GGML formats are absent from this fork's `core/weight.h`, artifact format mapping,
+weight geometry and Python artifact formats. Append explicit formats/layouts without
+renumbering or changing existing representations. External file references must remain
+owned, bounds-checked artifact resources; do not smuggle paths through untyped weight data.
+
+Phase four/five integration reuses physical transfers and scheduling ideas from
+`models/qwen4_exp/segment_map.h`, `program/device_segment.h`,
+`program/expert_residency.*`, `program/prefill_walk.*` and the CPU miss-service Op.
+DeepSeek's variable expert sizes and exact codecs stay separate from Qwen's NVFP4 arithmetic.
+
+## Qualification sources to port
+
+| Primary test source | Port scope |
+|---|---|
+| `tests/convert/test_deepseek_v41.py` | Config rejection, Engram bounds and exact stored rows; replace full table copies with external-index fixtures. |
+| `tests/convert/test_gguf.py`, `test_gguf_blocks.py` | GGUF descriptors, integer metadata and row/block contracts; preserve the existing converter's Qwen source API. |
+| `tests/models/deepseek_v41/test_kernels.cpp` | FP64 oracles for HC, compression, indexer, sparse attention, routing, SwiGLU, Engram and state copies at release geometry. |
+| `tests/ops/linear/test_gguf.cpp` | Random finite blocks, exact dequantization and FP64 products after the documented activation boundary. Add all actual backbone and drafter types. |
+| `tests/models/qwen3_5/test_deepseek_frontend.cpp`, `tests/fixtures/deepseek_v41/*` | Release pre-tokenization, encoded chat fixtures and streamed DSML/reasoning boundaries; retain existing Qwen fixtures. |
+
+These are sources for future checks, not tests already run in this branch.
+
+## Phase-one evidence and adverse findings
+
+The numerical regression suite passed in
+`C:\AI\infernix\lightning-infer-ds4\phase1-qwen-20261025-194546`:
+
+- 5080 plain and MTP: all 256 generated IDs equal their historical references.
+- Forward-real: all 254279688 logits-file bytes equal the reference; perplexity 3.6792.
+- Single GPU 0 versus split 0,1 at K=28 and 70 numerical SMs: IDs and per-step logits
+  hashes are identical in plain and MTP modes.
+
+The first 20-turn production-style conversation completed at 61935 prompt tokens, with
+second-half mean 79.3 tok/s (per-turn range 64.6-94.4; peak 140.0 tok/s). Its replies MD5
+is `5b1c33a654cf4ec038b1f485cb9a36b3`, not the historical
+`fbaab9f68e1bdda381abeb674cd5e99a`. A fresh selected-base run produced byte-identical
+reply files and the same new MD5, at the same 61935-token final context. Thus the new
+reference is verified for this current workload, not silently substituted for the older
+49.5K workload. Both runs read the same clean `src` checkout for their pasted code.
+
+The base second-half decode mean is 81.2 tok/s versus 79.3 on the isolated build (-2.3%).
+Across all 20 turns the worst relative decrease is 23.0%; in the second half it is 15.0%
+(turn 19). Both warm means fall within section 9.1's 79-90 tok/s band, but this does not
+establish speed equality. Startup GPU-1 expert-cache budgets differed (3034 versus 3252
+frames), which is a comparability limitation, not proof that the slowdown is noise.
+
+The original cold 50K-step attempt failed: after prefilling 63502 positions the server
+reported a layer-28 handoff timeout at the default 1000 ms. The original client did not
+reject the streamed error and submitted an unintended second, 125810-token step. Neither
+step qualifies as a passed 50K benchmark; the later step's apparent throughput must not be
+substituted for the failed first request. Raw evidence remains under
+`C:\AI\infernix\lightning-infer-ds4\phase1-performance-20261025-200353`.
+The server also reported giving back 64 MiB of expert frames placed in system memory.
+No cause or performance attribution to DeepSeek is established: no engine source differs
+from the base yet.
+
+The fresh selected-base run also failed at the original 1000-ms handoff setting
+(layer 28, HTTP 500). Both builds completed the requested cold step with the user's
+existing production value, `--handoff-timeout-ms 1500`, without changing the launcher
+or engine. All successful steps contain 63509 prompt tokens and 300 output tokens.
+The following measured latency differences remain adverse findings:
+
+| Pair | Selected-base TTFT | Isolated-build TTFT | Conditions |
+|---|---:|---:|---|
+| First 1500-ms pair | 24.78 s | 32.23 s | Sequential fresh servers |
+| Reversed-order repeat | 22.24 s | 50.65 s | Isolated build first |
+| Idle pair | 21.49 s | 50.12 s | No other agent reads, writes, tests or builds during either run |
+
+The idle pair is 2955.3 versus 1267.1 prefill tok/s: the latency difference is not
+accepted as noise. Each run retains its report and raw server/client logs under
+`lightning-infer-ds4/phase1-context-*`; no successful later step replaces the initial
+1000-ms failures. The n-gram reading-stage time grew from about 4.5 s on the base to
+11.7-32.7 s on the isolated build while read counts (403310) and host-cache hit rate
+(43.5%) remained the same. This localizes accumulated time, not its underlying cause.
+
+No Qwen C++/CUDA source was changed. Normalized compile commands match for engine
+objects (the five differences among 828 shared commands are Python paths on test
+targets). The direct-file and n-gram reader object-code text sections are byte-identical;
+the complete executables are not byte-identical. These observations do not close the
+end-to-end performance gate. No antivirus or process-policy settings were changed.
+A checked wrapper now rejects missing SSE usage instead of submitting another context
+step after a failed request; its positive/negative checks passed.
+
+Two earlier verification launches were interrupted by false positives for Epic Online
+Services helpers, before producing a numerical result. Only owned test processes were
+stopped. The guard now exempts the verified Epic service path, not games; eight classification
+checks passed. Their separate failed run directories remain intact.
+
+## Phase-one status and acceptance
+
+Branch creation and isolation checks passed. The isolated Release/sm_120a build completed
+with eight jobs at below-normal priority (CUDA 13.3, MSVC 19.44). The CLI, server,
+perplexity evaluator and forward-real test link successfully. CMake explicitly selects
+Python 3.11 and stages executables under this worktree's `build-windows/bin`.
+Qwen numerical checks passed; its prefill performance comparison remains adverse and
+unresolved. The user's subsequent explicit instruction is to continue DeepSeek work
+without treating that comparison as a blocking gate. Keep the evidence; do not claim
+Qwen speed is unchanged or mark incomplete DeepSeek work complete. No DeepSeek inference implementation,
+DeepSeek model load, DeepSeek inference correctness/performance claim, phase commit,
+or push has occurred.
+
+The mapping and source audit are part of phase one. Before committing that phase, finish
+building the CLI, server, perplexity evaluator and forward-real test; run prompt section 9.1:
+5080 historical plain/MTP tokens, byte-identical forward logits and perplexity 3.6792,
+single-vs-split IDs and per-step logits hashes at 70 SMs, the 20-turn conversation and one
+50K prefill step. If the newer base changed a historical reference, regenerate on the
+verified base first, retain both results and explain the change rather than accepting it silently.
+
+Use separate run directories and no destructive cleanup. Every GPU run takes and releases
+its owned lock and rechecks games, foreign engines, VRAM and power mode. Do not overlap a
+build, clone, conversion, or model load with another disk-heavy job.
+
+## Source-only loader preparation (phase two incomplete)
+
+The pinned official HF resources are now in `C:/AI/models/deepseek-v4.1/hf-1017`,
+from `deepseek-ai/DeepSeek-V4.1-Flash-1017` revision
+`1bae0e1088993b9b82de08f59de5be5a34e42170`. Only `config.json`,
+`tokenizer.json` and `tokenizer_config.json` were downloaded (6371369 bytes total);
+`source.json` records their revision, sizes and digests. No weights were downloaded.
+
+Implemented, without changing an existing Qwen conversion or runtime route:
+
+- `tools/convert/sources/gguf_file.py`: streamed header reads, checked payload bounds,
+  explicit shard ownership and bounded reads of original stored rows. Expert/table
+  extents retain the original filename, byte offset and byte length.
+- `tools/convert/deepseek_v41.py`: ported HF geometry/GGUF validation and integer
+  Engram hash validation; exact per-role expert extents and IQ4_NL row addressing.
+  Gate/up/down may have different formats within the same layer.
+- The actual model has eight expert-record sizes: 7741440, 8202240, 8663040, 9123840,
+  9400320, 9492480, 9861120 and 10229760 bytes. Do not allocate every slot at the largest size.
+- New source tests compare all 48488 Strata tensor records with their original GGUF
+  intervals, storage types, shapes and complete payload coverage. All 46080 named
+  backbone expert-role extents point to the same bytes as Strata. The four integer
+  metadata tensors are validated separately; they are not mistaken for weight records.
+- The complete Engram token map, multipliers, primes, offsets and compressed padding
+  ID equal `engram.bin`. Every HF vocabulary ID (129280 entries) and all 127741 BPE
+  merges equal the embedded GGUF data. The embedded template equals Strata after
+  newline normalization. This does not yet qualify rendered chat or tokenization.
+
+Padding has distinct roles: official model config and Engram use token 2; HF tokenizer
+configuration and the GGUF use EOS token 1 as tokenizer padding. Do not overwrite the
+Engram padding ID with tokenizer padding. A unit test protects this separation.
+
+The focused suite consists of 16 synthetic source/geometry tests and four explicitly
+enabled local-file tests. It qualifies framing, exact stored bytes/extents and metadata,
+NOT block dequantization arithmetic, forward logits, perplexity or inference speed.
+Python 3.11 is invoked with `-S -B`: an unrelated installed `tools` package otherwise
+shadows this checkout. Initial import and porting syntax/name-resolution errors were
+fixed before the final focused run; no global Python installation was changed.
+
+That source-only milestone did not yet produce an artifact. The subsequent native
+conversion and typed external storage step is recorded next; a usable inference
+executable and the remaining numerical/runtime qualifications are still required.
+
+## Native artifact and external loader implementation
+
+The user explicitly authorized continued DeepSeek implementation despite the retained
+Qwen prefill regression. No further Qwen benchmark campaign gates this work.
+
+Implemented after the source-only preparation:
+
+- Ten preserved GGUF numeric formats and `gguf_blocks_v1` in Python and native C++
+  framing/geometry. Existing QType and QuantLayout values are unchanged.
+- `tools/convert/deepseek_v41_artifact.py`: standalone, standard-library-only native
+  converter. The 882 non-expert parameters follow the pinned primary port mapping;
+  block matrices are copied exactly, direct vectors/matrices are widened to FP32 as
+  in the primary converter, and the Engram gate is the FP32 product of q and k.
+- Model-owned `TextConfig` ported from the primary source and typed `GgufStorage`: per-role
+  bank shapes, exact row geometry, checked extents, non-overlap, mixed formats, and
+  eight actual expert record sizes. All external files remain read-only.
+- The artifact has 6440686016 native tensor bytes and about 7.1 MB of frontend/hash/index
+  resources. It references 132073390080 expert bytes and 110595290400 Engram bytes in
+  the five original GGUF files; neither external weight collection is copied.
+- Source identities include file size, bounded header size, a SHA-256 provenance digest
+  and an FNV-1a-64 header fingerprint. The native index checks size and the fingerprint
+  before use; it does not scan or hash the weight payloads or claim cryptographic
+  integrity of them. This is trusted-local-file drift detection.
+
+Reproducible converter invocation (all paths explicit):
+
+```powershell
+py -3.11 -S -B -m tools.convert.deepseek_v41_artifact `
+  --hf-dir C:\AI\models\deepseek-v4.1\hf-1017 `
+  --gguf C:\AI\models\deepseek-v4.1\deepseek-v4.1-flash-IST-DAS-2.00bpw\DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00004.gguf `
+  --engram C:\AI\models\deepseek-v4.1\deepseek-v4.1-flash-shared\DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf `
+  --output out/deepseek-v41-flash-ist-das-2.00.infernix
+```
+
+Use `--plan` instead of `--output` for header/metadata validation with no output weight
+copy. Existing outputs are never overwritten. The artifact writer publishes only
+when every declared byte has been written. The converter refuses a native tensor plus
+resource plan at or above the approximately 20 GB write budget.
+
+The native reader accepts all 887 objects of the actual artifact; the model-owned
+index validates the original file headers, all 15360 expert addresses, both Engram
+tables and all eight record sizes. Focused tests also cover preserved format bytes,
+complete-row native views, overflow, wrong shapes, overlapping extents and invalid
+source identities. The actual-payload Python test compares every byte of all 882
+converted tensors against its source import, plus every resource.
+
+Verification completed on 2026-10-25: all 28 focused Python checks passed, with
+zero skips, including the complete 6440686016-byte native tensor comparison. Three
+native C++ suites passed, including the actual artifact, external headers and expert
+geometry. Logs: `phase2-native-artifact-tests-20261025.log` and
+`phase2-native-cpp-checks-20261025.log` in the workspace testing directory.
+
+Initial test/import and Windows build integration errors (Python reader class name,
+C++ resource handle and missing build environment) were corrected before these checks.
+The first local artifact predated the added native header fingerprint; the subsequent
+conversion is the loader-qualified artifact named in the command. Both conversions
+write less than 13 GB combined; no expert or Engram payload is duplicated.
+The verified generated intermediate was removed non-recursively only after checking
+its identity and the qualified replacement. Only the 6448048640-byte qualified artifact
+is retained; the original model files were never removed or modified.
+
+### Exact block arithmetic qualification
+
+The CPU decoder now supports all ten imported block types, including IQ1_M and MXFP4.
+It retains the primary MIT codebooks, decodes scales to FP32 without weight
+requantization, accepts unaligned host buffers, and rejects partial blocks or an
+incorrect output extent. Its native test covers all 65536 half-scale words, bounds
+and source preservation. An isolated Python 3.11 environment supplies gguf-py 0.19.0
+and NumPy as a separately maintained mathematical decoder, not the converter under test.
+
+On 2026-10-25, all 13 arithmetic-oracle tests passed with zero skips: 4096 seeded blocks
+per format (7733248 FP32 values), plus first/middle/last block samples from the selected
+backbone, Engram and DSpark files (10368 FP32 values). Every output bit matched,
+including signed zero, half subnormal scales and all 256 MXFP4 exponent bytes. This is
+bounded sample coverage of real payloads, not a scan of all quantized model weights.
+The first real-source test used the wrong descriptor attribute and was corrected;
+all ten synthetic arithmetic tests already passed before that correction. The retained
+qualification log is `phase2-gguf-block-oracle-qualified-20261025.log`.
+
+The same 13 bit-exact decoder tests pass with zero skips on both the RTX PRO 4000
+and RTX 5080. CUDA uses the same original packed blocks; the independent oracle is
+gguf-py, not the CPU implementation under test. The per-device logs are
+phase3-gguf-cuda0-blocks-20261025.log and phase3-gguf-cuda1-blocks-20261025.log.
+
+The public Linear, FP32 projection and embedding consumers also pass on both devices.
+For each format, six shapes include odd N, K=256/768/5120/2304, T=1/9/33/257,
+the actual [2304,5120] and [5120,2304] expert geometries, parent-row-offset views,
+and 66049 output jobs across the grid-stride boundary. Linear evaluates 180
+policy/shape calls per device against complete FP64 products. FP32 projection checks
+each value against the FP32 dot-product error bound and first/middle/last tokens
+bit-exactly against single-column calls. Embedding checks BF16 output bits against
+independently qualified FP32 decoding. Combined graph capture/replay, input
+preservation, output dtype and malformed geometry checks are included. All three
+consumers need no transient workspace or hidden weight conversion. Test-harness
+assumptions about zero-sized arenas/tensors failed initially and were corrected;
+these were setup failures, not passing arithmetic evidence. Qualified logs are
+phase3-gguf-consumers-gpu0-qualified-20261025.log and
+phase3-gguf-consumers-gpu1-qualified-20261025.log.
+
+The FP32 embedding output is now qualified separately as well: it preserves the
+exact decoded FP32 words, instead of rounding through BF16 before the initial
+FP32 residual expansion. This matters because the primary DeepSeek embedding does
+not have an intermediate BF16 seam. The BF16 output remains available for its own
+consumers. All ten formats and graph replay pass both devices in
+phase3-final-linear_gguf-gpu0-20261025.log and the corresponding gpu1 log.
+
+These are direct FP32 correctness products, not the required tensor-core prefill
+optimization. Shared Linear/projection/embedding wrappers now select these consumers
+only for the new GGUF QTypes; old routes are retained, but current Qwen throughput
+has not been remeasured. The earlier adverse Qwen comparison remains unresolved.
+
+### Native incremental Engram hashes
+
+The immutable model-side EngramHasher ports primary engram.{h,cpp} mathematics;
+callers own the small compressed-token History, including checkpoint/restore policy.
+It emits layer-local rows into the two original external GGUF tables, not an
+artificial flattened table. The compressed padding ID is never compressed twice.
+Peek evaluates a whole token span without committing history; invalid tokens cannot
+partially commit history. Constructor checks include complete layer geometry, signed
+63-bit product bounds and per-column table ranges. There is no hidden token history.
+
+Both synthetic and actual-artifact native tests pass. Independent full-sequence XOR
+oracles cover n-gram orders 2/4/9, two layers, one-shot/incremental/irregular chunking,
+peek, continuation, checkpoint restore and invalid metadata/state. The actual
+257-token check compares 12336 row addresses and their original 144-byte external
+extents. It does not read Engram weight payloads or execute the Engram neural block.
+
+### Central expert gates
+
+The primary sqrt-softplus router and clamped SwiGLU now live in the central MoE
+gates family, not a private model CUDA API. The router preserves bias-only selection,
+lower-ID exact ties, unbiased score normalization, top-6-of-384 and scale 1.5. The
+activation preserves the observable pre-clamp BF16 activation casts, upper-only gate
+clamping and two-sided up clamping at 10, with optional grouped input scaling.
+Both accept every positive token/row extent through bounded-grid stride loops and
+allocate no device memory or workspace.
+
+On both GPUs, nine routing and 26 activation cases pass their independent FP64
+formula oracles. Coverage includes the 384-expert target and 128-expert drafter,
+512/31/33 expert boundaries, ties, zero routing scale, logits +/-1000, negative and
+zero activation scales, pitched columns, partial scale groups, BF16 boundaries,
+batch-independent output bits, graph replay, input preservation and guards. The
+2304-by-8193 activation covers 18876672 outputs beyond the CUDA grid cap. Worst
+criterion ratios are 0.0350527077 for routing and 0.995680063 for activation on
+both devices; the activation result is close to its predeclared BF16 rounding
+bound, not evidence of a tighter error guarantee. One-column scale slices initially
+failed overly strict pitch validation; this implementation defect was fixed without
+changing the numerical criteria. Logs: phase3-moe-gates-gpu0-qualified-20261025.log
+and phase3-moe-gates-gpu1-qualified-20261025.log. Routing is a direct O(E^2)
+correctness implementation; no expert-forward or inference performance is claimed.
+
+### Manifold hyper-connections
+
+The central manifold-hyper-connection family now supplies global residual RMS
+coefficient scaling, sigmoid pre/post gates, row softmax and 20-iteration Sinkhorn,
+weighted stream collapse/RMS normalization, exact FP32 expansion, and in-place
+residual recombination using all old streams. BF16 collapse and final normalization
+casts remain explicit semantic activation seams; the optional FP32 normalized
+output is exactly the widened BF16 value, not an unrounded alternative. Pitched
+normalization input/output and every positive T are supported without workspace.
+
+Fifteen independent FP64 cases pass on both GPUs: S=1..4, H=1/7/1280/5120,
+T=1/2/9/17/257/65537, iterations=1/2/20, actual epsilons 1e-20 and 1e-6,
+zero residuals, signed mixtures, graph replay, pitched guards, single-column/batch
+bit equality and read-only input preservation. The largest release-geometry case
+has four 5120-wide streams and 257 columns. Exact expansion and FP32 widening
+are checked as words, not only approximately.
+
+The first normalization sweep found a real BF16-seam issue, not a setup failure:
+at S=3,H=1280,T=9, an FP32 mixed-stream sum 0.0170288272202 crossed the BF16
+midpoint 0.01702880859375 while the exact FP64 sum was 0.017028787794. The final
+criterion ratio was 1.01850248708. Mixed-stream products now accumulate wider before
+the semantic BF16 cast; the criterion is unchanged. This deliberately does not
+promise the primary kernel's FP32 association bits. Whole-model reference agreement
+and the performance cost of wider accumulation are still unmeasured.
+
+Final worst criterion ratios on each device are 0.00705645412 (coefficients),
+0.497996955 (normalization) and 0.409810749 (residual update), all <=1. The retained
+failure/diagnostic logs are phase3-manifold-hc-gpu0-20261025.log and
+phase3-manifold-hc-gpu0-diagnostic-20261025.log; passing logs are
+phase3-final-manifold_hyper_connection-gpu0-20261025.log and the gpu1 counterpart.
+
+### Native FP32 matrix projections
+
+The public FP32 projection also accepts native contiguous FP32 weights, with FP32
+or BF16 activations, parent-row subviews and pitched input/output columns. Original
+FP32 words are never narrowed to BF16 or TF32. The fixed column-independent FP32
+reduction allocates no workspace and supports capture. It supplies the mathematics
+needed by the small exact-widened HC/router matrices, rather than misusing a BF16
+projection or introducing a second model runtime. It is a direct correctness route,
+not a tuned SGEMM or tensor-core speed claim.
+
+All 18 cases pass each GPU against independent complete FP64 dot products:
+HC [24,20480], router [384,5120], K=6144, odd K=33, grid-stride tails, both input
+dtypes, graphs, parent offsets, pitched guards, input preservation and bit-exact
+single-column/batch equality. Worst ratio is 0.999990761, near the predeclared FP32
+rounding bound; this establishes no tighter guarantee. Included gradual-underflow
+cases check FP32 subnormal weights, using the necessary absolute rounding term
+(K+1)*2^-150 alongside the normal dot-product bound. Passing logs are
+phase3-qualified-projection_direct_f32-gpu0-20261025.log and its gpu1 counterpart.
+
+### Integrated build and final checks
+
+The dedicated Release build links both infernix and infernix-serve with the new
+native loading helpers and central Ops. Both executable help paths pass. The full
+integration rebuild reports existing signed/unsigned comparison warnings from
+Qwen text execution; those unrelated sites are not changed. The earlier new-test
+int-to-float fill warning is fixed with an explicit float literal. The final
+incremental rebuild has no warnings or errors. All four affected GPU suites were
+then rerun on each device, with zero skips/failures and the mandatory exclusive
+lock/preflight; final logs use phase3-qualified-<suite>-gpu<device>-20261025.log.
+Native host codec/hash/geometry/storage checks also pass, including the actual
+external file headers, all 15360 expert descriptors and 12336 Engram row addresses.
+No model or Engram payload is duplicated, no production executable or launcher is
+changed, no complete phase is claimed, and no branch is merged, committed or pushed.
+
+### Engram gate, original rows and block execution
+
+The immutable external Engram row service opens original GGUF files read-only,
+without mapping or duplicating the 110 GB tables. Caller-owned bounded workspaces
+split 144-byte IQ4_NL rows across aligned 4 KiB blocks, coalesce repeated physical
+reads, and handle a partial final block separately. Synthetic tests cover crossing
+rows, duplicates, guards, concurrent independent workspaces, invalid requests and
+file truncation. Both actual tables pass byte-exact buffered-read oracles for 1594
+rows: 1646 unique physical block reads, 6739648 bytes. This measures correctness,
+not SSD throughput. Log: phase3-engram-source-rows-20261025.log.
+
+The central normalized-key gate uses explicit BF16 key/value seams, FP64 dot/RMS
+reductions, signed square-root sigmoid gating and FP32 residual FMA. All 23 cases
+pass each GPU against independent FP64 formulas, including H=5120, four streams,
+pitched columns, zero/cancellation/extreme inputs, graph replay, input guards and
+single-column/batch identity. Worst criterion ratio is 0.346848996 on both GPUs.
+Logs: phase3-engram-gate-gpu0-20261025.log and its gpu1 counterpart.
+
+The immutable native EngramBlock composes public IQ4_NL embedding, stored GGUF
+projection and this gate; all mutable buffers/IDs remain caller-owned. Six cases
+pass each GPU, including full original layer-1 and layer-14 Q5_K projections
+[25600,6144], 108134400 stored bytes each, and 10368 original table bytes per layer
+for three hashed tokens. Every projected row uses a complete independent FP64 dot
+oracle; decoded BF16 row words are exact. Gate checks use actual represented FP32
+projection outputs, so this is stagewise qualification, not a whole-model ideal
+arithmetic equivalence claim. Worst ratios: 5.75308644e-05 (projection), 0.368115183
+(gate). Combined graph replay, guards and batch independence pass. Logs:
+phase3-engram-forward-gpu0-20261025.log and its gpu1 counterpart. Initial test/build
+setup issues were repaired before these passing runs; no numerical criterion changed.
+
+### Cache activation rounding and tail RoPE
+
+Central block_float_round supplies the exact represented BF16 values of
+E4M3/E8M0 (groups of 32), E2M1/E8M0 (32), and E2M1/E4M3 (16) cache conventions.
+An independent FP64 enumerated-codebook oracle checks all 65280 finite BF16 words,
+scale boundaries, signed zero, subnormals, ties and overflow bit-exactly. This does
+not yet pack the physical cache. rotary_tail supports FP32/BF16 inputs, explicit
+BF16 pre-cast and adjacent-pair tail rotation, including inverse rotation. Its
+semantic angle is the represented FP32 position*frequency, not an unrounded angle.
+
+All 29 combined cases pass each GPU: D=512,H=64, positions up to 1048575, large
+grid-stride cases, pitches, in-place transforms, graphs, guards, read-only inputs
+and batch identity. Worst rotary FP64 criterion ratio is 0.995153639, near the
+declared rounding bound, not a tighter guarantee. Logs:
+phase3-latent-transforms-gpu0-20261025.log and its gpu1 counterpart.
+
+### Sparse MQA and exact ring assignment
+
+Central sparse_mqa attends the causal ring window plus every selected compressed
+row, including duplicates and holes, with a sink denominator term. It uses FP64
+dot products and online stable softmax, then BF16 storage. Nine attention cases
+pass each GPU against an independent offline FP64 softmax, including D=512,H=64,
+window 128, selected counts 512/1024, extreme sinks, multiple sequence pitches,
+positions up to 1048575, graph replay and batch identity. Five ring-write cases
+pass exact-bit oracles, including BF16 NaN payloads and untouched slots. Both
+families cover grid-stride tails and read-only/guard preservation.
+
+All 14 cases pass each GPU; worst attention criterion ratio is 0.994008391.
+Logs: phase3-sparse-mqa-gpu0-20261026.log and its gpu1 counterpart. The first
+integrated test build failed on vector<double>/vector<float> equality in the test;
+the typed comparison is fixed, without changing production arithmetic or criteria.
+The subsequent build links both apps and all five new test targets successfully.
+FP64 correctness routes are not tuned performance claims; no model tok/s follows
+from these test durations. No new Strata comparison is run or required.
+
+### Exact prefix top-k and block candidates
+
+The central prefix_topk family selects only a caller-specified visible prefix,
+excludes NaN/-infinity, accepts +infinity, treats signed zeros as ties, selects
+lower indices among equal scores and emits ascending indices followed by -1.
+The block-candidate operation computes per-block maxima into caller-owned scratch,
+always retains the final visible block, and selects up to keep-1 other blocks.
+The forced-final rule also holds when earlier blocks contain +infinity; this is
+explicit rather than relying on a tied artificial +infinity maximum. Mask padding
+and invisible scratch are defined, and no hidden allocation or state is used.
+
+All 38 exact cases pass each GPU against independent full CPU reduction/sort
+oracles: 21 top-k and 17 candidate cases, including W=524288/top-512,
+W=1048576/block-8/keep-2048, T=65537 grid-stride execution, arbitrary counts,
+empty prefixes, K greater than W, tie plateaus spanning thread chunks, signed
+zeros, subnormals, infinities/NaNs, non-word-aligned masks, pitches, untouched
+padding/workspace, read-only inputs, graph reset/replay and batch identity.
+Logs: phase3-prefix-selection-gpu0-20261026.log and its gpu1 counterpart.
+The first build used the test helper's CUDA-check signature in production code;
+it now uses the existing core CUDA_CHECK macro. The corrected integrated build
+links the test and both apps. No arithmetic criterion was weakened, no Strata
+comparison was run, and no optimized selection/inference performance is claimed.
+
+### Weighted ReLU index scores and native selection composition
+
+Central weighted_relu_scores computes visible-prefix, sequence-specific query/key
+scores with the original weighted-ReLU formula. BF16 operands are consumed as
+represented, FP32 weight scaling is explicit, and FP64 dot/head reductions precede
+the FP32 output seam. Optional candidate bits write -infinity for excluded visible
+rows, while invisible rows/padding remain untouched. All workspace/state remains
+caller-owned; no second model runtime or Qwen dispatch change is introduced.
+
+All 14 cases pass each GPU: independent complete FP64 dots/head sums, D=128/H=32,
+C=2048, signed/zero scales, cancellation at ReLU, zero queries, mixed exponents,
+FP32 subnormal weights, positive/negative FP32 storage overflow, three sequence
+banks, mask holes, arbitrary prefix lengths, pitched views and grid-stride tails.
+Every case also composes the score operation with native prefix_topk and checks
+IDs against an independent stable CPU sort of the actual represented FP32 scores.
+This is stagewise selection qualification, not proof of identical whole-model
+selected indices versus an ideal unrounded computation or another engine.
+Combined graph reset/replay, one-column/batch word identity, untouched output,
+read-only operands, guards and invalid metadata checks pass.
+
+Worst finite-output criterion ratio is 0.99956971 on both GPUs, close to the
+declared FP32 storage bound, not a tighter accuracy guarantee. The finite bound
+was not relaxed. Review made the IEEE overflow clause explicit and added two
+classification cases before running them; they pass with the existing arithmetic.
+Final logs: phase3-index-scores-overflow-gpu0-20261026.log and its gpu1 counterpart.
+The earlier 12-case logs remain phase3-index-scores-gpu0-20261026.log and gpu1.
+
+The final dedicated build links both apps and all new GPU test targets without
+warnings/errors (phase3-index-scores-overflow-build-20261026.log). The gate,
+latent transforms, MQA and original-weight Engram tests pass again on both GPUs
+after integrated linking, in phase3-qualified-new-ops-gpu0-20261026.log and gpu1.
+FP64 correctness-route costs and full-model throughput are still unmeasured.
+
+The final CLI/server help checks pass with the test runner's runtime PATH
+(build-windows/bin, C:/vcpkg/installed/x64-windows/bin and CUDA v13.3/bin).
+An initial direct help launch from the unconfigured shell failed before main
+with status 0xC0000135 and no output; this is retained, not reported as a passing
+standalone launch. Adding those runtime search paths to the child environment
+resolves both help launches, without changing the user's environment, launcher
+or production binaries. Logs: phase3-index-final-infernix-help-20261026.log
+(failed unconfigured launch), phase3-index-final-infernix-help-configured-20261026.log
+and phase3-index-final-infernix-serve-help-configured-20261026.log. This is an
+isolated build check, not a standalone DeepSeek binary-package qualification.
+Formatting checks pass all 23 new Engram/gate/cache/attention/index source/test
+files, and git diff --check passes. The GPU lock is released after all runs.
+
+### Continuation on 2026-10-26: compressor and complete individual experts
+
+The continuation deliverable remains one native single-GPU full forward on the
+2.00 bpw artifact, original GGUF-backed experts, finite correctly shaped logits
+and a sensible first greedy token. This continuation has NOT reached that boundary.
+The existing weighted-ReLU/top-k, HC, Engram, gate, rounding and attention evidence
+is reused, not rerun as a new qualification campaign. The unfinished compressor
+sources dated 00:32 were present beyond the 00:26 handoff evidence and had not
+been built or qualified; they are now built and checked as follows.
+
+The central latent_compress Op implements ratio-1 or causal ratio-2 per-feature
+softmax pooling, the explicit pooled BF16 cast and RMS-normalized BF16 rows.
+FP32 paired-ring assignment copies only caller-selected rows and owns no frontier
+or rollback. Immutable native CompressorBlock composes original FP32 projections
+with this Op. All state, outputs and scratch remain caller-owned, with no hidden
+allocation or runtime weight conversion. Incomplete ratio-2 rows are zero output;
+committing completed compressed rows to the eventual index/KV stores is still a
+Program responsibility, not implemented by this block.
+
+Twenty-two compressor cases pass on each GPU: independent FP64 pooling/RMS,
+exact FP32 ring words including signed zeros/NaN payloads, D=1/33/128/512,
+T through 262145 beyond the launch-grid boundary, positions through 1048583,
+three sequence banks, pitches, extreme scores, zero/mixed-exponent/subnormal
+values, guards, unchanged inputs and graph replay. Native composition includes
+original layers 2 and 20 at [512,5120], complete FP64 projection dots, irregular
+chunks including odd boundaries, the final committed 16-slot tails, and exact
+single-row/batch and chunked/one-shot words. Worst criterion ratios on both GPUs:
+projection 0.317502154, pooling/RMS 0.995017349. The latter is near the declared
+BF16 storage bound, not evidence of a tighter bound. Projection is checked
+independently; pooling consumes actual represented FP32 projection outputs, so
+this is stagewise qualification rather than whole-model ideal equivalence.
+
+New immutable native ExpertBlock composes original GGUF gate and up projections,
+the qualified clamped SwiGLU and the original down projection. It accepts mixed
+formats across roles without concatenating/repacking their stored bytes. Gate/up
+products and down output are FP32; pre-clamp and final SwiGLU BF16 seams remain
+explicit. There is no q8_1 activation quantization or FP16 sum guard on this direct
+FP32 correctness path. Execution borrows caller-owned gate/up, activation and
+output buffers; there is no allocation or expert residency policy in the block.
+The gate/up products currently use a finite per-token composition to satisfy the
+public GGUF projection's contiguous-output contract, not an optimized prefill path.
+
+Ten expert cases pass on each GPU: two synthetic Q8_0 cases (zero T=1 and nonzero
+T=17), then original expert 0 at layers 0, 7, 10, 11, 17, 23, 38 and 39. These
+cover all eight gate/up/down format-and-record-size combinations in the actual
+backbone, with IQ1_M, IQ2_XXS and IQ2_XS, [2304,5120]/[5120,2304] and T=3.
+Each test reads the original source extents without writing a weight copy. Packed
+rows are decoded with the independently qualified CPU codec, including stored
+scales; every projection output is checked against a complete FP64 dot product.
+SwiGLU is checked against an independent FP64 formula after its semantic BF16
+casts, and down against the actual represented BF16 activation. Graph replay,
+single-column/batch identity, finite outputs, guards, malformed metadata and
+unchanged weight/input bytes pass. Worst ratios are projection 0.00160749669 and
+activation 0.993554021. No routed/shared reduction, whole-MoE equality or full-model
+logit claim follows from these individual-expert checks.
+
+Evidence in C:/AI/infernix/lightning-infer-ds4:
+phase3-compressor-gpu0-20261026.log and gpu1; phase3-expert-composition-gpu0-20261026.log
+and gpu1. Hardware is the RTX PRO 4000 Blackwell / RTX 5080, built Release/sm_120a
+with CUDA 13.3 and MSVC 19.44. Every GPU run used the existing exclusive lock and
+full process/game/VRAM/power preflight, and released it immediately afterward.
+No previously qualified arithmetic suite was rerun. Both applications link with
+both new compositions in the isolated build; final build logs are
+phase3-compressor-build-fixed-20261026.log and
+phase3-expert-composition-build-20261026.log. Builds used eight jobs BelowNormal,
+without another disk-heavy job. The first build launch had an incorrectly quoted
+MSVC path; the next lacked the vcpkg child environment. Both setup failures remain
+in phase3-compressor-build-20261026.log and its env-fixed counterpart. The configured
+build then exposed an inconsistent multi-declarator auto deduction in the unfinished
+paired-ring CUDA writer; splitting the declarations fixes it. Its failed evidence
+is retained in phase3-compressor-build-configured-20261026.log. Numerical tests
+passed on their first launches; no acceptance criterion was weakened.
+The final formatting check initially rejected alignment of the two split auto
+declarations; formatting is corrected, and clang-format --dry-run --Werror passes
+all eight new compressor/expert production and test files. git diff --check passes.
+That final whitespace-only correction does not invalidate the arithmetic evidence.
+
+No full-model logit or greedy token has been produced. Compressor output transforms,
+index/KV store integration, explicit complete Model bindings, the native Program
+schedule, routed/shared MoE reduction, bounded GGUF expert delivery and the Engine
+adapter remain. Per-call scratch is explicit and bounded by supplied shapes, but
+whole-model memory/residency budgets and performance remain unmeasured. There is
+no new Qwen performance result: the earlier -2.3% warm-decode and 50.12 vs 21.49 s
+prefill findings remain adverse and unresolved. The optional executable-swap
+experiment was not started because the requested forward prerequisite is not met.
+No model, production bin or launcher was changed; no phase was marked complete,
+committed or pushed. Next critical path is explicit Model/Program integration,
+not another rerun of these qualified component suites.
+
+### Current completion boundary
+
+This is not a usable DeepSeek Engine or a full-model forward pass. Remaining work
+includes compressor/cache and index integration, full routed/shared MoE and expert delivery/cache,
+the Program/Engine adapter, numerical logits/perplexity, frontend execution,
+multi-GPU residency/prefill, DSpark and serving. There are still no measured
+DeepSeek prefill/decode tok/s values. No new Qwen speed measurement supersedes
+the earlier adverse results. Production binaries and launcher remain untouched;
+the branch is never merged or transferred elsewhere. No phase is declared complete,
+committed or pushed from these component checks.
+
+
+

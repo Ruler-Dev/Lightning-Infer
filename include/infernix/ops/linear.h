@@ -83,6 +83,11 @@ enum class LinearPolicy : std::uint8_t {
  * extent T. Registered packed-weight Vision problems accept raw-patch P in `{4,8,...,131072}` or
  * merged-token V in `[1,32768]`; a matrix column does not inherently represent a text token. FP32
  * is unsupported.
+ * Original GGUF Q8_0, Q5_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ4_NL, IQ2_S,
+ * IQ1_M and MXFP4 blocks use GgufBlocks layout with embedded scales, positive N,
+ * and K divisible by the format's block width, at every positive T. Their A16 route
+ * decodes stored weights to FP32 and consumes BF16 activations without activation
+ * quantization or an intermediate BF16 weight cast. It uses no transient workspace.
  *
  * @par Numerical contract
  * Test fixture code materializes the persistent weight as its logical FP32 dequantized matrix.

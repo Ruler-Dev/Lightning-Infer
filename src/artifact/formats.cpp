@@ -18,6 +18,16 @@ constexpr std::array kFormats = {
     std::pair{QType::NVFP4, std::string_view{"nvfp4"}},
     std::pair{QType::FP8_E4M3FN_ROW_BF16, std::string_view{"fp8_e4m3fn_row_bf16"}},
     std::pair{QType::NVFP4_MUL, std::string_view{"nvfp4_mul"}},
+    std::pair{QType::GGUF_Q8_0, std::string_view{"gguf_q8_0"}},
+    std::pair{QType::GGUF_Q5_K, std::string_view{"gguf_q5_k"}},
+    std::pair{QType::GGUF_IQ2_XXS, std::string_view{"gguf_iq2_xxs"}},
+    std::pair{QType::GGUF_IQ2_XS, std::string_view{"gguf_iq2_xs"}},
+    std::pair{QType::GGUF_IQ3_XXS, std::string_view{"gguf_iq3_xxs"}},
+    std::pair{QType::GGUF_IQ1_S, std::string_view{"gguf_iq1_s"}},
+    std::pair{QType::GGUF_IQ4_NL, std::string_view{"gguf_iq4_nl"}},
+    std::pair{QType::GGUF_IQ2_S, std::string_view{"gguf_iq2_s"}},
+    std::pair{QType::GGUF_IQ1_M, std::string_view{"gguf_iq1_m"}},
+    std::pair{QType::GGUF_MXFP4, std::string_view{"gguf_mxfp4"}},
 };
 constexpr std::array kLayouts = {
     std::pair{QuantLayout::Contiguous, std::string_view{"contiguous_le_v1"}},
@@ -25,6 +35,7 @@ constexpr std::array kLayouts = {
     std::pair{QuantLayout::RowScale, std::string_view{"row_scale_v1"}},
     std::pair{QuantLayout::BlockScaleK16M128x4, std::string_view{"block_scale_k16_m128x4_v1"}},
     std::pair{QuantLayout::ExpertRg16, std::string_view{"nvfp4_expert_rg16_v1"}},
+    std::pair{QuantLayout::GgufBlocks, std::string_view{"gguf_blocks_v1"}},
 };
 
 } // namespace

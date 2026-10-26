@@ -1,6 +1,6 @@
 # Infernix Persistent Tensor Numeric Formats
 
-This reference defines the nine persistent numeric tensor formats accepted by current `.ninfer`
+This reference defines the persistent numeric tensor formats accepted by current `.ninfer`
 artifacts: their logical words, quantization semantics, canonical reference encoders where
 applicable, and conformance boundaries. [Container framing](artifact-container.md),
 [physical layouts](storage-layouts.md), weight recipes and runtime-state codecs are defined
@@ -8,7 +8,7 @@ separately.
 
 ## 1. Registered formats
 
-Infernix has exactly eleven persistent numeric tensor formats in four categories.
+The persistent numeric formats form a closed registry; storage support is separate from Op support.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -43,8 +43,38 @@ The scaled FP8 weight formats are:
 Each name fixes a code and scale contract. The format registry is implemented in
 [`tools/artifact/formats.py`](../../tools/artifact/formats.py) and
 [`src/artifact/formats.cpp`](../../src/artifact/formats.cpp). Additional formats need an explicit
-numeric definition and codec implementation. Layout and Op support are separate: a known format
+numeric definition and an exact encoded-import contract or codec implementation. Layout and Op support are separate: a known format
 can be stored without every model consumer supporting it.
+
+## GGUF block imports (isolated DeepSeek branch)
+
+These numeric formats preserve the corresponding ggml block representation byte for
+byte. Type numbers are GGUF wire IDs, not the values of Infernix QType.
+
+| Format | GGML type | Elements/block | Bytes/block |
+|---|---:|---:|---:|
+| `gguf_q8_0` | 8 | 32 | 34 |
+| `gguf_q5_k` | 13 | 256 | 176 |
+| `gguf_iq2_xxs` | 16 | 256 | 66 |
+| `gguf_iq2_xs` | 17 | 256 | 74 |
+| `gguf_iq3_xxs` | 18 | 256 | 98 |
+| `gguf_iq1_s` | 19 | 256 | 50 |
+| `gguf_iq4_nl` | 20 | 32 | 18 |
+| `gguf_iq2_s` | 22 | 256 | 82 |
+| `gguf_iq1_m` | 29 | 256 | 56 |
+| `gguf_mxfp4` | 39 | 32 | 17 |
+
+Each block includes its original scales, signs, grids/codes and any embedded metadata;
+there is no separate scale plane and no conversion to Infernix grouped quantization.
+The bit-level numerical convention is the matching ggml type in the pinned llama.cpp
+reference identified by the DeepSeek port map. `gguf_blocks_v1` is the only accepted
+layout for these names. The converter transports encoded words; the Python tensor
+codecs do not decode or quantize them. The native CPU and CUDA decoders are qualified bit-exactly
+against the separately maintained gguf-py decoder on seeded blocks and bounded real
+model samples; see the DeepSeek port map for the scope and results. Native CUDA
+Linear, FP32 projection and embedding consumers own their numerical qualification
+separately. Neither format recognition
+nor an isolated product establishes DeepSeek Engine support.
 
 ## 2. Terms and ownership
 

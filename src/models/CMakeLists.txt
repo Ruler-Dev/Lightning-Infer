@@ -1,9 +1,15 @@
 # Immutable loading and mutable execution have separate compile owners.
 add_library(infernix_model_loading STATIC registry.cpp)
+target_sources(infernix_model_loading PRIVATE deepseek_v41/config.cpp deepseek_v41/gguf_storage.cpp)
+target_sources(infernix_model_loading PRIVATE deepseek_v41/engram_hash.cpp)
+target_sources(infernix_model_loading PRIVATE deepseek_v41/engram_rows.cpp)
 infernix_internal_includes(infernix_model_loading)
 target_link_libraries(infernix_model_loading PUBLIC infernix_artifact infernix_text infernix_ops)
 
 add_library(infernix_model_runtime STATIC)
+target_sources(infernix_model_runtime PRIVATE deepseek_v41/engram.cpp)
+target_sources(infernix_model_runtime PRIVATE deepseek_v41/compressor.cpp)
+target_sources(infernix_model_runtime PRIVATE deepseek_v41/expert.cpp)
 infernix_internal_includes(infernix_model_runtime)
 target_link_libraries(infernix_model_runtime
   PUBLIC infernix_model_loading infernix_ops infernix_runtime_support

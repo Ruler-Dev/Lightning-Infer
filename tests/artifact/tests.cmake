@@ -1,3 +1,7 @@
+infernix_add_test(infernix_artifact_gguf_formats_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_formats.cpp"
+  LIBRARIES infernix_artifact)
+
 infernix_add_test(infernix_artifact_reader_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_reader.cpp"
   LIBRARIES infernix_artifact)

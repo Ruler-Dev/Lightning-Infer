@@ -17,8 +17,10 @@ The storage registry contains exactly these identities:
 | `row_scale_v1` | tensor layout | `fp8_e4m3fn_row_bf16` | rank 2 `[N,K]` | 256 bytes |
 | `nvfp4_expert_rg16_v1` | tensor layout | `nvfp4_mul` | rank 3 `[E,H,I]`, `H % 16 == 0`, `I % 16 == 0` | 4096 bytes |
 | `raw_bytes_v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
+| `gguf_blocks_v1` | tensor layout | `gguf_*` formats in the numeric registry | rank 2 `[N,K]`, complete blocks per row | 256 bytes |
 
-These format/layout pairs define the current codec support. Native consumer requirements are
+These format/layout pairs define accepted stored geometry. GGUF imports transport existing
+blocks without a Python tensor decoder. Native consumer requirements are
 covered separately in Section 10.
 
 Object alignment applies to the object's payload-relative `offset` in the `.ninfer` JSON. Internal
@@ -33,6 +35,25 @@ align_up(x, a) = ceil_div(x, a) * a
 
 All formula inputs and intermediate results are nonnegative integers. The container implementation
 must reject a shape or calculation that cannot be represented by its file-offset and size types.
+
+## `gguf_blocks_v1`
+
+Logical shape is a matrix `[N,K]`, with positive dimensions and K divisible by the
+selected GGUF format's block element count B. Rows retain exactly their original
+`K / B` blocks with S bytes per block, in original order:
+
+```text
+row_bytes = (K / B) * S
+object_bytes = N * row_bytes
+row_offset = row * row_bytes
+```
+
+Object alignment is 256 bytes; there is no intra-row padding, high plane or separate
+scale plane. A complete-row native view points into the existing block bytes and
+retains K. Embedded block scales cannot be addressed with `weight_scale_offset`.
+External DeepSeek expert/table files are not container continuations: their model-owned
+`gguf_storage.json` resource describes original file extents. They must never be
+placed in the container `files` list, which requires native continuation framing.
 
 ## 2. `contiguous_le_v1`
 

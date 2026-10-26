@@ -404,3 +404,174 @@ INFERNIX_TEST_ARTIFACT=out/qwen3_8_27b_nvfp4.ninfer \
 Arguments are the target KV, the tree table (`auto` for automatic widths, `0` runs chain decoding
 against the same oracle), output tokens per prompt and K; defaults are `int8 16 160 7`. CTest
 runs it on INT8, K8V4, NVFP4, VQ2 and K4V2.
+
+## DeepSeek source-only checks (isolated branch)
+
+These CPU tests need only the Python 3.11 standard library. From the repository root:
+
+```powershell
+py -3.11 -S -B -m unittest discover -s tests/convert -p test_gguf_file.py -v
+py -3.11 -S -B -m unittest discover -s tests/convert -p "test_deepseek_v41*.py" -v
+```
+
+The synthetic suite checks exact stored rows, bounds, shard identity, variable expert
+formats/sizes and Engram hashes. `-S` prevents unrelated site-packages named `tools`
+from shadowing the repository namespace; it does not modify Python configuration.
+
+For local-file qualification, set all five environment variables to explicit paths:
+
+| Variable | Selection |
+|---|---|
+| `INFERNIX_DEEPSEEK_GGUF` | First backbone GGUF shard |
+| `INFERNIX_DEEPSEEK_HF_DIR` | Directory containing the official `config.json` and `tokenizer.json` |
+| `INFERNIX_DEEPSEEK_ENGRAM` | Original IQ4_NL Engram GGUF |
+| `INFERNIX_DEEPSEEK_DRAFTER` | Original DSpark GGUF |
+| `INFERNIX_DEEPSEEK_STRATA_PACK` | Reference pack containing `tensors.txt`, `engram.bin`, `tokenizer/` |
+
+Then rerun the second command. Without all five paths, the four local-file tests are
+explicitly skipped. They read headers and small metadata, not expert/table payloads;
+they compare the full Strata tensor directory, named expert extents, hash constants,
+vocabulary, BPE merges and embedded template. These tests are not GPU format
+dequantization, forward, perplexity, serving or performance checks.
+
+### Native artifact and external storage checks
+
+```powershell
+py -3.11 -S -B -m unittest discover -s tests/artifact -p test_gguf_formats.py -v
+cmake --build build-windows --target infernix_artifact_gguf_formats_test infernix_deepseek_v41_gguf_storage_test --parallel 8
+build-windows/bin/infernix_artifact_gguf_formats_test.exe out/deepseek-v41-flash-ist-das-2.00.infernix
+build-windows/bin/infernix_deepseek_v41_gguf_storage_test.exe out/deepseek-v41-flash-ist-das-2.00.infernix
+```
+
+Use the selected Windows toolchain environment and below-normal build priority. These
+executables do not allocate a model on the GPU. `INFERNIX_GGUF_READER_TEST` optionally
+selects the native geometry executable for the Python writer interoperability test.
+
+The converter tests additionally cover direct FP16/BF16 widening and the Engram q*k
+product. Set `INFERNIX_DEEPSEEK_ARTIFACT` to the explicit native artifact, with the
+three original source paths, to enable the full 6.44 GB non-expert payload comparison.
+That test is disk-heavy: run it alone, not alongside conversion/build/benchmark jobs.
+It never scans expert or Engram payloads. The earlier four source-only checks remain
+header/metadata tests. None of these checks qualifies block arithmetic, model forward,
+perplexity or inference speed.
+
+### Exact GGUF CPU arithmetic
+
+Build `infernix_gguf_blocks_cpu_test` in the selected Windows toolchain environment
+and run it without GPU access. It checks unaligned source buffers, invalid extents,
+source preservation and all 65536 binary16 scales. The numerical fixture driver uses
+an isolated Python 3.11 environment with `gguf==0.19.0` and `numpy==2.4.6`:
+
+```powershell
+C:/AI/infernix/lightning-infer-ds4/venv-blocks311/Scripts/python.exe -B tests/ops/gguf_blocks_cpu_oracle.py build-windows/bin/infernix_gguf_blocks_cpu_test.exe out/gguf-block-oracle
+```
+
+All ten formats are checked on 4096 seeded blocks each, with exact FP32 bit comparison
+against gguf-py. Set `INFERNIX_DEEPSEEK_GGUF`, `INFERNIX_DEEPSEEK_ENGRAM` and
+`INFERNIX_DEEPSEEK_DRAFTER` to include bounded first/middle/last real-block samples.
+The fixtures and decoder outputs are retained in the chosen output directory.
+
+### GGUF CUDA qualification
+
+`infernix_linear_gguf_test` exercises the public Linear path, all three policy values,
+nonzero parent-row offsets, odd N, K=256/768/5120/2304, T=1/9/33/257, CUDA Graph replay,
+input preservation and rejected malformed metadata. It uses the existing A16
+reduction criterion against naive complete FP64 dot products; no activation
+quantization or BF16 weight rounding is copied into the oracle. Actual expert
+geometries `[2304,5120]` and `[5120,2304]` are included.
+
+The same suite invokes public FP32 projection against the FP64 dot-product error
+bound, checks batched vs individual token logits bit-exactly, and checks public
+embedding BF16 words against the qualified FP32 decoder. Combined graph replay
+covers all three consumers. The 66049-job case crosses the bounded CUDA launch grid.
+
+This executable requires the workspace GPU lock and every process/VRAM/game/power
+preflight from the task contract. Run separately on each selected device with
+`INFERNIX_TEST_CUDA_DEVICE=0` or `1` and `CUDA_DEVICE_ORDER=PCI_BUS_ID`. Do not launch
+it through an unguarded parallel CTest invocation. The same exact block-oracle driver
+accepts this executable instead of the CPU executable to qualify CUDA block decoding;
+that invocation also needs the GPU lock and preflight. Use a different fixture output
+directory per device. These are Op checks, not a DeepSeek forward or tok/s benchmark.
+
+### Native incremental Engram hashes
+
+Build infernix_deepseek_v41_engram_hash_test with the selected below-normal toolchain
+and run without GPU access, first without arguments, then with the explicit native
+artifact path. It checks order-2/4/9 independent full-sequence XOR oracles, token
+compression and distinct compressed padding, chunking, peek, rollback, failure
+state and invalid geometry. The actual-artifact invocation checks 12336 layer-local
+row addresses and original GGUF extents, not Engram neural execution or table payloads.
+
+### DeepSeek mathematical Ops
+
+Build infernix_moe_gates_test in the below-normal Windows environment, then run each
+GPU separately through the workspace lock/preflight procedure. The suite uses naive
+FP64 formula oracles for sqrt-softplus biased top-k and scaled clamped SwiGLU, with
+semantic BF16 activation casts. It covers real 384/top-6 and 128/top-6 routing,
+width 2304, 18876672-output grid-stride execution, exact ties, extremes, zero scales,
+pitched columns, independent batches, graph replay, guards and read-only operands.
+It is not a whole-expert or model-forward test. The native contracts declare
+numerical criteria before qualification; passing tests do not establish throughput.
+
+`infernix_manifold_hyper_connection_test` covers independent FP64 coefficient,
+Sinkhorn, collapse/norm and residual-update oracles, exact expansion and BF16-to-FP32
+widening, pitched views, graph replay, batch independence and zero residuals.
+Cases include S=4,H=5120,T=257 and T=65537 grid-stride execution. The signed-mixture
+fixture protects the cancellation-sensitive BF16 seam; its tolerance was not
+weakened to accommodate the initial failed FP32 accumulation.
+
+`infernix_projection_direct_f32_test` checks public native FP32-weight projection
+with FP32/BF16 inputs at HC/router shapes, complete FP64 products, native parent-row
+offsets, pitched guards, graph replay and independent batches. FP32 subnormal weights
+exercise gradual underflow, whose rounding error includes an absolute (K+1)*2^-150
+term. Run both suites separately on each device with the same GPU lock/preflight
+as the GGUF suite. No CTest invocation bypasses those workspace requirements.
+
+Additional isolated DeepSeek targets:
+- infernix_normalized_key_gate_test: independent FP64 normalized Engram gating,
+  semantic BF16 seams, pitches, graphs and cancellation-sensitive residual updates.
+- infernix_deepseek_v41_engram_rows_test: CPU-only bounded read-only external GGUF
+  rows, block crossings/coalescing, concurrency, invalid requests and byte-exact
+  original-table checks when passed the explicit native artifact path.
+- infernix_deepseek_v41_engram_test: native embedding/projection/gate composition;
+  pass the explicit artifact path to include original layers 1 and 14, complete
+  FP64 projection dots and original hashed Engram rows.
+- infernix_latent_transforms_test: exact independent codebook oracles for all three
+  cache rounding conventions and FP64 tail-RoPE oracles, including exhaustive
+  finite BF16 words, in-place transforms, pitches and graphs.
+- infernix_sparse_mqa_test: independent offline FP64 window/compressed/sink softmax
+  and exact sequence-ring assignment, including holes, duplicate rows, pitches,
+  graph replay and grid-stride tails.
+- infernix_prefix_topk_test: exact independent CPU reduction/sort oracles for
+  visible-prefix top-k and forced-final block candidates, including NaN/infinity,
+  signed-zero ties, padded masks, caller-owned scratch, graphs, and million-row
+  contexts. This is not a comparison with another engine.
+- infernix_weighted_relu_scores_test: complete FP64 weighted ReLU score oracles,
+  sequence-specific banks/prefixes/candidate masks, subnormal weights and signed
+  storage overflow; native score/top-k composition checked against exact sorting
+  of represented scores, including combined graph replay and batch identity.
+- infernix_deepseek_v41_compressor_test: FP64 causal pooling/RMS after the semantic
+  pooled BF16 cast, exact paired FP32 sequence-ring assignment, pitched views and
+  graph replay. Native FP32 projection/pooling composition checks irregular chunks
+  and final tails; pass the explicit artifact path to include original compressors
+  from layers 2 and 20 at [512,5120]. No full compressed-cache/index pipeline is claimed.
+- infernix_deepseek_v41_expert_test: native stored gate/up, clamped SwiGLU and down
+  composition, complete FP64 products at each represented stage, BF16 activation
+  seams, graphs and single-column/batch identity. Pass the explicit native artifact
+  path to read original GGUF expert-0 records covering every release format/size
+  combination and all eight record sizes. This is not a full routed/shared MoE test.
+
+Build these targets with the below-normal eight-job Windows toolchain. Run GPU
+targets on each device separately under the existing exclusive lock/preflight.
+The original-row CPU test also opens model files and must not overlap a build or
+another model process. These tests establish component correctness, not usable
+DeepSeek Engine execution, physical packed cache storage or prefill/decode tok/s.
+No Strata comparison is required by the user's updated scope.
+
+Direct Windows build-tree runs require runtime DLL search paths in the child
+environment: build-windows/bin, C:/vcpkg/installed/x64-windows/bin and
+C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.3/bin. The existing guarded
+runner supplies these paths. An unconfigured-shell app launch can fail before
+main with 0xC0000135; successful configured help/tests are not evidence of a
+self-contained release package. Do not modify the user's persistent PATH or
+production launcher for these isolated tests.

@@ -54,3 +54,11 @@ infernix_add_op_test(infernix_projection_fp32_test
 infernix_add_op_test(infernix_resident_moe_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_resident_moe.cpp"
   LIBRARIES infernix_linear_test_support)
+infernix_add_op_test(infernix_linear_gguf_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf.cpp"
+  LIBRARIES infernix_ops infernix_artifact infernix_gguf_blocks_cpu)
+set_tests_properties(infernix_linear_gguf_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE)
+infernix_add_op_test(infernix_projection_direct_f32_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_projection_direct_f32.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_projection_direct_f32_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE)

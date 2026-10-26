@@ -8,6 +8,7 @@
 #include "ops/linear/q5/q5_dispatch.h"
 #include "ops/linear/q6/q6_dispatch.h"
 #include "ops/linear/q8/q8_dispatch.h"
+#include "ops/linear/gguf/gguf_dispatch.h"
 
 #include <cstdint>
 #include <limits>
@@ -76,6 +77,10 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
 
 void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                      WorkspaceArena* workspace, cudaStream_t stream) {
+    if (is_gguf(w.qtype)) {
+        gguf::linear_dispatch(x, w, out, stream);
+        return;
+    }
     switch (w.qtype) {
     case QType::Q4_G64_FP16:
         detail::q4_dispatch(x, w, out, policy, stream);
@@ -113,6 +118,11 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     validate_linear_policy(policy);
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("linear workspace: invalid token interval");
+    }
+
+    if (is_gguf(qtype)) {
+        gguf::validate_matrix_shape(qtype, output_rows, input_rows);
+        return 0;
     }
 
     switch (qtype) {

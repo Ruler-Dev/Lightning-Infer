@@ -1,0 +1,53 @@
+#include "models/deepseek_v41/engram.h"
+
+#include "infernix/ops/embedding.h"
+#include "infernix/ops/normalized_key_gate.h"
+#include "infernix/ops/projection_fp32.h"
+
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+namespace infernix::models::deepseek_v41 {
+namespace {
+
+void matrix(const Tensor& value, DType dtype, int features, int tokens) {
+    if (value.data == nullptr || value.dtype != dtype || value.ne[0] != features ||
+        value.ne[1] != tokens || value.ne[2] != 1 || value.ne[3] != 1 || !value.is_contiguous()) {
+        throw std::invalid_argument("DeepSeek Engram: malformed activation matrix");
+    }
+}
+
+}
+
+EngramBlock::EngramBlock(Weight projection, Tensor gate, std::int32_t streams, float eps)
+    : projection_(projection), gate_(gate), streams_(streams), hidden_(0), eps_(eps) {
+    if (streams < 1 || streams > 4 || projection.k <= 0 || projection.k % 256 != 0 ||
+        projection.n <= 0 || projection.n % (streams + 1) != 0 || !is_gguf(projection.qtype) ||
+        projection.layout != QuantLayout::GgufBlocks || !std::isfinite(eps) || eps <= 0) {
+        throw std::invalid_argument("DeepSeek Engram: invalid projection, streams or epsilon");
+    }
+    hidden_ = projection.n / (streams + 1);
+    matrix(gate, DType::FP32, hidden_ * streams, 1);
+}
+
+void EngramBlock::execute(const Weight& packed_rows, const Tensor& row_ids, Tensor& residual,
+                          Tensor& row_vectors, Tensor& keys_values, cudaStream_t stream) const {
+    const int tokens = residual.ne[1];
+    const auto count = std::int64_t(tokens) * rows_per_token();
+    if (tokens <= 0 || count > std::numeric_limits<std::int32_t>::max() ||
+        packed_rows.qtype != QType::GGUF_IQ4_NL || packed_rows.k != 256 || packed_rows.n <= 0 ||
+        packed_rows.layout != QuantLayout::GgufBlocks) {
+        throw std::invalid_argument("DeepSeek Engram: invalid packed row table or token extent");
+    }
+    matrix(row_ids, DType::I32, static_cast<int>(count), 1);
+    matrix(residual, DType::FP32, streams_ * hidden_, tokens);
+    matrix(row_vectors, DType::BF16, projection_.k, tokens);
+    matrix(keys_values, DType::FP32, projection_.n, tokens);
+    Tensor gathered = row_vectors.reshape({256, static_cast<int>(count)});
+    ops::embedding(row_ids, packed_rows, gathered, stream);
+    ops::projection_fp32(row_vectors, projection_, keys_values, stream);
+    ops::normalized_key_gate(keys_values, gate_, streams_, eps_, residual, stream);
+}
+
+}

@@ -255,3 +255,34 @@ infernix_add_op_test(infernix_offloaded_moe_wide_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_wide.cu"
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_offloaded_moe_wide_test PROPERTIES TIMEOUT 900)
+infernix_add_test(infernix_gguf_blocks_cpu_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_blocks_cpu.cpp"
+  LIBRARIES infernix_gguf_blocks_cpu infernix_artifact)
+infernix_add_op_test(infernix_moe_gates_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_gates.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_moe_gates_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE)
+infernix_add_op_test(infernix_manifold_hyper_connection_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_manifold_hyper_connection.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_manifold_hyper_connection_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE)
+infernix_add_op_test(infernix_normalized_key_gate_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_normalized_key_gate.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_normalized_key_gate_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE)
+infernix_add_op_test(infernix_latent_transforms_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_latent_transforms.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_latent_transforms_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE TIMEOUT 600)
+infernix_add_op_test(infernix_sparse_mqa_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_mqa.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_sparse_mqa_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE TIMEOUT 600)
+infernix_add_op_test(infernix_prefix_topk_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_topk.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_prefix_topk_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE TIMEOUT 600)
+infernix_add_op_test(infernix_weighted_relu_scores_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_weighted_relu_scores.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_weighted_relu_scores_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE TIMEOUT 600)

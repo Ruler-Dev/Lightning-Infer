@@ -22,6 +22,11 @@ namespace infernix::ops {
  * `[248320,5120]`, and FP8 `[248320,5120]`. Q6/Q8 scales are FP16; FP8 has one BF16 multiplier per
  * row and requires 4-byte-aligned output storage. `out` must not overlap `ids` or any table plane.
  * There is no workspace or persistent state side effect.
+ * Original GGUF block tables in GgufBlocks layout also admit every positive vocabulary
+ * extent and D divisible by the format's block width. Their decoded FP32 values are
+ * either returned exactly in FP32 output or rounded once to BF16 output. Codes,
+ * signs and embedded scales are not requantized. FP32 output preserves the
+ * unrounded embedding values of models whose residual streams are FP32.
  */
 void embedding(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream);
 

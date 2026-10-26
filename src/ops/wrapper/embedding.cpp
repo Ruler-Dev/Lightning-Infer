@@ -5,6 +5,7 @@
 #include "ops/linear/fp8/fp8_format.h"
 #include "ops/launcher/embed_gather.h" // detail::embed_gather_*_launch
 #include "core/weight_view.h"
+#include "ops/linear/gguf/gguf_dispatch.h"
 
 #include <cstdint>
 #include <limits>
@@ -196,12 +197,26 @@ void require_non_empty_tensors(const Tensor& ids, const Tensor& out) {
 
 void embedding(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream) {
     if (ids.dtype != DType::I32) { throw std::invalid_argument("embedding: ids must be I32"); }
-    if (out.dtype != DType::BF16) { throw std::invalid_argument("embedding: out must be BF16"); }
+    if (out.dtype != DType::BF16 && !(is_gguf(table.qtype) && out.dtype == DType::FP32)) {
+        throw std::invalid_argument("embedding: out must be BF16, or FP32 for original GGUF blocks");
+    }
 
     (void)numel_allow_zero(ids, "ids");
     (void)numel_allow_zero(out, "out");
     require_ids_shape(ids);
     require_out_shape(ids, out);
+
+    if (is_gguf(table.qtype)) {
+        require_weight_2d(table);
+        gguf::validate_matrix_shape(table.qtype, table.n, table.k);
+        if (table.shape[0] != table.n || table.shape[1] != table.k || out.ne[0] != table.k) {
+            throw std::invalid_argument("embedding: GGUF table must match [vocab,D]");
+        }
+        if (is_empty_T(ids, out)) { return; }
+        require_non_empty_tensors(ids, out);
+        gguf::gather_dispatch(ids, table, out, stream);
+        return;
+    }
 
     switch (table.qtype) {
     case QType::BF16: {

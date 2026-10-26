@@ -1,0 +1,195 @@
+// MQA/window/sink mathematics adapted from NInfer deepseek_v41/kernels.cu, Apache-2.0.
+#include "infernix/ops/sparse_mqa.h"
+
+#include "core/device.h"
+#include "ops/common/warp.cuh"
+
+#include <cuda_bf16.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+namespace infernix::ops {
+namespace {
+
+void vector(const Tensor& value, DType dtype, int width) {
+    if (value.data == nullptr || value.dtype != dtype || value.ne[0] != width || width <= 0 ||
+        value.ne[1] != 1 || value.ne[2] != 1 || value.ne[3] != 1 || !value.is_contiguous()) {
+        throw std::invalid_argument("sparse MQA: malformed vector");
+    }
+}
+
+void volume(const Tensor& value, int width, int rows, int batches) {
+    const auto slab = std::int64_t(width) * rows * 2;
+    if (value.data == nullptr || value.dtype != DType::BF16 || width <= 0 || rows <= 0 ||
+        batches <= 0 || value.ne[0] != width || value.ne[1] != rows || value.ne[2] != batches ||
+        value.ne[3] != 1 || value.nb[0] != 2 || value.nb[1] != std::int64_t(width) * 2 ||
+        value.nb[2] < slab || value.nb[2] % 2 != 0 ||
+        value.nb[2] > (std::numeric_limits<std::int64_t>::max() - slab) / batches) {
+        throw std::invalid_argument("sparse MQA: malformed BF16 volume");
+    }
+}
+
+struct Attention {
+    const __nv_bfloat16* query;
+    const __nv_bfloat16* window;
+    const __nv_bfloat16* compressed;
+    const std::int32_t* positions;
+    const std::int32_t* sequences;
+    const std::int32_t* selected;
+    const float* sinks;
+    __nv_bfloat16* out;
+    std::int64_t query_pitch, window_pitch, compressed_pitch, output_pitch, jobs;
+    int width, heads, ring, window_size, selected_count;
+    float scale;
+};
+
+__global__ void attention_kernel(Attention args) {
+    const int lane = threadIdx.x % 32;
+    for (auto job = std::int64_t(blockIdx.x) * 4 + threadIdx.x / 32; job < args.jobs;
+         job += std::int64_t(gridDim.x) * 4) {
+        const auto token = job / args.heads, head = job % args.heads;
+        const auto sequence    = args.sequences[token];
+        const auto position    = std::int64_t(args.positions[token]);
+        const auto first       = max(std::int64_t(0), position - args.window_size + 1);
+        const int window_count = static_cast<int>(position - first + 1);
+        double query[16] = {}, accumulator[16] = {};
+        for (int part = 0; part < 16; ++part) {
+            const int feature = lane + part * 32;
+            if (feature < args.width) {
+                query[part] = __bfloat162float(
+                    args.query[token * args.query_pitch + head * args.width + feature]);
+            }
+        }
+        double maximum = args.sinks[head], denominator = 1;
+        const auto count = std::int64_t(window_count) + args.selected_count;
+        for (std::int64_t index = 0; index < count; ++index) {
+            const __nv_bfloat16* key;
+            if (index < window_count) {
+                key = args.window + sequence * args.window_pitch +
+                      ((first + index) % args.ring) * args.width;
+            } else {
+                const int row = args.selected[token * args.selected_count + index - window_count];
+                if (row < 0) { continue; }
+                key = args.compressed + sequence * args.compressed_pitch +
+                      std::int64_t(row) * args.width;
+            }
+            double values[16] = {}, dot = 0;
+            for (int part = 0; part < 16; ++part) {
+                const int feature = lane + part * 32;
+                if (feature < args.width) {
+                    values[part] = __bfloat162float(key[feature]);
+                    dot += query[part] * values[part];
+                }
+            }
+            const double score        = warp_sum(dot) * args.scale;
+            const double next_maximum = fmax(maximum, score);
+            const double old_mass     = exp(maximum - next_maximum);
+            const double new_mass     = exp(score - next_maximum);
+            denominator               = denominator * old_mass + new_mass;
+            for (int part = 0; part < 16; ++part) {
+                accumulator[part] = accumulator[part] * old_mass + new_mass * values[part];
+            }
+            maximum = next_maximum;
+        }
+        for (int part = 0; part < 16; ++part) {
+            const int feature = lane + part * 32;
+            if (feature < args.width) {
+                args.out[token * args.output_pitch + head * args.width + feature] =
+                    __float2bfloat16_rn(float(accumulator[part] / denominator));
+            }
+        }
+    }
+}
+
+__global__ void write_kernel(const __nv_bfloat16* rows, std::int64_t row_pitch,
+                             const std::int32_t* positions, const std::int32_t* sequences,
+                             int width, int ring, std::int64_t bank_pitch, std::int64_t elements,
+                             __nv_bfloat16* bank) {
+    for (auto index = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x; index < elements;
+         index += std::int64_t(gridDim.x) * blockDim.x) {
+        const auto token = index / width, feature = index % width;
+        bank[std::int64_t(sequences[token]) * bank_pitch +
+             std::int64_t(positions[token] % ring) * width + feature] =
+            rows[token * row_pitch + feature];
+    }
+}
+
+}
+
+void sparse_mqa(const Tensor& query, const Tensor& window, const Tensor& positions,
+                const Tensor& sequences, const Tensor& sinks, std::int32_t window_size,
+                const Tensor* compressed, const Tensor* selected, float scale, Tensor& out,
+                cudaStream_t stream) {
+    const int width = query.ne[0], heads = query.ne[1], tokens = query.ne[2];
+    if (width < 1 || width > 512 || heads <= 0 || tokens <= 0 || window_size <= 0 ||
+        window_size > window.ne[1] || !std::isfinite(scale) ||
+        (compressed == nullptr) != (selected == nullptr)) {
+        throw std::invalid_argument("sparse MQA: invalid geometry, scale or selected-bank pair");
+    }
+    volume(query, width, heads, tokens);
+    volume(out, width, heads, tokens);
+    volume(window, width, window.ne[1], window.ne[2]);
+    vector(positions, DType::I32, tokens);
+    vector(sequences, DType::I32, tokens);
+    vector(sinks, DType::FP32, heads);
+    if (compressed != nullptr) {
+        volume(*compressed, width, compressed->ne[1], window.ne[2]);
+        if (selected->data == nullptr || selected->dtype != DType::I32 || selected->ne[0] <= 0 ||
+            selected->ne[1] != tokens || selected->ne[2] != 1 || selected->ne[3] != 1 ||
+            !selected->is_contiguous()) {
+            throw std::invalid_argument("sparse MQA: malformed selected row list");
+        }
+    }
+    const auto jobs = std::int64_t(heads) * tokens;
+    Attention args{static_cast<const __nv_bfloat16*>(query.data),
+                   static_cast<const __nv_bfloat16*>(window.data),
+                   compressed == nullptr ? nullptr
+                                         : static_cast<const __nv_bfloat16*>(compressed->data),
+                   static_cast<const std::int32_t*>(positions.data),
+                   static_cast<const std::int32_t*>(sequences.data),
+                   selected == nullptr ? nullptr : static_cast<const std::int32_t*>(selected->data),
+                   static_cast<const float*>(sinks.data),
+                   static_cast<__nv_bfloat16*>(out.data),
+                   query.nb[2] / 2,
+                   window.nb[2] / 2,
+                   compressed == nullptr ? 0 : compressed->nb[2] / 2,
+                   out.nb[2] / 2,
+                   jobs,
+                   width,
+                   heads,
+                   window.ne[1],
+                   window_size,
+                   selected == nullptr ? 0 : selected->ne[0],
+                   scale};
+    const auto blocks = static_cast<int>(std::min<std::int64_t>((jobs + 3) / 4, 65535));
+    attention_kernel<<<blocks, 128, 0, stream>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void mqa_ring_write(const Tensor& rows, const Tensor& positions, const Tensor& sequences,
+                    Tensor& bank, cudaStream_t stream) {
+    const int width = rows.ne[0], tokens = rows.ne[1];
+    if (width <= 0 || tokens <= 0 || rows.data == nullptr || rows.dtype != DType::BF16 ||
+        rows.ne[2] != 1 || rows.ne[3] != 1 || rows.nb[0] != 2 ||
+        rows.nb[1] < std::int64_t(width) * 2 || rows.nb[1] % 2 != 0 ||
+        rows.nb[1] >
+            (std::numeric_limits<std::int64_t>::max() - std::int64_t(width) * 2) / tokens) {
+        throw std::invalid_argument("MQA ring write: malformed BF16 rows");
+    }
+    volume(bank, width, bank.ne[1], bank.ne[2]);
+    vector(positions, DType::I32, tokens);
+    vector(sequences, DType::I32, tokens);
+    const auto elements = std::int64_t(width) * tokens;
+    const auto blocks   = static_cast<int>(std::min<std::int64_t>((elements + 127) / 128, 65535));
+    write_kernel<<<blocks, 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(rows.data), rows.nb[1] / 2,
+        static_cast<const std::int32_t*>(positions.data),
+        static_cast<const std::int32_t*>(sequences.data), width, bank.ne[1], bank.nb[2] / 2,
+        elements, static_cast<__nv_bfloat16*>(bank.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+}
