@@ -575,3 +575,20 @@ runner supplies these paths. An unconfigured-shell app launch can fail before
 main with 0xC0000135; successful configured help/tests are not evidence of a
 self-contained release package. Do not modify the user's persistent PATH or
 production launcher for these isolated tests.
+
+### DeepSeek complete native forward harness
+
+Build infernix_deepseek_v41_forward_test with the same below-normal eight-job
+toolchain. Run it alone under the exclusive GPU guard; arguments are the explicit
+native artifact, comma-separated original tokenizer IDs, a greedy-token limit
+(1..64), and optional --replay. Without the artifact/IDs it returns CTest skip 77.
+The serial single-segment Program reads selected experts and Engram rows directly
+from the original external GGUF files, with bounded staging and no residency yet.
+It checks finite residuals after every layer and finite vocabulary-sized FP32
+logits, prints layer hashes/RMS and greedy token spellings, and reports diagnostic
+prompt perplexity (all targets after the first supplied token). Short-prefix
+perplexity is not a calibrated held-out quality gate. --replay checks every final
+FP32 logit word and layer hashes after reset/irregular API chunks. It does not
+constitute an independent FP64 whole-layer oracle, window-wrap qualification,
+public Engine support, a packed-cache budget or a throughput benchmark. Consult
+docs/maintainer/deepseek-v41-port.md for the retained first-forward evidence.

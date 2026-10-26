@@ -1,8 +1,8 @@
 # DeepSeek-V4.1 branch port
 
 This is the active migration map for the isolated `deepseek` branch, not a claim that
-DeepSeek inference is implemented. The implementation and verification contract is
-`C:\AI\infernix\DEEPSEEK-BRANCH-PROMPT.md`, revised on 2026-10-25.
+the public DeepSeek Engine is implemented. The implementation and verification contract is
+`C:\AI\infernix\DEEPSEEK-BRANCH-PROMPT.md`, revised on 2026-10-26.
 
 User continuation on 2026-10-25 supersedes its Strata comparison gates: no Strata
 comparison or benchmark is required. Continue implementation with independent
@@ -769,14 +769,100 @@ not another rerun of these qualified component suites.
 
 ### Current completion boundary
 
-This is not a usable DeepSeek Engine or a full-model forward pass. Remaining work
-includes compressor/cache and index integration, full routed/shared MoE and expert delivery/cache,
-the Program/Engine adapter, numerical logits/perplexity, frontend execution,
-multi-GPU residency/prefill, DSpark and serving. There are still no measured
-DeepSeek prefill/decode tok/s values. No new Qwen speed measurement supersedes
-the earlier adverse results. Production binaries and launcher remain untouched;
-the branch is never merged or transferred elsewhere. No phase is declared complete,
-committed or pushed from these component checks.
+The private native Model/Program harness now executes the complete 40-layer model,
+including selected original-GGUF experts, and produces finite vocabulary logits and
+a sensible first greedy token. This is not a usable public DeepSeek Engine.
+Remaining work includes independent FP64 whole-layer recomposition, representative
+perplexity/quality qualification, the Program/Engine adapter and frontend, physical
+packed context storage, multi-GPU handoff/residency/prefill, DSpark and serving.
+There are still no public-Engine DeepSeek prefill/decode measurements. The earlier
+adverse Qwen findings remain unresolved. Production binaries and launcher remain
+untouched; this branch is never transferred elsewhere. Local verified checkpoints
+are now explicitly authorized; no phase is declared complete and no push is made.
+
+### 2026-10-26 continuation: first complete native forward
+
+The user's updated checkpoint rule authorizes a local commit at each verified
+milestone, without a push. Commit 3929f556 preserves the 107-file qualified port
+before integration; it is not a claim of phase completion. The external handoff
+README is outside this worktree and remains a separately retained disk document.
+
+New original integration code is in deepseek_v41/model.{h,cpp} and program.{h,cpp}.
+The immutable Model binds every declared logical parameter with checked shapes,
+checks A16 activation permissions, validates original GGUF source headers, retains
+the Engram hash map and materializes dense weights by explicit contiguous layer
+segments. Embeddings belong to segment zero and the head to the last segment.
+The mutable Program owns bounded per-layer window/compression/index caches,
+compressor tails, per-sequence history, staging and read-only source handles.
+The first executor accepts one segment only and explicitly rejects multi-segment
+execution: it does not pretend that a handoff already exists. The layer loop
+retains global layer/source identities and the segment ownership boundary required
+by contract rule 0. Workspace allocation and teardown bind the owning device.
+
+The serial step composes the qualified Ops rather than importing a second runtime:
+FP32 embedding/HC streams, Engram at layers 1/14, HC pre/post mixing, window MQA,
+latent compression and tails, compressed key/latent RoPE and represented block
+rounding, weighted-ReLU index scores, top-k and candidate reuse, grouped attention
+output, sqrt-softplus routing, shared SwiGLU and six routed stored experts, final
+HC collapse/RMS and vocabulary projection. Attention reads the previous FFN pre
+coefficients (stream zero initially); FFN reads the current attention pre coefficients.
+Expert contributions are added in selected-route order with the qualified S=1
+HC residual update. No expert or Engram table is requantized or copied to another
+model artifact. The original GGUF expert records are read in bounded aligned
+256 KiB transfers, one selected record staged on the GPU at a time. This is
+deliberately synchronous; it is not phase-4 residency or a speed result.
+
+The serial prefill API calls the same stateful token step and returns the last
+logits; no layer-walk prefill is claimed. Context caches contain BF16 represented
+values after the required rounding, not physical packed FP4/FP8 words. Final
+vocabulary logits are FP32 projections (not a subsequent BF16 narrowing); all
+reported comparisons and diagnostic scoring use this explicit output seam.
+State failures poison the Program until reset, rather than reusing partial caches.
+
+First evidence, phase3-full-forward-gpu0-20261026.log, under the exclusive checked
+GPU lock with INFERNIX_NUMERICS_SMS=70:
+- Prompt: BOS + "The capital of France is", IDs 0,671,6102,294,8760,344.
+  The five lexical pieces and merges were checked against the original tokenizer
+  JSON byte-level vocabulary/BPE; the Qwen tokenizer was not silently reused.
+- All 240 layer residual traces are finite. Greedy token 11111 is " Paris",
+  with FP32 logit 20.6105404. There are 129280 finite vocabulary logits.
+- Reset plus irregular 1/2/1/2-token API chunks reproduces all 240 layer hashes
+  and every vocabulary FP32 word exactly. This covers odd compression boundaries,
+  both Engram layers, and all KV/index/candidate source reuse for this short prefix;
+  it does not cover sliding-window wrap or large candidate-pruning populations.
+- The complete initial prompt/replay harness took 174.481 s including model load;
+  dense device backing is 6440718336 bytes and actual aligned expert reads across
+  both passes were 24798855168 bytes. These are diagnostic totals, not serving
+  prefill/decode throughput, memory headroom or a final performance budget.
+
+Release/sm_120a builds of the harness, infernix and infernix-serve passed in
+phase3-full-forward-build-20261026.log and the refined build log. The harness is
+private and is not registered in the public architecture/Engine registry. Existing
+component qualifications are reused, not rerun. No new Qwen measurement or
+numerical regression result is claimed. Full-layer FP64 recomposition and the
+larger quality/state checks remain necessary before closing phase 3.
+
+The refined harness's GPU1 English run has independently reproduced the same
+first greedy token/logit. Its diagnostic perplexity over the five prompt lexical
+tokens is 59.3815994 (NLL 20.419922); this is retained, not labelled a passing
+few-points held-out quality result. No scoring boundary or tolerance was adjusted
+to hide it. A representative fixed text and independent layer oracle are still
+needed to interpret numerical quality beyond the sensible continuation.
+
+Phase-4 design direction (not implemented): per-segment VRAM and RAM frame pools
+by exact record-size class, with per-layer role offsets/formats retained, one
+global byte budget and adaptive redistribution between classes. Independent fixed
+class budgets could strand memory; VMM chunk slack, spare landing frames and
+in-flight demotions must be accounted for. A max-size slot wastes unused tails;
+true variable-size suballocation could avoid that tail waste but introduces
+fragmentation, relocation and graph/event-lifetime complexity. Reuse Qwen's
+admission/publication/retirement ordering, not its single NVFP4 record stride.
+PRO 4000 trickle must be budgeted in actual bytes and measured transfer time, not
+an unchanged number of experts per layer; pin the source and reserve the matching
+destination class until its copy event completes, then publish it. CPU misses and
+placement-invariant arithmetic still require explicit qualification. Rule 0's
+heterogeneous handoff, MoE offload, prefix cache and split-vs-single 70-SM identity
+remain hard completion conditions, not waived by this single-GPU milestone.
 
 
 

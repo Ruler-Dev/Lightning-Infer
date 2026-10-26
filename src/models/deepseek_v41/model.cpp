@@ -1,0 +1,134 @@
+#include "models/deepseek_v41/model.h"
+
+#include <cstring>
+#include <stdexcept>
+
+namespace infernix::models::deepseek_v41 {
+
+Model::Model(const std::filesystem::path& path, std::span<DeviceContext* const> devices,
+             std::span<const std::uint32_t> segment_ends) {
+    artifact::Reader reader(path);
+    config_ = parse_text_config(reader.directory().component("text").config);
+    if (devices.empty() || devices.size() != segment_ends.size() || devices.size() >= 255) {
+        throw std::invalid_argument(
+            "DeepSeek Model: one device per nonempty layer segment required");
+    }
+    std::uint32_t begin = 0;
+    for (std::size_t index = 0; index < devices.size(); ++index) {
+        const auto end = segment_ends[index];
+        if (!devices[index] || end <= begin || end > config_.num_hidden_layers) {
+            throw std::invalid_argument("DeepSeek Model: invalid layer segment");
+        }
+        segments_.push_back({begin, end, devices[index]->device});
+        begin = end;
+    }
+    if (begin != config_.num_hidden_layers) {
+        throw std::invalid_argument("DeepSeek Model: segments must cover every layer");
+    }
+    artifact::Binder binder(reader);
+    binder.set_segment_count(static_cast<std::uint8_t>(devices.size()));
+    std::vector<artifact::ParameterReference> parameters;
+    auto bind = [&](const std::string& name, artifact::Shape shape, std::uint8_t segment,
+                    bool floating = false, const std::string& input = "") {
+        parameters.push_back(binder.parameter(name, std::move(shape), artifact::Residency::Device,
+                                              floating ? std::optional(QType::FP32) : std::nullopt,
+                                              segment));
+        if (!input.empty() &&
+            binder.use(name, input).activation_policy != artifact::ActivationPolicy::A16Only) {
+            throw artifact::ArtifactError(name + ": DeepSeek requires original A16 operands");
+        }
+    };
+    const auto& c   = config_;
+    const auto last = static_cast<std::uint8_t>(devices.size() - 1);
+    bind("text/token_embedding", {c.vocab_size, c.hidden_size}, 0);
+    bind("text/output_head", {c.vocab_size, c.hidden_size}, last, false, "text/final_hidden");
+    bind("text/final_norm", {c.hidden_size}, last, true);
+    for (std::uint8_t segment = 0; segment < devices.size(); ++segment) {
+        for (auto layer = segments_[segment].begin; layer < segments_[segment].end; ++layer) {
+            const auto prefix = "text/layers/" + std::to_string(layer) + "/";
+            for (const auto* site : {"hc_attention/", "hc_ffn/"}) {
+                bind(prefix + site + "fn", {c.hc_mixes(), c.hc_mult * c.hidden_size}, segment,
+                     true);
+                bind(prefix + site + "base", {c.hc_mixes()}, segment, true);
+                bind(prefix + site + "scale", {3}, segment, true);
+            }
+            bind(prefix + "attention_norm", {c.hidden_size}, segment, true);
+            bind(prefix + "ffn_norm", {c.hidden_size}, segment, true);
+            const auto attention = prefix + "attention/";
+            bind(attention + "query_a", {c.q_lora_rank, c.hidden_size}, segment, false,
+                 prefix + "attention_input");
+            bind(attention + "kv", {c.head_dim, c.hidden_size}, segment, false,
+                 prefix + "attention_input");
+            bind(attention + "query_a_norm", {c.q_lora_rank}, segment, true);
+            bind(attention + "kv_norm", {c.head_dim}, segment, true);
+            bind(attention + "query_b", {c.num_attention_heads * c.head_dim, c.q_lora_rank},
+                 segment, false, attention + "query_latent");
+            bind(attention + "output_a",
+                 {c.o_groups * c.o_lora_rank, c.num_attention_heads * c.head_dim / c.o_groups},
+                 segment, false, attention + "grouped_output");
+            bind(attention + "output_b", {c.hidden_size, c.o_groups * c.o_lora_rank}, segment,
+                 false, attention + "output_latent");
+            bind(attention + "sinks", {c.num_attention_heads}, segment, true);
+            if (c.kv_source[layer]) {
+                bind(attention + "compressor/kv", {c.head_dim, c.hidden_size}, segment, true);
+                if (c.compress_ratios[layer] == 2) {
+                    bind(attention + "compressor/gate", {c.head_dim, c.hidden_size}, segment, true);
+                }
+                bind(attention + "compressor/norm", {c.head_dim}, segment, true);
+                bind(attention + "indexer/key", {c.index_head_dim, c.head_dim}, segment, true);
+                bind(attention + "indexer/key_norm", {c.index_head_dim}, segment, true);
+            }
+            if (c.index_source[layer]) {
+                bind(attention + "indexer/query", {c.index_heads * c.index_head_dim, c.q_lora_rank},
+                     segment, true);
+                bind(attention + "indexer/weights", {c.index_heads, c.hidden_size}, segment, true);
+            }
+            const auto moe = prefix + "moe/";
+            bind(moe + "router", {c.num_experts, c.hidden_size}, segment, true);
+            bind(moe + "router_bias", {c.num_experts}, segment, true);
+            bind(moe + "shared_gate", {c.moe_intermediate_size, c.hidden_size}, segment, false,
+                 moe + "input");
+            bind(moe + "shared_up", {c.moe_intermediate_size, c.hidden_size}, segment, false,
+                 moe + "input");
+            bind(moe + "shared_down", {c.hidden_size, c.moe_intermediate_size}, segment, false,
+                 moe + "shared_product");
+            if (c.engram.index(layer) >= 0) {
+                bind(prefix + "engram/projection",
+                     {(c.hc_mult + 1) * c.hidden_size, c.engram.columns() * c.engram.head_dim},
+                     segment, false, prefix + "engram/rows");
+                bind(prefix + "engram/gate", {c.hc_mult, c.hidden_size}, segment, true);
+            }
+        }
+    }
+    auto resource = [&](const char* name) {
+        const auto bytes = binder.host_object(binder.resource("text", name));
+        return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    };
+    storage_ =
+        std::make_unique<GgufStorage>(artifact::Json::parse(resource("gguf_storage.json")), c);
+    storage_->validate_files();
+    const auto map_bytes = resource("engram_token_map");
+    if (map_bytes.size() != std::size_t(c.vocab_size) * 4) {
+        throw artifact::ArtifactError("DeepSeek Model: invalid Engram token map extent");
+    }
+    std::vector<std::int32_t> token_map(c.vocab_size);
+    std::memcpy(token_map.data(), map_bytes.data(), map_bytes.size());
+    hasher_    = std::make_unique<EngramHasher>(c.engram, std::move(token_map));
+    tokenizer_ = resource("tokenizer.json");
+    backing_   = artifact::materialize(reader, std::move(binder).finish(), devices);
+    for (const auto& parameter : parameters) {
+        WeightView view{parameter.shape, {}};
+        for (const auto& part : parameter.binding.parts) {
+            view.parts.push_back({&backing_.device_parent(part.object), part.begin, part.end});
+        }
+        const auto region = contiguous_weight_region(view);
+        if (region.parent->geometry.format == QType::FP32) {
+            tensors_.emplace(
+                parameter.name,
+                weight_tensor(view, {static_cast<std::int32_t>(parameter.binding.elements)}));
+        }
+        if (parameter.shape.size() == 2) { weights_.emplace(parameter.name, native_weight(view)); }
+    }
+}
+
+} // namespace infernix::models::deepseek_v41

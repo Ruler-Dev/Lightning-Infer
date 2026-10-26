@@ -1,0 +1,51 @@
+#pragma once
+
+#include "artifact/binder.h"
+#include "models/deepseek_v41/config.h"
+#include "models/deepseek_v41/engram_hash.h"
+#include "models/deepseek_v41/gguf_storage.h"
+
+#include <map>
+#include <memory>
+#include <span>
+
+namespace infernix::models::deepseek_v41 {
+
+struct DeviceSegment {
+    std::uint32_t begin, end;
+    int device;
+};
+
+class Model {
+public:
+    Model(const std::filesystem::path& path, std::span<DeviceContext* const> devices,
+          std::span<const std::uint32_t> segment_ends);
+
+    const TextConfig& config() const noexcept { return config_; }
+
+    const GgufStorage& storage() const noexcept { return *storage_; }
+
+    const EngramHasher& hasher() const noexcept { return *hasher_; }
+
+    std::span<const DeviceSegment> segments() const noexcept { return segments_; }
+
+    const Weight& weight(const std::string& name) const { return weights_.at(name); }
+
+    Tensor tensor(const std::string& name) const { return tensors_.at(name); }
+
+    const artifact::MaterializationStats& stats() const noexcept { return backing_.stats(); }
+
+    const std::string& tokenizer() const noexcept { return tokenizer_; }
+
+private:
+    TextConfig config_;
+    std::vector<DeviceSegment> segments_;
+    artifact::MaterializedArtifact backing_;
+    std::map<std::string, Weight, std::less<>> weights_;
+    std::map<std::string, Tensor, std::less<>> tensors_;
+    std::unique_ptr<GgufStorage> storage_;
+    std::unique_ptr<EngramHasher> hasher_;
+    std::string tokenizer_;
+};
+
+} // namespace infernix::models::deepseek_v41

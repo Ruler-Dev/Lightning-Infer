@@ -1,3 +1,7 @@
+infernix_add_test(infernix_deepseek_v41_forward_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_forward.cpp"
+  LIBRARIES infernix_model_runtime)
+set_tests_properties(infernix_deepseek_v41_forward_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 1800)
 infernix_add_test(infernix_deepseek_v41_gguf_storage_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_storage.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/gguf_storage.cpp"

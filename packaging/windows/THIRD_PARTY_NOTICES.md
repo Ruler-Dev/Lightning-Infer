@@ -109,6 +109,13 @@ weight requantization or activation quantization. The complete MIT license is
 `third_party/ggml-quants/LICENSE`, distributed as `ggml-quants-LICENSE.txt`. These
 sources are compiled into branch binaries; they are not a complete DeepSeek model runtime.
 
+The original native Model/Program integration in
+src/models/deepseek_v41/model.{h,cpp} and program.{h,cpp} composes the above Ops
+using the mathematical schedule documented by the same pinned ninfer-all revision's
+deepseek_v41/executor.cpp. It does not import that executor, its allocator or its
+expert-delivery runtime. The integration preserves the original GGUF records and
+uses model-owned binding/segment plans and Program-owned bounded mutable state.
+
 ## Not included
 
 - The NVIDIA driver supplies `nvcuda.dll` and `nvml.dll`.
