@@ -1,3 +1,30 @@
+infernix_add_test(infernix_deepseek_v41_cpu_projection_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/cpu/test_gguf_projection.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/cpu/gguf_projection.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/cpu/gguf_projection_avx2.cpp"
+  LIBRARIES infernix_gguf_blocks_cpu)
+target_include_directories(infernix_deepseek_v41_cpu_projection_test PRIVATE
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
+if(MSVC)
+  set_source_files_properties(
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/cpu/gguf_projection_avx2.cpp"
+    PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+else()
+  set_source_files_properties(
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/cpu/gguf_projection_avx2.cpp"
+    PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+endif()
+set_tests_properties(infernix_deepseek_v41_cpu_projection_test PROPERTIES SKIP_RETURN_CODE 77)
+infernix_op_oracle_options(infernix_deepseek_v41_cpu_projection_test)
+infernix_add_test(infernix_deepseek_v41_frontend_chat_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_frontend_chat.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/frontend/chat_template.cpp"
+  LIBRARIES infernix_jinja infernix::json)
+set_tests_properties(infernix_deepseek_v41_frontend_chat_test PROPERTIES SKIP_RETURN_CODE 77)
+infernix_add_test(infernix_deepseek_v41_frontend_dsml_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_frontend_dsml.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/frontend/dsml.cpp"
+  LIBRARIES infernix::json)
 infernix_add_test(infernix_deepseek_v41_forward_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_forward.cpp"
   LIBRARIES infernix_model_runtime)
