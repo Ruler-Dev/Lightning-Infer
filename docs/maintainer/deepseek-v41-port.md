@@ -1040,5 +1040,22 @@ requires meaningful compressed top-k pruning, and the last scored prediction
 precedes window wrap; long-context/state qualification remains open. Evidence:
 phase3-ppl-wikitext-512-gpu0-20261026.log and its fixed-token fixture JSON.
 
+The first code attempt was likewise interrupted by the unmodified guard on the
+external Epic installer after 426 scored targets (partial NLL 426.8131924 /
+PPL 2.723475719, not a full result). Its log remains intact. The installer had
+exited by the subsequent check; only code was restarted from the same fixed
+512-target fixture under a fresh checked lock. No process allowlist, source
+text, target span or acceptance condition was changed to bypass the interruption.
+
+2026-10-26 evening continuation: Claude confirms the code-only retry was stopped
+by the user at 08:11 to use production Qwen, not by a numerical/runtime failure.
+Its retained log ends during position 335; no complete 512-target code PPL is
+available. Claude removed its stale PID 35968 lock. At 21:16 production Qwen
+PID 31504 still owns both GPUs: no GPU tests, payload reads or model process
+may run alongside it. Phase 4 can proceed with source work and one BelowNormal
+build of at most six jobs. Forward correctness is accepted by the user; no
+Strata oracle is requested or authorized. Existing numerical caveats above
+remain evidence, not a reason to repeat the completed WikiText qualification.
+
 
 
