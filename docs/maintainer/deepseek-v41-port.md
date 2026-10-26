@@ -851,8 +851,8 @@ needed to interpret numerical quality beyond the sensible continuation.
 
 Phase-4 design direction (not implemented): per-segment VRAM and RAM frame pools
 by exact record-size class, with per-layer role offsets/formats retained, one
-global byte budget and adaptive redistribution between classes. Independent fixed
-class budgets could strand memory; VMM chunk slack, spare landing frames and
+global byte budget per device/segment and adaptive redistribution between classes.
+Independent fixed class budgets could strand memory; VMM chunk slack, spare landing frames and
 in-flight demotions must be accounted for. A max-size slot wastes unused tails;
 true variable-size suballocation could avoid that tail waste but introduces
 fragmentation, relocation and graph/event-lifetime complexity. Reuse Qwen's
@@ -863,6 +863,70 @@ destination class until its copy event completes, then publish it. CPU misses an
 placement-invariant arithmetic still require explicit qualification. Rule 0's
 heterogeneous handoff, MoE offload, prefix cache and split-vs-single 70-SM identity
 remain hard completion conditions, not waived by this single-GPU milestone.
+
+Descriptor-only inventory (no model payload scan): exact expert-size classes in
+bytes and their layer counts are 7741440:14, 8202240:2, 8663040:9, 9123840:5,
+9400320:5, 9492480:3, 9861120:1, 10229760:1. Each layer has 384 experts; inventory
+mean is 8598528 bytes. A uniformly populated maximum-size-slot cache would leave
+15.9459% of allocated record space unused, or consume 18.9711% more space than
+the useful stored records. Actual hot-cache waste depends on class occupancy and
+the chosen layer split; these are not measured runtime allocation losses. A
+segment instantiates classes of the layers it serves, including borrowed PRO 4000
+MoE layers during prefill on the 5080; logical layer ownership does not change.
+Class-pool slack must still include I/O alignment, VMM backing granularity and
+reserved/in-flight frames. A frame lookup must resolve class/slot to a stable
+device descriptor table with per-layer gate/up/down offsets and types, rather
+than capturing a movable host-selected weight pointer in a CUDA Graph.
+
+Extended single-segment evidence (the GPUs run separately, never as a split):
+- phase3-full-forward-english-gpu1-20261026.log: 32 greedy tokens, 1480 finite
+  layer residual traces, 129280 finite FP32 logits at each step; 488.936 s
+  including load/diagnostics and 76462571520 aligned original expert bytes read.
+  Output: " Paris. In the course of history, the national capital has changed
+  more than once. The current capital is Paris. The capital of France is Paris.
+  In the". It is readable but repetitive; this is not a quality-equivalence claim.
+- phase3-full-forward-italian-gpu0-20261026.log: 32 greedy tokens, 1480 finite
+  layer residual traces; 468.968 s and 76463890432 expert bytes read. Original
+  byte-level BPE IDs for BOS + "La capitale della Francia è" are
+  0,7529,113213,8340,66401,7269. Output: " Parigi. La città è divisa in 20
+  distretti. Il fiume Senna attraversa la città. Ci sono 3 aer". The last word
+  is deliberately cut by the token limit, not an EOS or an IO failure.
+- All 240 common English prompt layer hashes match between GPU0 and GPU1 at
+  INFERNIX_NUMERICS_SMS=70, and both produce token 11111/logit 20.6105404.
+  This is not a full-vocabulary cross-device byte comparison, and is not the
+  required future split-vs-single qualification.
+- Diagnostic prompt perplexities: English 59.3815994 / NLL 20.419922, Italian
+  351.880694 / NLL 29.3164609, each over five targets after BOS. Neither is
+  labelled a passing held-out quality gate. The harness now logs each target's
+  loss/probability without changing the scoring span, normalization or acceptance
+  conditions; the retained tokenwise diagnostic logs identify their contributions.
+
+Commit d6e7a746 preserves the first native forward milestone. No Engine adapter,
+independent full-layer FP64 result, full serving quality/performance or Qwen
+regression resolution is implied by these private harness results. The original
+Qwen executable-swap experiment remains deferred in favor of forward qualification.
+
+The Model is noncopyable/nonmovable (compile-time assertions in the harness): a
+live Program's borrowed Model and parameter identities cannot be invalidated by
+moving it. The tokenwise English diagnostic retained the same PPL 59.3815994:
+losses for The / capital / of / France / is are respectively 5.0609705,
+8.97728322, 0.928133347, 5.04261216, 0.410922788. The high total is not only the
+BOS-to-first-word transition; capital and France contribute materially. This
+does not establish a composition bug or clear the independent FP64/quality gate.
+The Italian tokenwise diagnostic retained PPL 351.880694: La / capitale / della /
+Francia / è losses are 8.77159711, 11.0584311, 4.77263505, 3.66735524,
+1.04644241. Both diagnostics finished with finite logits and the same first
+greedy token as before. Logs are phase3-full-forward-nll-english-gpu0-20261026.log
+and phase3-full-forward-nll-italian-gpu0-20261026.log. No scoring target was
+discarded. The high-capitale and other conditional losses remain evidence for
+the next independent whole-layer recomposition and a predeclared fixed-text
+quality experiment; no quality tolerance was loosened and no phase was closed.
+Final Release build including the nonmovable-Model assertions passed for the
+harness, infernix and infernix-serve in phase3-full-forward-build-final-20261026.log,
+without compiler warnings/errors. The final API-lifetime change and test logging
+do not change any Op or forward arithmetic. Formatting and git diff --check passed;
+all guarded GPU runs exited zero and released their own lock. No public Engine
+numerical/performance qualification or phase-3 completion is claimed.
 
 
 

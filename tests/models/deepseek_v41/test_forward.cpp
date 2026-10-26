@@ -10,9 +10,13 @@
 #include <cstring>
 #include <numeric>
 #include <sstream>
+#include <type_traits>
 
 using namespace infernix;
 using namespace infernix::models::deepseek_v41;
+
+static_assert(!std::is_copy_constructible_v<Model>);
+static_assert(!std::is_move_constructible_v<Model>);
 
 int main(int argc, char** argv) {
     if (argc < 3) { return 77; }
@@ -71,8 +75,10 @@ int main(int argc, char** argv) {
                 for (const auto logit : logits) {
                     denominator += std::exp(double(logit) - maximum);
                 }
-                negative_log_likelihood +=
-                    maximum + std::log(denominator) - logits.at(prompt[index]);
+                const double loss = maximum + std::log(denominator) - logits.at(prompt[index]);
+                negative_log_likelihood += loss;
+                std::printf("prompt_target position=%zu id=%d nll=%.9g probability=%.9g\n", index,
+                            prompt[index], loss, std::exp(-loss));
             }
             logits = program.step(prompt[index]);
         }

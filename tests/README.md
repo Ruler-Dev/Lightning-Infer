@@ -586,7 +586,8 @@ The serial single-segment Program reads selected experts and Engram rows directl
 from the original external GGUF files, with bounded staging and no residency yet.
 It checks finite residuals after every layer and finite vocabulary-sized FP32
 logits, prints layer hashes/RMS and greedy token spellings, and reports diagnostic
-prompt perplexity (all targets after the first supplied token). Short-prefix
+per-target NLL/probability and prompt perplexity (all targets after the first
+supplied token). Short-prefix
 perplexity is not a calibrated held-out quality gate. --replay checks every final
 FP32 logit word and layer hashes after reset/irregular API chunks. It does not
 constitute an independent FP64 whole-layer oracle, window-wrap qualification,

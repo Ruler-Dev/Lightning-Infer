@@ -20,6 +20,10 @@ class Model {
 public:
     Model(const std::filesystem::path& path, std::span<DeviceContext* const> devices,
           std::span<const std::uint32_t> segment_ends);
+    Model(const Model&)            = delete;
+    Model& operator=(const Model&) = delete;
+    Model(Model&&)                 = delete;
+    Model& operator=(Model&&)      = delete;
 
     const TextConfig& config() const noexcept { return config_; }
 
