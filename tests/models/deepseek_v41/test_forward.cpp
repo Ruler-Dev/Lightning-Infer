@@ -1,5 +1,6 @@
 #include "models/deepseek_v41/program.h"
 #include "forward_boundary_oracle.h"
+#include "models/qwen4_exp/program/expert_cache/expert_state.h"
 
 #include <algorithm>
 #include <array>
@@ -17,6 +18,7 @@
 
 using namespace infernix;
 using namespace infernix::models::deepseek_v41;
+namespace expert_state_io = infernix::models::qwen4_exp::expert_cache;
 
 static_assert(!std::is_copy_constructible_v<Model>);
 static_assert(!std::is_move_constructible_v<Model>);
@@ -49,12 +51,37 @@ int main(int argc, char** argv) {
                 return std::string_view(argument) == "--audit-boundaries";
             });
         std::ofstream trace_output;
+        ProgramOptions execution_options;
+        std::filesystem::path expert_state_path;
         const bool replay_enabled = argc >= 5 && std::string_view(argv[4]) == "--replay";
         if (replay_enabled && audit_enabled) {
             throw std::invalid_argument("boundary audit and chunk replay must run separately");
         }
         for (int index = 4; index < argc; ++index) {
             const std::string_view argument(argv[index]);
+            const auto bytes_option = [&](std::string_view value) {
+                std::size_t consumed = 0;
+                const auto mib       = std::stoull(std::string(value), &consumed);
+                if (consumed != value.size() || value.empty() || value.front() == '-' ||
+                    mib > std::numeric_limits<std::uint64_t>::max() / (1ULL << 20)) {
+                    throw std::invalid_argument("invalid expert cache MiB budget");
+                }
+                return std::uint64_t(mib * (1ULL << 20));
+            };
+            if (argument.starts_with("--expert-device-mib=")) {
+                execution_options.experts.device_bytes = bytes_option(argument.substr(20));
+            }
+            if (argument.starts_with("--expert-host-mib=")) {
+                execution_options.experts.host_bytes = bytes_option(argument.substr(18));
+            }
+            if (argument == "--expert-host-auto") { execution_options.experts.host_auto = true; }
+            if (argument == "--profile") { execution_options.profile = true; }
+            if (argument.starts_with("--expert-state-file=")) {
+                expert_state_path = std::string(argument.substr(20));
+                if (expert_state_path.empty()) {
+                    throw std::invalid_argument("empty expert state path");
+                }
+            }
             if (argument.starts_with("--trace-file=")) {
                 if (replay_enabled || trace_output.is_open()) {
                     throw std::invalid_argument("one trace file without chunk replay is required");
@@ -86,6 +113,10 @@ int main(int argc, char** argv) {
         ForwardBoundaryOracle oracle(model);
         bool replaying           = false;
         std::size_t replay_index = 0;
+        if (!expert_state_path.empty() && !execution_options.experts.device_bytes &&
+            !execution_options.experts.host_bytes && !execution_options.experts.host_auto) {
+            throw std::invalid_argument("expert state requires an enabled expert cache");
+        }
         Program program(
             model, device, static_cast<std::uint32_t>(prompt.size() + generated),
             [&](const LayerTrace& trace) {
@@ -126,7 +157,30 @@ int main(int argc, char** argv) {
                           emit(3, trace.position, trace.layer, routes);
                       }
                   })
-                : Program::Audit{});
+                : Program::Audit{},
+            execution_options);
+        std::string expert_identity;
+        if (!expert_state_path.empty()) {
+            artifact::Reader identity_reader(argv[1]);
+            expert_identity             = "deepseek_v41:";
+            static constexpr char hex[] = "0123456789abcdef";
+            for (auto byte : identity_reader.artifact_id()) {
+                const auto value = std::to_integer<unsigned>(byte);
+                expert_identity += hex[value >> 4];
+                expert_identity += hex[value & 15];
+            }
+            const auto state = expert_state_io::load_expert_state(
+                expert_state_path, expert_identity,
+                model.config().num_hidden_layers * model.config().num_experts);
+            if (state.state) {
+                const auto loaded = program.warm_start_experts(*state.state, 64,
+                                                               model.config().num_hidden_layers *
+                                                                   model.config().num_experts);
+                std::printf("expert_warm_start=%u\n", loaded);
+            } else {
+                std::printf("expert_warm_start=none reason=%s\n", state.message.c_str());
+            }
+        }
         const auto forward = [&](std::int32_t token) {
             const auto position = program.position();
             auto result         = program.step(token);
@@ -201,6 +255,34 @@ int main(int argc, char** argv) {
                     "vocabulary logits or layer traces differ across chunk replay");
             }
             std::puts("reset_and_irregular_chunks=BIT_IDENTICAL");
+        }
+        const auto profile = program.stats();
+        const auto& cache  = profile.experts;
+        std::printf(
+            "expert_cache requests=%llu gpu_hits=%llu host_hits=%llu source_loads=%llu "
+            "gpu_capacity=%llu host_capacity=%llu upload_bytes=%llu landing_each_tier=%llu\n",
+            static_cast<unsigned long long>(cache.requests),
+            static_cast<unsigned long long>(cache.device_hits),
+            static_cast<unsigned long long>(cache.host_hits),
+            static_cast<unsigned long long>(cache.source_loads),
+            static_cast<unsigned long long>(cache.device_capacity),
+            static_cast<unsigned long long>(cache.host_capacity),
+            static_cast<unsigned long long>(cache.upload_bytes),
+            static_cast<unsigned long long>(cache.landing_bytes));
+        if (execution_options.profile) {
+            std::printf(
+                "profile_host_wall_seconds attention=%.6f shared_experts=%.6f routed_compute=%.6f "
+                "source=%.6f upload=%.6f expert_wait=%.6f layer_trace=%.6f "
+                "cpu_miss=not_implemented handoff=not_implemented\n",
+                profile.attention_seconds, profile.shared_expert_seconds,
+                profile.routed_compute_seconds, cache.source_seconds, cache.upload_seconds,
+                cache.wait_seconds, profile.trace_seconds);
+        }
+        if (!expert_state_path.empty()) {
+            const auto error = expert_state_io::save_expert_state(
+                expert_state_path, expert_identity, program.expert_state());
+            if (!error.empty()) { throw std::runtime_error(error); }
+            std::puts("expert_state_saved=PASS");
         }
         std::printf(
             "full_forward=PASS vocab=%zu position=%u expert_read_bytes=%llu elapsed=%.3f\n",

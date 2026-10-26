@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/deepseek_v41/model.h"
+#include "models/deepseek_v41/expert_residency.h"
 
 #include <functional>
 #include <memory>
@@ -20,12 +21,23 @@ struct SublayerTrace {
     std::span<const float> route_weights;
 };
 
+struct ProgramOptions {
+    ExpertCacheOptions experts;
+    bool profile = false;
+};
+
+struct ProgramStats {
+    ExpertCacheStats experts;
+    double attention_seconds = 0, shared_expert_seconds = 0, routed_compute_seconds = 0;
+    double trace_seconds = 0;
+};
+
 class Program {
 public:
     using Trace = std::function<void(const LayerTrace&)>;
     using Audit = std::function<void(const SublayerTrace&)>;
     Program(const Model& model, DeviceContext& device, std::uint32_t context, Trace trace = {},
-            Audit audit = {});
+            Audit audit = {}, ProgramOptions options = {});
     ~Program();
     Program(const Program&)            = delete;
     Program& operator=(const Program&) = delete;
@@ -34,6 +46,10 @@ public:
     std::vector<float> prefill(std::span<const std::int32_t> tokens);
     std::uint32_t position() const noexcept;
     std::uint64_t expert_read_bytes() const noexcept;
+    ProgramStats stats() const;
+    ExpertClassCache::SavedState expert_state() const;
+    std::uint32_t warm_start_experts(const ExpertClassCache::SavedState& state,
+                                     std::uint32_t count_cap, std::uint32_t max_keys);
 
 private:
     struct Impl;

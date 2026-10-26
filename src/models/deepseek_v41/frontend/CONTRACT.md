@@ -1,5 +1,19 @@
 # DeepSeek V4.1 frontend helpers (not wired into Engine)
 
+## Incremental output checkpoint (2026-10-26 evening)
+
+output_session.h/.cpp now use runtime OutputDecision and public OutputDelta,
+GeneratedToolCall, StopPolicy and diagnostics, with preview/commit/discard.
+The decoder is injected, pure and responsible for identifying real control
+tokens via qualified_calls_begin; literal DSML examples must not be qualified.
+Thinking markers, UTF-8/chunk boundaries, stop/EOS, atomic completed DSML and
+malformed/incomplete EOF fallback have CPU tests. No repaired or partial tool
+call is published. Truncated UTF-8 at final EOF is retained, not replaced.
+Grammar, forced thinking/control-token suffixes and tolerant recovery are
+rejected or unadvertised; these are not implemented serving capabilities.
+The registered test links only this implementation, DSML and JSON; no Engine
+binding, tokenizer adapter, public model selection or Qwen output code changes.
+
 ## Evidence inspected on 2026-10-26
 
 - Local release metadata: C:/AI/models/deepseek-v4.1/hf-1017/tokenizer_config.json,

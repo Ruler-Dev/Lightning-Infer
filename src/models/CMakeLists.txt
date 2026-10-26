@@ -11,6 +11,8 @@ add_library(infernix_model_runtime STATIC)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/engram.cpp)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/compressor.cpp)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/expert.cpp)
+target_sources(infernix_model_runtime PRIVATE deepseek_v41/expert_class_cache.cpp)
+target_sources(infernix_model_runtime PRIVATE deepseek_v41/expert_residency.cpp)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/program.cpp)
 infernix_internal_includes(infernix_model_runtime)
 target_link_libraries(infernix_model_runtime

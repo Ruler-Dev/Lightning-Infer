@@ -1057,5 +1057,107 @@ build of at most six jobs. Forward correctness is accepted by the user; no
 Strata oracle is requested or authorized. Existing numerical caveats above
 remain evidence, not a reason to repeat the completed WikiText qualification.
 
+### Phase 4: first byte-budgeted residency slice (2026-10-26 evening)
+
+The deliverable remains rule 0 in full, not a faster single-GPU side route. This
+checkpoint adds opt-in residency to the existing native Program, without changing
+the qualified arithmetic or enabling a different public Engine/serving route.
+Single-segment construction is still enforced. Two-GPU handoff, CPU miss service,
+layer-walk prefill/borrowed MoE, prefix snapshots and 70-SM split identity remain
+required and unimplemented here. No production Qwen source is modified.
+
+ExpertClassCache reuses Qwen's unchanged host-only LFRU implementation and saved
+state types. Exact-size logical class pools share a byte budget: the backing is
+allocated once, and class frames take/coalesce variable extents, never maximum-
+size slots. Idle lower-score frames of other classes can yield bytes to a hotter
+class. There are no fixed class quotas. This first implementation uses a common
+segment clock and strict expert-score admission, not a measured optimal byte-
+utility policy. External fragmentation may prevent admission; a failed plan does
+not evict anything. Physical compaction, VMM resizing and graph table publication
+are not implemented. Captured graphs do not use this new residency yet.
+
+Loading reservations and reader leases count against capacity. Loading bytes are
+not visible as ready; serials reject stale publication/ABA reuse. A frame held
+by a reader or upload cannot be evicted. Runtime publication waits for the copy
+to finish, and the current compute lease remains pinned until the next stream
+completion. This is deliberately synchronous, not an asynchronous DMA/event
+qualification. Original gate/up/down bytes are cached with 256-byte role offsets;
+no weight conversion or activation change is introduced. A miss uses the same
+bounded aligned direct-read primitive as the prior GGUF path.
+
+ExpertResidency is Program-owned, device-bound and keyed by a supplied layer
+range: (global_layer - begin) * experts + expert. It owns separate host and
+device controllers, a fixed device backing, <=8 GiB pinned host blocks and one
+landing frame per tier. Nonzero explicit device_bytes/host_bytes budgets
+include that tier's landing frame; the remainder serves class frames. A zero
+budget disables that resident tier, not the indispensable miss staging frame.
+Host auto-planning allocates the largest <=8 GiB blocks, caps useful record bytes,
+and checks a 4..8 GiB free reserve (8 GiB default), including a fresh check before
+each block. Startup snapshots are not a runtime promise against other programs
+allocating memory later. All pinned allocations are forbidden while Qwen runs.
+
+Counts/ranking survive Program reset; warm start is allowed only before first
+use. The harness reuses Qwen's state-file format and identity validation with a
+DeepSeek-prefixed artifact ID. It restores bounded counts and actually loads
+ranked records, protecting already restored keys; it never publishes saved
+addresses or claims bytes are resident from a profile alone. Existing Qwen
+split/merge state helpers are exercised with segment-local keys.
+
+Harness flags: --expert-device-mib=N, --expert-host-mib=N or
+--expert-host-auto, --expert-state-file=PATH, and --profile. Zero budgets
+retain the old uncached execution path. Use --replay as the first optional
+flag to compare reset/irregular chunks with cold/warm records once GPUs are free.
+The cache path is compiled but **not GPU-qualified**, and is not the new default.
+The original-byte read-through, logits, layer hashes, hit counters and warm state
+need that guarded test before any performance claim or default-path change.
+
+Profiling reports host wall scopes around synchronized attention, shared/routed
+expert compute, source reads, uploads, expert waits and layer diagnostics. These
+are diagnostic partial scopes, not an exhaustive additive latency ledger: pre-
+scope waits, routing/norm/head and optional audit work are not all isolated.
+cpu_miss and handoff explicitly report not implemented. No CPU/upload decision
+or PRO 4000 trickle budget is inferred from these unmeasured counters. Next-layer
+prefetch, asynchronous copies and the measured byte/time-capped slow-link policy
+remain the next residency steps, using Qwen's runtime conventions.
+
+Host-only evidence: class-cache test passes five groups, including 20000 seeded
+random rounds checking retained byte canaries, nonoverlap, held/in-flight frames,
+stale handles, atomic admission failure, class rebalance, byte accounting, RAM
+planning/reserve and split/merged warm counts. CTest also passes CPU projection,
+DSML and the new OutputSession test: 4/4, no CUDA or model-payload I/O. Release
+native harness/server and the isolated fast-kernel target compile with six
+BelowNormal jobs. An initial missing weight-view include was fixed; final build
+status is tracked in the external log.
+
+Parallel contributions: OutputSession implements preview/commit/discard,
+incremental thinking, qualified DSML markers, stop/EOS and atomic fallback with
+byte/chunk split tests; its decoder is injected and no Engine registration is
+claimed. The IQ2_XS/IQ3_XXS GEMV candidate removes per-block shared-memory decode
+barriers and retains the baseline FP32 lane/reduction association. Its independent
+original-byte/FP64, baseline-bit, column and graph tests compile but are **not run**.
+It is linked only into its test, not public Ops dispatch or Program. IQ1_M and
+IQ2_XXS fast experts, MXFP4 and tensor-core prefill GEMM remain pending.
+
+Performance diagnosis is structural, not a measured timing attribution: the
+7778.578 s WikiText run read 1060139457568 expert bytes for 513 forward positions
+(about 2.066 GB each), without expert reuse, doing serial per-role reads/uploads.
+GGUF expert projections currently use generic FP32 scalar decode/dot kernels
+with repeated block barriers, **not FP64 expert GEMMs**. Sparse MQA, index scores
+and compressor/HC operations do contain FP64 accumulation/reductions. Each layer
+also synchronizes and downloads its residual. The external NumPy FP64 oracle
+and optional sublayer audit were NOT enabled in the full WikiText run. First
+remove repeated source traffic with verified residency and measure these scopes;
+then fast exact-byte GEMV/CPU miss decisions and asynchronous lookahead; then
+two-GPU segments and GPU-only layer-walk prefill with the PRO's MoE lent to the
+5080 and qualified tensor-core math. No 20..28 tok/s or 17K/10..30 s result exists
+yet; the target remains unchanged.
+
+Final source build/relink and host regression pass are recorded in external
+phase4-final-build-tests-20261026-2152.log (4/4, 0.17 s). The five requested build
+targets include server, native forward, cache metadata, OutputSession and isolated
+GEMV. The server binary remains in this worktree's build-windows/bin only; no
+production binary was copied or replaced. At 21:51 PID 31504 was still active and
+gpu.lock absent. All GPU gates and code-512 scoring therefore remain deferred.
+
 
 

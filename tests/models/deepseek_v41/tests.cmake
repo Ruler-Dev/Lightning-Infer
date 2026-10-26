@@ -25,9 +25,18 @@ infernix_add_test(infernix_deepseek_v41_frontend_dsml_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_frontend_dsml.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/frontend/dsml.cpp"
   LIBRARIES infernix::json)
+infernix_add_test(infernix_deepseek_v41_output_session_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_output_session.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/frontend/output_session.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/frontend/dsml.cpp"
+  LIBRARIES infernix::json)
 infernix_add_test(infernix_deepseek_v41_forward_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_forward.cpp"
   LIBRARIES infernix_model_runtime)
+infernix_add_test(infernix_deepseek_v41_class_cache_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_class_cache.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/expert_class_cache.cpp"
+  LIBRARIES infernix_qwen4_exp_expert_cache)
 set_tests_properties(infernix_deepseek_v41_forward_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 1800)
 infernix_add_test(infernix_deepseek_v41_gguf_storage_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_storage.cpp"

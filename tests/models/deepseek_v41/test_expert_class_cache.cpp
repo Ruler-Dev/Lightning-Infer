@@ -1,0 +1,207 @@
+#include "models/deepseek_v41/expert_class_cache.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <string>
+
+using infernix::models::deepseek_v41::ExpertClassCache;
+
+namespace {
+void require(bool condition, const char* message) {
+    if (!condition) { throw std::runtime_error(message); }
+}
+
+template <typename Function>
+void rejects(Function&& function) {
+    bool rejected = false;
+    try {
+        function();
+    } catch (const std::exception&) { rejected = true; }
+    require(rejected, "invalid operation accepted");
+}
+
+void use(ExpertClassCache& cache, std::uint32_t key) {
+    const std::array keys{key};
+    cache.touch(keys);
+}
+
+ExpertClassCache::Lease fill(ExpertClassCache& cache, std::uint32_t key) {
+    const auto lease = cache.reserve(key);
+    require(lease.has_value(), "expected frame reservation");
+    cache.publish(*lease);
+    cache.release(*lease);
+    return *lease;
+}
+
+void budgets_and_lifetimes() {
+    const std::array<std::uint64_t, 5> sizes{8, 8, 16, 24, 24};
+    const std::array<std::uint64_t, 1> capacity{32};
+    ExpertClassCache cache(sizes, capacity);
+    use(cache, 0);
+    const auto first = fill(cache, 0);
+    use(cache, 1);
+    fill(cache, 1);
+    use(cache, 2);
+    fill(cache, 2);
+    require(cache.used_bytes() == 32, "byte accounting");
+    const auto reader = cache.acquire(0);
+    require(reader.has_value(), "ready lookup");
+    use(cache, 3);
+    auto loading = cache.reserve(3);
+    require(loading.has_value() && loading->bytes == 24, "cross-class rebalance");
+    require(!cache.acquire(1) && !cache.acquire(2), "rebalance victims");
+    require(!cache.acquire(3), "loading expert published early");
+    use(cache, 4);
+    require(!cache.reserve(4), "reader or in-flight upload was evicted");
+    cache.release(*reader);
+    cache.cancel(*loading);
+    rejects([&] { cache.publish(*loading); });
+    use(cache, 3);
+    const auto replacement = fill(cache, 3);
+    require(replacement.serial != loading->serial, "ABA serial was reused");
+    rejects([&] { cache.release(*loading); });
+    const auto classes = cache.classes();
+    require(classes.size() == 3 && classes[0].ready_bytes == 8 && classes[2].ready_bytes == 24,
+            "class accounting");
+    require(cache.used_bytes() <= cache.capacity_bytes(), "capacity exceeded");
+    rejects([&] { cache.release(first); });
+}
+
+void failed_admission_is_atomic() {
+    const std::array<std::uint64_t, 4> sizes{8, 8, 24, 40};
+    const std::array<std::uint64_t, 2> regions{16, 16};
+    ExpertClassCache cache(sizes, regions);
+    use(cache, 0);
+    fill(cache, 0);
+    use(cache, 1);
+    fill(cache, 1);
+    use(cache, 2);
+    require(!cache.reserve(2) && cache.used_bytes() == 16, "fragmented admission mutated cache");
+    auto reader = cache.acquire(0);
+    require(reader.has_value(), "failed admission evicted resident");
+    cache.release(*reader);
+    use(cache, 3);
+    require(!cache.reserve(3) && cache.used_bytes() == 16, "oversize admission mutated cache");
+    const std::array protect{0U, 1U};
+    require(!cache.reserve(2, protect), "protected group evicted");
+}
+
+void warm_and_segment_state() {
+    const std::array<std::uint64_t, 4> sizes{8, 16, 8, 16};
+    const std::array<std::uint64_t, 1> regions{64};
+    ExpertClassCache cache(sizes, regions);
+    ExpertClassCache::SavedState state{{99, 3, 2, 1}, {0, 1}};
+    cache.seed_counts(state, 7);
+    require(cache.saved_state().counts[0] == 7, "warm count cap");
+    require(!cache.acquire(0), "warm count seed published unread bytes");
+    fill(cache, 0);
+    fill(cache, 1);
+    const auto saved = cache.saved_state();
+    require(saved.ranked == state.ranked, "warm ranking");
+    rejects([&] { cache.seed_counts(state, 7); });
+    const std::array<infernix::models::qwen4_exp::LayerRange, 2> ranges{{{0, 1}, {1, 2}}};
+    const std::array parts{
+        infernix::models::qwen4_exp::expert_cache::split_saved_state(saved, 0, 1, 2),
+        infernix::models::qwen4_exp::expert_cache::split_saved_state(saved, 1, 2, 2)};
+    const auto merged =
+        infernix::models::qwen4_exp::expert_cache::merge_saved_states(parts, ranges, 2, 2);
+    require(merged.counts == saved.counts && merged.ranked == saved.ranked,
+            "segment state roundtrip");
+}
+
+void randomized_original_bytes() {
+    const std::array<std::uint64_t, 16> sizes{8, 16, 24, 32, 40, 48, 56, 64,
+                                              8, 16, 24, 32, 40, 48, 56, 64};
+    const std::array<std::uint64_t, 2> regions{128, 128};
+    ExpertClassCache cache(sizes, regions);
+    std::array<std::array<unsigned char, 128>, 2> bytes{};
+    std::mt19937 random(41);
+    std::vector<ExpertClassCache::Lease> readers;
+    for (int round = 0; round < 20000; ++round) {
+        const auto key = random() % sizes.size();
+        use(cache, static_cast<std::uint32_t>(key));
+        auto lease = cache.acquire(static_cast<std::uint32_t>(key));
+        if (!lease) {
+            lease = cache.reserve(static_cast<std::uint32_t>(key));
+            if (lease) {
+                require(lease->offset + lease->bytes <= regions[lease->region],
+                        "frame crosses region");
+                for (const auto& held : readers) {
+                    require(held.region != lease->region ||
+                                held.offset + held.bytes <= lease->offset ||
+                                lease->offset + lease->bytes <= held.offset,
+                            "live frames overlap");
+                }
+                std::fill_n(bytes[lease->region].begin() + lease->offset, lease->bytes,
+                            static_cast<unsigned char>(key + 1));
+                cache.publish(*lease);
+            }
+        }
+        if (lease) { readers.push_back(*lease); }
+        for (const auto& held : readers) {
+            for (std::uint64_t index = 0; index < held.bytes; ++index) {
+                require(bytes[held.region][held.offset + index] == held.key + 1,
+                        "resident bytes changed");
+            }
+        }
+        if (readers.size() > 4 || (!readers.empty() && random() % 3 == 0)) {
+            cache.release(readers.front());
+            readers.erase(readers.begin());
+        }
+        std::uint64_t used = 0;
+        for (const auto& usage : cache.classes()) {
+            used += usage.ready_bytes + usage.loading_bytes;
+        }
+        require(used == cache.used_bytes() && used <= 256, "random accounting");
+    }
+    for (const auto& reader : readers) { cache.release(reader); }
+}
+
+void validation() {
+    using infernix::models::deepseek_v41::plan_expert_host_blocks;
+    const auto blocks = plan_expert_host_blocks(28ULL << 30, 8ULL << 30, 0, true, 100ULL << 30);
+    require(blocks == std::vector<std::uint64_t>{8ULL << 30, 8ULL << 30, 4ULL << 30},
+            "pinned RAM must use largest <=8 GiB blocks and keep reserve");
+    require(plan_expert_host_blocks(3ULL << 30, 4ULL << 30, 0, true, 100ULL << 30).empty(),
+            "auto pinning consumes free reserve");
+    rejects(
+        [&] { plan_expert_host_blocks(10ULL << 30, 4ULL << 30, 7ULL << 30, false, 100ULL << 30); });
+    require(plan_expert_host_blocks(28ULL << 30, 8ULL << 30, 0, true, 256) ==
+                std::vector<std::uint64_t>{256},
+            "auto pinned more than useful expert bytes");
+    const std::array<std::uint64_t, 1> size{8}, zero{0};
+    rejects([&] { ExpertClassCache cache({}, {}); });
+    rejects([&] { ExpertClassCache cache(zero, {}); });
+    rejects([&] { ExpertClassCache cache(size, zero); });
+    const std::array overflow{std::numeric_limits<std::uint64_t>::max(), std::uint64_t(1)};
+    rejects([&] { ExpertClassCache cache(size, overflow); });
+    ExpertClassCache cache(size, {});
+    use(cache, 0);
+    require(!cache.reserve(0), "zero budget admitted");
+    rejects([&] { cache.acquire(1); });
+    const std::array duplicate{0U, 0U}, invalid{0U, 1U};
+    const auto before = cache.saved_state();
+    rejects([&] { cache.touch(duplicate); });
+    rejects([&] { cache.touch(invalid); });
+    require(cache.saved_state().counts == before.counts, "invalid touch changed counts");
+}
+} // namespace
+
+int main() {
+    try {
+        budgets_and_lifetimes();
+        failed_admission_is_atomic();
+        warm_and_segment_state();
+        randomized_original_bytes();
+        validation();
+        std::puts("class_cache=PASS groups=5 randomized_rounds=20000 CUDA=none payload_IO=none");
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "class_cache=FAIL %s\n", error.what());
+        return 1;
+    }
+}

@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <numbers>
@@ -92,6 +93,9 @@ struct Program::Impl {
     bool poisoned = false;
     Trace trace;
     Audit audit;
+    ProgramOptions options;
+    ProgramStats counters;
+    std::unique_ptr<ExpertResidency> residency;
     std::vector<LayerState> layers;
     DeviceArena workspace;
     DeviceBuffer metadata{64}, frequency_window, frequency_compressed, expert_device, engram_device;
@@ -106,9 +110,9 @@ struct Program::Impl {
     Tensor row_ids;
 
     Impl(const Model& source, DeviceContext& execution_device, std::uint32_t context, Trace hook,
-         Audit audit_hook)
+         Audit audit_hook, ProgramOptions execution_options)
         : model(source), device(execution_device), c(source.config()), capacity(context),
-          trace(std::move(hook)), audit(std::move(audit_hook)),
+          trace(std::move(hook)), audit(std::move(audit_hook)), options(execution_options),
           workspace(workspace_capacity(source, execution_device, context)),
           engram_rows(source.storage(), c.engram), engram_workspace(c.engram.columns()),
           hashes(source.hasher().rows_per_token()),
@@ -157,8 +161,16 @@ struct Program::Impl {
             layers.push_back(std::move(state));
             largest = std::max<std::size_t>(largest, model.storage().expert(layer, 0).bytes());
         }
-        expert_device = DeviceBuffer(largest + 512);
-        expert_host.resize(largest);
+        if (options.experts.device_bytes || options.experts.host_bytes ||
+            options.experts.host_auto) {
+            const auto& segment = model.segments()[0];
+            residency =
+                std::make_unique<ExpertResidency>(model.storage(), segment.begin, segment.end,
+                                                  c.num_experts, device, options.experts);
+        } else {
+            expert_device = DeviceBuffer(largest + 512);
+            expert_host.resize(largest);
+        }
         reset();
     }
 
@@ -168,6 +180,20 @@ struct Program::Impl {
     }
 
     cudaStream_t stream() const { return device.stream; }
+
+    template <typename Function>
+    void timed(double& seconds, Function&& function) {
+        if (!options.profile) {
+            function();
+            return;
+        }
+        device.synchronize();
+        const auto started = std::chrono::steady_clock::now();
+        function();
+        device.synchronize();
+        seconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    }
 
     Tensor alloc(DType type, int width) { return workspace.alloc(type, {width, 1}); }
 
@@ -462,14 +488,35 @@ struct Program::Impl {
     }
 
     ExpertBlock expert(std::uint32_t layer, std::uint32_t id) {
+        if (residency) {
+            const auto weights = residency->load(layer, id);
+            return ExpertBlock(weights[0], weights[1], weights[2], c.swiglu_limit);
+        }
         const auto stored = model.storage().expert(layer, id);
         std::array<Weight, 3> weights;
         std::size_t host_offset = 0, device_offset = 0, role = 0;
+        ++counters.experts.requests;
+        ++counters.experts.source_loads;
+        const auto waited = std::chrono::steady_clock::now();
         device.synchronize();
+        if (options.profile) {
+            counters.experts.wait_seconds +=
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - waited).count();
+        }
         for (const auto* part : {&stored.gate, &stored.up, &stored.down}) {
             auto destination = std::span<std::byte>(expert_host).subspan(host_offset, part->bytes);
+            const auto reading = std::chrono::steady_clock::now();
             read_matrix(*part, destination);
+            const auto uploading = std::chrono::steady_clock::now();
             expert_device.copy_from_host(destination.data(), destination.size(), device_offset);
+            if (options.profile) {
+                counters.experts.source_seconds +=
+                    std::chrono::duration<double>(uploading - reading).count();
+                counters.experts.upload_seconds +=
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - uploading)
+                        .count();
+            }
+            counters.experts.upload_bytes += destination.size();
             weights[role++] =
                 record_weight(*part, static_cast<std::byte*>(expert_device.p) + device_offset);
             host_offset += part->bytes;
@@ -495,16 +542,19 @@ struct Program::Impl {
              result = alloc(DType::FP32, c.hidden_size), routed = alloc(DType::FP32, c.hidden_size);
         const ExpertBlock shared(model.weight(moe + "shared_gate"), model.weight(moe + "shared_up"),
                                  model.weight(moe + "shared_down"), c.swiglu_limit);
-        shared.execute(input, gate_up, activation, result, stream());
+        timed(counters.shared_expert_seconds,
+              [&] { shared.execute(input, gate_up, activation, result, stream()); });
         device.synchronize();
         std::vector<std::int32_t> chosen(c.top_k_experts);
         CUDA_CHECK(cudaMemcpy(chosen.data(), ids.data, chosen.size() * 4, cudaMemcpyDeviceToHost));
+        if (residency) { residency->touch(layer, chosen); }
         for (std::uint32_t route = 0; route < c.top_k_experts; ++route) {
             if (chosen[route] < 0 || chosen[route] >= static_cast<int>(c.num_experts)) {
                 throw std::runtime_error("DeepSeek: routing selected invalid expert");
             }
             const auto block = expert(layer, chosen[route]);
-            block.execute(input, gate_up, activation, routed, stream());
+            timed(counters.routed_compute_seconds,
+                  [&] { block.execute(input, gate_up, activation, routed, stream()); });
             const auto scale = matrix(static_cast<float*>(weights.data) + route, DType::FP32, 1);
             ops::manifold_hc_post(routed, scale, one, 1, result, stream());
         }
@@ -541,13 +591,16 @@ struct Program::Impl {
                 engram(layer, residual, prefix + "engram/");
                 const auto attention_coefficients =
                     coefficients(residual, prefix + "hc_attention/");
-                attention(layer, residual, has_previous ? &previous : nullptr,
-                          attention_coefficients, topk, candidates, prefix);
+                timed(counters.attention_seconds, [&] {
+                    attention(layer, residual, has_previous ? &previous : nullptr,
+                              attention_coefficients, topk, candidates, prefix);
+                });
                 const auto ffn_coefficients = coefficients(residual, prefix + "hc_ffn/");
                 ffn(layer, residual, attention_coefficients.pre, ffn_coefficients, prefix);
                 CUDA_CHECK(cudaMemcpyAsync(previous.data, ffn_coefficients.pre.data,
                                            previous.bytes(), cudaMemcpyDeviceToDevice, stream()));
-                has_previous = true;
+                has_previous             = true;
+                const auto trace_started = std::chrono::steady_clock::now();
                 device.synchronize();
                 std::vector<float> values(residual.numel());
                 CUDA_CHECK(cudaMemcpy(values.data(), residual.data, residual.bytes(),
@@ -558,6 +611,11 @@ struct Program::Impl {
                                              std::to_string(layer));
                 }
                 if (trace) { trace({next, segment, layer, values}); }
+                if (options.profile) {
+                    counters.trace_seconds += std::chrono::duration<double>(
+                                                  std::chrono::steady_clock::now() - trace_started)
+                                                  .count();
+                }
             }
         }
         auto final  = normalize(residual, "text/final_norm", nullptr, &previous, c.hc_mult);
@@ -577,8 +635,9 @@ struct Program::Impl {
 };
 
 Program::Program(const Model& model, DeviceContext& device, std::uint32_t context, Trace trace,
-                 Audit audit)
-    : impl_(std::make_unique<Impl>(model, device, context, std::move(trace), std::move(audit))) {}
+                 Audit audit, ProgramOptions options)
+    : impl_(std::make_unique<Impl>(model, device, context, std::move(trace), std::move(audit),
+                                   options)) {}
 
 Program::~Program() = default;
 
@@ -602,6 +661,31 @@ std::vector<float> Program::prefill(std::span<const std::int32_t> tokens) {
 
 std::uint32_t Program::position() const noexcept { return impl_->next; }
 
-std::uint64_t Program::expert_read_bytes() const noexcept { return impl_->read_bytes; }
+std::uint64_t Program::expert_read_bytes() const noexcept {
+    return impl_->residency ? impl_->residency->stats().read_bytes : impl_->read_bytes;
+}
+
+ProgramStats Program::stats() const {
+    auto result = impl_->counters;
+    if (impl_->residency) {
+        result.experts = impl_->residency->stats();
+    } else {
+        result.experts.read_bytes = impl_->read_bytes;
+    }
+    return result;
+}
+
+ExpertClassCache::SavedState Program::expert_state() const {
+    if (!impl_->residency) { throw std::logic_error("DeepSeek: expert cache is disabled"); }
+    return impl_->residency->saved_state();
+}
+
+std::uint32_t Program::warm_start_experts(const ExpertClassCache::SavedState& state,
+                                          std::uint32_t count_cap, std::uint32_t max_keys) {
+    if (!impl_->residency || impl_->next != 0) {
+        throw std::logic_error("DeepSeek: warm start requires a cache before the first token");
+    }
+    return impl_->residency->warm_start(state, count_cap, max_keys);
+}
 
 } // namespace infernix::models::deepseek_v41

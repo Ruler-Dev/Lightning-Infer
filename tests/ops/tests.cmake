@@ -286,3 +286,4 @@ infernix_add_op_test(infernix_weighted_relu_scores_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_weighted_relu_scores.cpp"
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_weighted_relu_scores_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE TIMEOUT 600)
+include("${CMAKE_CURRENT_LIST_DIR}/gguf_decode_fast/tests.cmake")

@@ -1,0 +1,40 @@
+#pragma once
+
+#include "core/tensor.h"
+#include "core/weight.h"
+
+#include <cuda_runtime.h>
+
+namespace infernix::ops::detail {
+
+/**
+ * Private implementation candidate of the Weight overload of projection_fp32;
+ * the semantic authority remains include/infernix/ops/projection_fp32.h.
+ *
+ * Returns false, without inspecting tensors or launching CUDA, for formats other
+ * than GGUF_IQ2_XS and GGUF_IQ3_XXS. For a supported format, malformed views throw
+ * invalid_argument before launch; success enqueues the projection and returns true.
+ * Original contiguous embedded-scale blocks, BF16 x[K,T], FP32 out[N,T], N,T>0,
+ * K>0 divisible by 256. x/out are contiguous and 16-byte aligned; qdata is at
+ * least 2-byte aligned and contained in payload. All three active ranges disjoint.
+ * No workspace, allocation, synchronization, repacking, activation quantization,
+ * or state; caller owns device storage/lifetimes and current-device selection.
+ * Explicit streams and CUDA Graph capture/replay are supported.
+ *
+ * Numeric seam: decode stored FP16 scales/codes to FP32 without BF16 narrowing;
+ * widen BF16 x exactly, multiply and accumulate separately in round-to-nearest
+ * FP32, write FP32. No FMA. Column results do not depend on T, column position,
+ * CTA scheduling or physical/numerics SM count. The candidate retains the current
+ * GGUF linear_dispatch lane association/reduction, including its non-FMA policy;
+ * equality to that baseline is an additional regression check, not the oracle.
+ *
+ * Oracle: complete FP64 dot of independently decoded represented weights and
+ * BF16 values. For finite inputs/products/accumulations, the existing normal-range
+ * acceptance bound is abs(error) <= sum(abs(w*x))*K*2^-24. Gradual-underflow probes
+ * additionally allow (K+1)*2^-150, independently of baseline bitwise comparisons.
+ * This is an unqualified candidate until both GPU conformance and measurements.
+ */
+[[nodiscard]] bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight,
+                                           Tensor& output, cudaStream_t stream);
+
+}

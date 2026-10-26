@@ -1,0 +1,512 @@
+#include "ops/gguf_decode_fast/oracle.h"
+#include "ops/gguf_decode_fast/projection.h"
+#include "infernix/ops/projection_fp32.h"
+#include "ops/linear/gguf/gguf_dispatch.h"
+#include "ops/op_tester.h"
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <random>
+#include <string>
+#include <string_view>
+
+using namespace infernix;
+using namespace infernix::test;
+namespace oracle = infernix::test::gguf_fast;
+
+namespace {
+
+enum class Pattern { Random, Sweep, Basis, Cancellation, Zero, Underflow };
+
+struct Shape {
+    int rows;
+    int columns;
+    int tokens;
+    Pattern pattern = Pattern::Random;
+    bool graph = false;
+};
+
+constexpr std::size_t kInputGuard = 8;
+constexpr std::size_t kOutputGuard = 4;
+constexpr std::uint32_t kSentinel = 0x7FC12345;
+
+std::string_view name(QType format) {
+    return format == QType::GGUF_IQ2_XS ? "IQ2_XS" : "IQ3_XXS";
+}
+
+struct Event {
+    cudaEvent_t value = nullptr;
+    Event() { cuda_check(cudaEventCreate(&value), "create timing event"); }
+    ~Event() { cudaEventDestroy(value); }
+};
+
+template <class Callback>
+float timed(Callback callback, cudaStream_t stream) {
+    Event begin;
+    Event end;
+    cuda_check(cudaEventRecord(begin.value, stream), "record start");
+    for (int iteration = 0; iteration < 64; ++iteration) { callback(); }
+    cuda_check(cudaEventRecord(end.value, stream), "record end");
+    cuda_check(cudaEventSynchronize(end.value), "wait timing event");
+    float elapsed = 0;
+    cuda_check(cudaEventElapsedTime(&elapsed, begin.value, end.value), "elapsed time");
+    return elapsed * 1000.0F / 64;
+}
+
+template <class Baseline, class Candidate>
+void benchmark(QType format, Shape shape, Baseline baseline, Candidate candidate, cudaStream_t stream) {
+    for (int iteration = 0; iteration < 8; ++iteration) {
+        baseline();
+        candidate();
+    }
+    cuda_synchronize(stream);
+    std::array<float, 7> old_times;
+    std::array<float, 7> new_times;
+    for (int sample = 0; sample < 7; ++sample) {
+        if (sample % 2) {
+            new_times[sample] = timed(candidate, stream);
+            old_times[sample] = timed(baseline, stream);
+        } else {
+            old_times[sample] = timed(baseline, stream);
+            new_times[sample] = timed(candidate, stream);
+        }
+    }
+    std::sort(old_times.begin(), old_times.end());
+    std::sort(new_times.begin(), new_times.end());
+    std::cout << "{\"kind\":\"benchmark\",\"format\":\"" << name(format)
+              << "\",\"N\":" << shape.rows << ",\"K\":" << shape.columns
+              << ",\"T\":" << shape.tokens << ",\"baseline_median_us\":" << old_times[3]
+              << ",\"candidate_median_us\":" << new_times[3]
+              << ",\"baseline_min_us\":" << old_times.front()
+              << ",\"baseline_max_us\":" << old_times.back()
+              << ",\"candidate_min_us\":" << new_times.front()
+              << ",\"candidate_max_us\":" << new_times.back()
+              << ",\"candidate_over_baseline\":" << new_times[3] / old_times[3] << "}\n";
+}
+
+std::vector<std::byte> blocks(QType format, Shape shape) {
+    const auto size = gguf_block_shape(format).bytes;
+    std::vector<std::byte> result(std::size_t(shape.rows) * (shape.columns / 256) * size);
+    std::minstd_rand random(0xD541U + unsigned(format));
+    for (auto& value : result) { value = std::byte(random() & 255); }
+    constexpr std::array<unsigned, 16> edge_scales = {
+        0, 0x8000, 1, 0x8001, 0x3FF, 0x83FF, 0x400, 0x8400,
+        0x3C00, 0xBC00, 0x7BFF, 0xFBFF, 0x3555, 0xB555, 0x2001, 0xA001};
+    for (std::size_t index = 0; index < result.size() / size; ++index) {
+        auto block = std::span(result).subspan(index * size, size);
+        const unsigned delta = shape.pattern == Pattern::Sweep ? edge_scales[index % 16]
+                                                               : 0x2000U | (random() & 0x83FFU);
+        oracle::store_word(block, 0, delta);
+        if (shape.pattern != Pattern::Sweep) { continue; }
+        for (int group = 0; group < 8; ++group) {
+            unsigned metadata = unsigned((index + group) & 15) << 28;
+            for (int octet = 0; octet < 4; ++octet) {
+                const unsigned signs = unsigned((index / 4 + 7 * octet + group) & 127);
+                if (format == QType::GGUF_IQ2_XS) {
+                    const unsigned grid = unsigned((index + 17 * octet + 31 * group) & 511);
+                    oracle::store_word(block, 2 + 8 * group + 2 * octet, grid | (signs << 9));
+                } else {
+                    block[2 + 8 * group + 2 * octet] = std::byte((index + 17 * octet + group) & 255);
+                    block[3 + 8 * group + 2 * octet] = std::byte((index + 31 * octet + group) & 255);
+                    metadata |= signs << (7 * octet);
+                }
+            }
+            if (format == QType::GGUF_IQ2_XS) {
+                block[66 + group] = std::byte(((index + group) & 15) |
+                                               (((index / 16 + group) & 15) << 4));
+            } else {
+                oracle::store_word(block, 66 + 4 * group, metadata);
+                oracle::store_word(block, 68 + 4 * group, metadata >> 16);
+            }
+        }
+    }
+    return result;
+}
+
+std::vector<std::uint16_t> activations(Shape shape) {
+    std::vector<std::uint16_t> result(std::size_t(shape.columns) * shape.tokens);
+    std::minstd_rand random(0x314159U);
+    for (std::size_t index = 0; index < result.size(); ++index) {
+        switch (shape.pattern) {
+        case Pattern::Basis:
+            result[index] = index % shape.columns == (index / shape.columns) % shape.columns
+                                ? 0x3F80 : 0;
+            break;
+        case Pattern::Cancellation: result[index] = index % 2 ? 0xBF81 : 0x3F80; break;
+        case Pattern::Zero: result[index] = index % 2 ? 0x8000 : 0; break;
+        case Pattern::Underflow:
+            result[index] = std::uint16_t((random() & 0x807F) | ((index % 3) ? 0x80 : 0));
+            break;
+        default:
+            result[index] = std::uint16_t((random() & 0x807F) | ((119 + random() % 12) << 7));
+            break;
+        }
+    }
+    return result;
+}
+
+Weight view(const DeviceBuffer& packed, std::size_t prefix, QType format, Shape shape) {
+    Weight weight;
+    weight.payload = packed.p;
+    weight.payload_bytes = packed.bytes;
+    weight.qdata = static_cast<const std::byte*>(packed.p) + prefix;
+    weight.qtype = format;
+    weight.layout = QuantLayout::GgufBlocks;
+    weight.n = shape.rows;
+    weight.k = shape.columns;
+    weight.ndim = 2;
+    weight.shape[0] = weight.padded_shape[0] = shape.rows;
+    weight.shape[1] = weight.padded_shape[1] = shape.columns;
+    return weight;
+}
+
+std::vector<float> read_output(const DeviceBuffer& device, std::size_t count) {
+    const auto storage = from_device<float>(device, count + 2 * kOutputGuard);
+    for (std::size_t index = 0; index < kOutputGuard; ++index) {
+        oracle::require(std::bit_cast<std::uint32_t>(storage[index]) == kSentinel &&
+                            std::bit_cast<std::uint32_t>(storage[kOutputGuard + count + index]) ==
+                                kSentinel, "output guard was overwritten");
+    }
+    return {storage.begin() + kOutputGuard, storage.begin() + kOutputGuard + count};
+}
+
+struct Stream {
+    cudaStream_t value = nullptr;
+    Stream() { cuda_check(cudaStreamCreateWithFlags(&value, cudaStreamNonBlocking), "create stream"); }
+    ~Stream() { cudaStreamDestroy(value); }
+};
+
+struct Graph {
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t executable = nullptr;
+    ~Graph() {
+        if (executable) { cudaGraphExecDestroy(executable); }
+        if (graph) { cudaGraphDestroy(graph); }
+    }
+};
+
+template <class Callback>
+void rejects(Callback callback) {
+    try {
+        callback();
+    } catch (const std::invalid_argument&) { return; }
+    throw std::runtime_error("invalid view was accepted by the candidate");
+}
+
+void invalid_views(Tensor input, Weight weight, Tensor output, cudaStream_t stream) {
+    const auto invoke = [&](const Tensor& source, const Weight& packed, Tensor target) {
+        oracle::require(ops::detail::try_gguf_projection_fp32(source, packed, target, stream),
+                        "supported format was declined");
+    };
+    auto bad_weight = weight;
+    bad_weight.payload_bytes = std::size_t(weight.n) * (weight.k / 256) *
+                               gguf_block_shape(weight.qtype).bytes - 1;
+    rejects([&] { invoke(input, bad_weight, output); });
+    bad_weight = weight;
+    bad_weight.qdata = static_cast<const std::byte*>(weight.payload) + weight.payload_bytes;
+    rejects([&] { invoke(input, bad_weight, output); });
+    bad_weight = weight;
+    bad_weight.qdata = static_cast<const std::byte*>(weight.qdata) + 1;
+    rejects([&] { invoke(input, bad_weight, output); });
+    bad_weight = weight;
+    bad_weight.k -= 1;
+    rejects([&] { invoke(input, bad_weight, output); });
+    bad_weight = weight;
+    bad_weight.n = 0;
+    rejects([&] { invoke(input, bad_weight, output); });
+    bad_weight = weight;
+    bad_weight.scales = weight.qdata;
+    rejects([&] { invoke(input, bad_weight, output); });
+    bad_weight = weight;
+    bad_weight.qhigh = weight.qdata;
+    rejects([&] { invoke(input, bad_weight, output); });
+    bad_weight = weight;
+    bad_weight.layout = QuantLayout::RowSplit;
+    rejects([&] { invoke(input, bad_weight, output); });
+    bad_weight = weight;
+    bad_weight.payload = nullptr;
+    rejects([&] { invoke(input, bad_weight, output); });
+    auto bad_input = input;
+    bad_input.dtype = DType::FP32;
+    rejects([&] { invoke(bad_input, weight, output); });
+    bad_input = input;
+    bad_input.ne[1] = 0;
+    rejects([&] { invoke(bad_input, weight, output); });
+    bad_input = input;
+    bad_input.ne[2] = 2;
+    rejects([&] { invoke(bad_input, weight, output); });
+    bad_input = input;
+    bad_input.nb[0] = 4;
+    rejects([&] { invoke(bad_input, weight, output); });
+    bad_input = input;
+    bad_input.data = static_cast<std::byte*>(input.data) + 2;
+    rejects([&] { invoke(bad_input, weight, output); });
+    auto bad_output = output;
+    bad_output.dtype = DType::BF16;
+    rejects([&] { invoke(input, weight, bad_output); });
+    bad_output = output;
+    bad_output.data = input.data;
+    rejects([&] { invoke(input, weight, bad_output); });
+    bad_output = output;
+    bad_output.ne[0] += 1;
+    rejects([&] { invoke(input, weight, bad_output); });
+    bad_output = output;
+    bad_output.data = nullptr;
+    rejects([&] { invoke(input, weight, bad_output); });
+}
+
+std::vector<float> run_case(QType format, Shape shape, const std::vector<std::byte>& encoded,
+                             bool original, bool measure) {
+    const auto original_copy = encoded;
+    const auto prefix = shape.pattern == Pattern::Sweep ? 18U : 16U;
+    std::vector<std::byte> packed(prefix + encoded.size() + 16, std::byte{0xA5});
+    std::copy(encoded.begin(), encoded.end(), packed.begin() + prefix);
+    auto represented = activations(shape);
+    std::vector<std::uint16_t> guarded_input(represented.size() + 2 * kInputGuard, 0x1234);
+    std::copy(represented.begin(), represented.end(), guarded_input.begin() + kInputGuard);
+    const auto count = std::size_t(shape.rows) * shape.tokens;
+    const std::vector<float> initial_output(count + 2 * kOutputGuard, std::bit_cast<float>(kSentinel));
+    auto device_packed = to_device(packed);
+    auto device_input = to_device(guarded_input);
+    auto device_fast = to_device(initial_output);
+    auto device_baseline = to_device(initial_output);
+    auto device_public = to_device(initial_output);
+    auto weight = view(device_packed, prefix, format, shape);
+    Tensor input(static_cast<std::uint16_t*>(device_input.p) + kInputGuard,
+                 DType::BF16, {shape.columns, shape.tokens});
+    Tensor fast(static_cast<float*>(device_fast.p) + kOutputGuard,
+                DType::FP32, {shape.rows, shape.tokens});
+    Tensor baseline(static_cast<float*>(device_baseline.p) + kOutputGuard,
+                    DType::FP32, {shape.rows, shape.tokens});
+    Tensor public_out(static_cast<float*>(device_public.p) + kOutputGuard,
+                      DType::FP32, {shape.rows, shape.tokens});
+    Stream stream;
+    const auto candidate = [&] {
+        oracle::require(ops::detail::try_gguf_projection_fp32(input, weight, fast, stream.value),
+                        "supported format was declined");
+    };
+    const auto old_route = [&] { ops::gguf::linear_dispatch(input, weight, baseline, stream.value); };
+    const auto public_route = [&] { ops::projection_fp32(input, weight, public_out, stream.value); };
+    candidate();
+    old_route();
+    public_route();
+    cuda_synchronize(stream.value);
+    const bool underflow = shape.pattern == Pattern::Underflow;
+    auto expected = oracle::projection_oracle(format, encoded, shape.rows, shape.columns,
+                                               represented, shape.tokens);
+    const auto actual = read_output(device_fast, count);
+    double worst = oracle::verify_fp64(actual, expected, shape.columns, underflow);
+    const auto old_actual = read_output(device_baseline, count);
+    const auto public_actual = read_output(device_public, count);
+    worst = std::max(worst, oracle::verify_fp64(old_actual, expected, shape.columns, underflow));
+    worst = std::max(worst, oracle::verify_fp64(public_actual, expected, shape.columns, underflow));
+    oracle::verify_bits(actual, old_actual);
+    oracle::verify_bits(actual, public_actual);
+    if (shape.tokens > 1) {
+        const std::vector<float> single_initial(shape.rows + 2 * kOutputGuard,
+                                                std::bit_cast<float>(kSentinel));
+        auto device_single = to_device(single_initial);
+        Tensor single_out(static_cast<float*>(device_single.p) + kOutputGuard,
+                          DType::FP32, {shape.rows, 1});
+        for (int token = 0; token < shape.tokens; ++token) {
+            Tensor column(static_cast<std::uint16_t*>(input.data) + std::size_t(token) * shape.columns,
+                          DType::BF16, {shape.columns, 1});
+            oracle::require(ops::detail::try_gguf_projection_fp32(column, weight, single_out, stream.value),
+                            "single column was declined");
+            cuda_synchronize(stream.value);
+            oracle::verify_bits(read_output(device_single, shape.rows),
+                                std::span(actual).subspan(std::size_t(token) * shape.rows, shape.rows));
+            ops::projection_fp32(column, weight, single_out, stream.value);
+            cuda_synchronize(stream.value);
+            oracle::verify_bits(read_output(device_single, shape.rows),
+                                std::span(actual).subspan(std::size_t(token) * shape.rows, shape.rows));
+        }
+    }
+    if (shape.graph) {
+        Graph capture;
+        cuda_check(cudaStreamBeginCapture(stream.value, cudaStreamCaptureModeThreadLocal), "begin capture");
+        candidate();
+        public_route();
+        cuda_check(cudaStreamEndCapture(stream.value, &capture.graph), "end capture");
+        cuda_check(cudaGraphInstantiate(&capture.executable, capture.graph, nullptr, nullptr, 0),
+                   "instantiate graph");
+        for (int replay = 0; replay < 3; ++replay) {
+            if (replay == 1) {
+                for (auto& value : represented) { value ^= 0x8000; }
+                std::copy(represented.begin(), represented.end(), guarded_input.begin() + kInputGuard);
+                cuda_check(cudaMemcpyAsync(device_input.p, guarded_input.data(),
+                                           guarded_input.size() * sizeof(std::uint16_t),
+                                           cudaMemcpyHostToDevice, stream.value), "update graph input");
+                expected = oracle::projection_oracle(format, encoded, shape.rows, shape.columns,
+                                                      represented, shape.tokens);
+            }
+            cuda_check(cudaGraphLaunch(capture.executable, stream.value), "replay graph");
+            old_route();
+            cuda_synchronize(stream.value);
+            const auto replayed = read_output(device_fast, count);
+            const auto replay_baseline = read_output(device_baseline, count);
+            const auto replay_public = read_output(device_public, count);
+            worst = std::max(worst, oracle::verify_fp64(replayed, expected, shape.columns, underflow));
+            worst = std::max(worst, oracle::verify_fp64(replay_baseline, expected, shape.columns, underflow));
+            worst = std::max(worst, oracle::verify_fp64(replay_public, expected, shape.columns, underflow));
+            oracle::verify_bits(replayed, replay_baseline);
+            oracle::verify_bits(replayed, replay_public);
+        }
+    }
+    if (shape.rows == 5 && shape.columns == 768) {
+        invalid_views(input, weight, fast, stream.value);
+    }
+    if (measure) { benchmark(format, shape, old_route, candidate, stream.value); }
+    cuda_synchronize(stream.value);
+    oracle::require(from_device<std::byte>(device_packed, packed.size()) == packed,
+                    "original bytes or weight guards changed");
+    oracle::require(from_device<std::uint16_t>(device_input, guarded_input.size()) == guarded_input,
+                    "input or input guards changed");
+    oracle::require(encoded == original_copy, "host original bytes changed");
+    std::cout << "{\"kind\":\"conformance\",\"source\":\"" << (original ? "originalbytes" : "synthetic")
+              << "\",\"format\":\"" << name(format) << "\",\"N\":" << shape.rows
+              << ",\"K\":" << shape.columns << ",\"T\":" << shape.tokens
+              << ",\"pattern\":" << int(shape.pattern) << ",\"graph\":" << shape.graph
+              << ",\"worst_fp64_bound_ratio\":" << worst << ",\"bitwise_baseline\":true}\n";
+    return actual;
+}
+
+std::uint64_t number(std::string_view text) {
+    std::uint64_t result = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), result);
+    oracle::require(parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size(),
+                    "expected an unsigned decimal integer");
+    return result;
+}
+
+int extent(std::string_view text) {
+    const auto result = number(text);
+    oracle::require(result > 0 && result <= std::numeric_limits<int>::max(), "invalid matrix extent");
+    return static_cast<int>(result);
+}
+
+std::vector<std::byte> read_original(const std::filesystem::path& path, std::uint64_t offset,
+                                     QType format, Shape shape) {
+    oracle::require(shape.columns % 256 == 0, "original K must be a multiple of 256");
+    const auto bytes = std::uint64_t(shape.rows) * (shape.columns / 256) *
+                       gguf_block_shape(format).bytes;
+    const auto size = std::filesystem::file_size(path);
+    oracle::require(bytes > 0 && bytes <= 64 * 1024 * 1024 && offset <= size && bytes <= size - offset &&
+                        offset <= std::uint64_t(std::numeric_limits<std::streamoff>::max()),
+                    "original source extent is outside the file or exceeds 64 MiB");
+    oracle::require(std::uint64_t(shape.columns) * shape.tokens * 2 <= 64 * 1024 * 1024 &&
+                        std::uint64_t(shape.rows) * shape.tokens * 4 <= 64 * 1024 * 1024,
+                    "test activation/output extent exceeds 64 MiB");
+    std::ifstream source(path, std::ios::binary);
+    oracle::require(bool(source), "cannot open explicit original source read-only");
+    source.seekg(static_cast<std::streamoff>(offset));
+    std::vector<std::byte> encoded(static_cast<std::size_t>(bytes));
+    oracle::require(bool(source.read(reinterpret_cast<char*>(encoded.data()), std::streamsize(bytes))),
+                    "cannot read exact original source extent");
+    return encoded;
+}
+
+}
+
+int main(int argc, char** argv) {
+    try {
+        bool measure = false;
+        bool original = false;
+        int device = 0;
+        QType original_format = QType::GGUF_IQ2_XS;
+        Shape original_shape{1, 256, 1, Pattern::Random, true};
+        std::filesystem::path original_path;
+        std::filesystem::path dump_path;
+        std::uint64_t original_offset = 0;
+        for (int argument = 1; argument < argc; ++argument) {
+            const std::string_view option(argv[argument]);
+            if (option == "--benchmark") { measure = true; }
+            else if (option == "--device") {
+                oracle::require(argument + 1 < argc, "--device requires an ordinal");
+                const auto ordinal = number(argv[++argument]);
+                oracle::require(ordinal <= std::numeric_limits<int>::max(), "invalid device ordinal");
+                device = static_cast<int>(ordinal);
+            } else if (option == "--dump") {
+                oracle::require(argument + 1 < argc, "--dump requires a path");
+                dump_path = argv[++argument];
+            } else if (option == "--original") {
+                oracle::require(!original && argument + 6 < argc,
+                                "--original FORMAT FILE BYTE_OFFSET N K T");
+                original = true;
+                const std::string_view format(argv[++argument]);
+                oracle::require(format == "IQ2_XS" || format == "IQ3_XXS", "unsupported original format");
+                original_format = format == "IQ2_XS" ? QType::GGUF_IQ2_XS : QType::GGUF_IQ3_XXS;
+                original_path = argv[++argument];
+                original_offset = number(argv[++argument]);
+                original_shape.rows = extent(argv[++argument]);
+                original_shape.columns = extent(argv[++argument]);
+                original_shape.tokens = extent(argv[++argument]);
+            } else { throw std::invalid_argument("unknown option"); }
+        }
+        for (const auto format : {QType::BF16, QType::GGUF_IQ2_XXS, QType::GGUF_MXFP4}) {
+            Weight unsupported;
+            unsupported.qtype = format;
+            Tensor absent;
+            oracle::require(!ops::detail::try_gguf_projection_fp32(absent, unsupported, absent, nullptr),
+                            "unsupported format was not declined without tensor inspection");
+        }
+        if (cuda_unavailable()) {
+            std::cout << "SKIP: CUDA device unavailable; candidate NOT qualified\n";
+            return 77;
+        }
+        cuda_check(cudaSetDevice(device), "select explicit device");
+        cudaDeviceProp properties{};
+        cuda_check(cudaGetDeviceProperties(&properties, device), "query test hardware");
+        int runtime = 0;
+        cuda_check(cudaRuntimeGetVersion(&runtime), "query CUDA runtime");
+        std::cout << std::setprecision(10) << "device=" << device << " name=" << properties.name
+                  << " sm=" << properties.major << properties.minor << " runtime=" << runtime << '\n';
+        std::vector<float> dump;
+        const auto retain = [&](const std::vector<float>& result) {
+            if (!dump_path.empty()) { dump.insert(dump.end(), result.begin(), result.end()); }
+        };
+        if (original) {
+            oracle::require(dump_path.empty() ||
+                                std::filesystem::weakly_canonical(dump_path) !=
+                                    std::filesystem::weakly_canonical(original_path),
+                            "dump must not overwrite the original source");
+            const auto encoded = read_original(original_path, original_offset, original_format,
+                                               original_shape);
+            retain(run_case(original_format, original_shape, encoded, true, measure));
+        } else {
+            const std::array shapes = {
+                Shape{1, 256, 1}, Shape{3, 512, 2}, Shape{4, 768, 3},
+                Shape{5, 768, 17, Pattern::Random, true}, Shape{31, 1280, 3},
+                Shape{17, 2304, 2, Pattern::Cancellation}, Shape{7, 5120, 1},
+                Shape{3, 16384, 1}, Shape{512, 256, 1, Pattern::Sweep},
+                Shape{2, 256, 256, Pattern::Basis}, Shape{5, 512, 2, Pattern::Zero},
+                Shape{5, 768, 2, Pattern::Underflow, true},
+                Shape{2304, 5120, 1}, Shape{5120, 2304, 1}, Shape{262145, 256, 1}};
+            for (const auto format : {QType::GGUF_IQ2_XS, QType::GGUF_IQ3_XXS}) {
+                for (const auto shape : shapes) {
+                    retain(run_case(format, shape, blocks(format, shape), false,
+                                    measure && shape.pattern == Pattern::Random && shape.rows < 262145));
+                }
+            }
+        }
+        if (!dump_path.empty()) {
+            oracle::require(!std::filesystem::exists(dump_path), "dump destination must be a new file");
+            std::ofstream destination(dump_path, std::ios::binary);
+            oracle::require(bool(destination.write(reinterpret_cast<const char*>(dump.data()),
+                                                    std::streamsize(dump.size() * sizeof(float)))),
+                            "cannot write explicit output dump");
+        }
+        std::cout << "PASS: FP64, original-byte preservation, baseline/public bits, column seams, guards\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << '\n';
+        return 1;
+    }
+}
