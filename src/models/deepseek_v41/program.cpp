@@ -726,6 +726,17 @@ struct SegmentExecution {
     }
 
     struct PromptFrame {
+        explicit PromptFrame(DeviceContext& context) : owner(context) {}
+
+        ~PromptFrame() {
+            int previous = -1;
+            (void)cudaGetDevice(&previous);
+            owner.bind_to_current_thread_noexcept();
+            columns = DeviceBuffer{};
+            if (previous >= 0 && previous != owner.device) { (void)cudaSetDevice(previous); }
+        }
+
+        DeviceContext& owner;
         DeviceBuffer columns;
         std::vector<std::vector<std::uint64_t>> hashes;
         std::uint32_t begin, count;
@@ -733,7 +744,7 @@ struct SegmentExecution {
 
     std::unique_ptr<PromptFrame> prepare_prompt(std::span<const std::int32_t> tokens) {
         device.bind_to_current_thread();
-        auto frame = std::make_unique<PromptFrame>();
+        auto frame = std::make_unique<PromptFrame>(device);
         if (residency) { residency->cancel_prefetch(); }
         frame->begin   = next;
         frame->count   = static_cast<std::uint32_t>(tokens.size());
@@ -1206,7 +1217,7 @@ struct Program::Impl {
             (source.residency && source.residency->device_resident(layer, id))) {
             return false;
         }
-        const DeviceGuard restore(source.device.device);
+        const DeviceGuard restore(target.device.device);
         target.device.bind_to_current_thread();
         target.workspace.reset();
         auto activation_input = target.alloc(DType::BF16, c.hidden_size);
@@ -1455,8 +1466,21 @@ ProgramState Program::save_state() const {
     state->model           = &impl_->model;
     state->capacity        = impl_->capacity;
     state->position        = impl_->next;
-    std::uint64_t estimate = 0;
+    std::uint64_t estimate = sizeof(ProgramState::Impl) + 65536;
+    state->payload_bytes   = estimate;
+    state->segments.reserve(impl_->segments.size());
     for (const auto& segment : impl_->segments) {
+        const auto metadata_bytes =
+            sizeof(ProgramState::Impl::Segment) + 65536 +
+            segment->layers.size() * sizeof(std::array<std::vector<std::byte>, 5>) +
+            segment->hashes.size() * sizeof(std::uint64_t) +
+            segment->route_prediction.size() * sizeof(std::vector<std::int32_t>);
+        estimate += metadata_bytes;
+        state->payload_bytes += metadata_bytes;
+        for (const auto& prediction : segment->route_prediction) {
+            estimate += prediction.size() * sizeof(std::int32_t);
+            state->payload_bytes += prediction.size() * sizeof(std::int32_t);
+        }
         estimate += segment->carry.bytes + segment->metadata.bytes;
         for (std::uint32_t layer = 0; layer < segment->layers.size(); ++layer) {
             const auto& buffers = segment->layers[layer];
@@ -1471,7 +1495,10 @@ ProgramState Program::save_state() const {
         }
     }
     const auto available = available_host_memory_bytes();
-    const auto reserve   = impl_->options.experts.host_reserve_bytes;
+    auto reserve         = impl_->options.experts.host_reserve_bytes;
+    for (const auto& options : impl_->options.segment_experts) {
+        reserve = std::max(reserve, options.host_reserve_bytes);
+    }
     if (available < reserve || estimate > available - reserve) {
         throw std::runtime_error("DeepSeek snapshot: host reserve would be consumed");
     }
@@ -1487,6 +1514,7 @@ ProgramState Program::save_state() const {
         const DeviceGuard guard(segment->device.device);
         segment->device.synchronize();
         auto& saved = state->segments.emplace_back();
+        saved.layers.reserve(segment->layers.size());
         download(segment->carry, saved.carry, segment->carry.bytes);
         download(segment->metadata, saved.metadata, segment->metadata.bytes);
         saved.history      = segment->history;

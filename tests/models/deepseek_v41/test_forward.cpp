@@ -78,6 +78,8 @@ int main(int argc, char** argv) {
         std::ofstream trace_output, logits_output;
         bool quiet_layers = false, prefix_replay = false;
         ProgramOptions execution_options;
+        std::vector<std::uint64_t> segment_upload_bytes;
+        std::vector<double> segment_upload_seconds;
         std::filesystem::path expert_state_path;
         const bool replay_enabled = argc >= 5 && std::string_view(argv[4]) == "--replay";
         if (replay_enabled && audit_enabled) {
@@ -145,6 +147,26 @@ int main(int argc, char** argv) {
                     .001 * std::stod(std::string(
                                argument.substr(std::string_view("--trickle-ms=").size())));
             }
+            if (argument.starts_with("--segment-trickle-mib=")) {
+                std::stringstream list(std::string(
+                    argument.substr(std::string_view("--segment-trickle-mib=").size())));
+                std::string value;
+                while (std::getline(list, value, ',')) {
+                    segment_upload_bytes.push_back(bytes_option(value));
+                }
+            }
+            if (argument.starts_with("--segment-trickle-ms=")) {
+                std::stringstream list(
+                    std::string(argument.substr(std::string_view("--segment-trickle-ms=").size())));
+                std::string value;
+                while (std::getline(list, value, ',')) {
+                    const auto milliseconds = std::stod(value);
+                    if (!std::isfinite(milliseconds) || milliseconds < 0) {
+                        throw std::invalid_argument("invalid segment upload time budget");
+                    }
+                    segment_upload_seconds.push_back(.001 * milliseconds);
+                }
+            }
             if (argument.starts_with("--prefill-scratch-mib=")) {
                 execution_options.prefill_scratch_bytes = bytes_option(
                     argument.substr(std::string_view("--prefill-scratch-mib=").size()));
@@ -192,6 +214,22 @@ int main(int argc, char** argv) {
                 trace_output.write("DS41TRC1", 8);
                 trace_output.write(reinterpret_cast<const char*>(dimensions.data()),
                                    sizeof(dimensions));
+            }
+        }
+        if ((!segment_upload_bytes.empty() && segment_upload_bytes.size() != devices.size()) ||
+            (!segment_upload_seconds.empty() && segment_upload_seconds.size() != devices.size())) {
+            throw std::invalid_argument("segment upload budgets must match the device count");
+        }
+        if (!segment_upload_bytes.empty() || !segment_upload_seconds.empty()) {
+            execution_options.segment_experts.assign(devices.size(), execution_options.experts);
+            for (std::size_t index = 0; index < devices.size(); ++index) {
+                auto& options = execution_options.segment_experts[index];
+                if (!segment_upload_bytes.empty()) {
+                    options.promotion_bytes_per_round = segment_upload_bytes[index];
+                }
+                if (!segment_upload_seconds.empty()) {
+                    options.promotion_seconds_per_round = segment_upload_seconds[index];
+                }
             }
         }
         const auto emit = [&](std::uint32_t kind, std::uint32_t position, std::uint32_t layer,

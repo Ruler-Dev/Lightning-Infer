@@ -1328,6 +1328,27 @@ See phase4-canonical-cpu-timing-20261026-2339.log. Fast GPU candidates remain
 test-only. GPU CPU/upload identity, split/prefix/chunk identity, code-512 PPL
 and end-to-end profiles remain queued, not passed.
 
+### Prefix cache and first live CPU/upload gate, 23:51
+
+The bounded host PrefixStateCache reuses the common runtime PrefixIndex and
+retention ordering, with exact token verification even under forced hash
+collisions. Longest-prefix lookup leaves at least one prompt token to score.
+CPU tests include refusal without eviction, reuse/LRU ordering, copy failures,
+churn and a linear oracle. Ten host suites pass (0.90 s), with native link in
+phase4-prefix-native-build-20261026-2345.log. Review corrected the borrowed
+decode device guard and made transient frame cleanup device-aware; snapshot
+charges now include metadata/slack and honor all segment host reserves.
+
+Production Qwen exited without intervention before 23:44. The full guard then
+admitted live GPU tests. On GPU0, all six full-vocabulary logit records remain
+bit-identical for baseline, cached/upload-only and forced canonical CPU misses.
+The forced CPU run executes 1,440 experts with zero weight uploads: 37.281 s
+CPU compute, 1.003 s activation transfers and 29.933 s source read scopes,
+78.088 s total versus 114.819 s uncached reference and 98.576 s cached uploads.
+These are short-prompt correctness runs including cold reads/model setup, not
+a warm autoregressive decode benchmark. Logs: phase4-gpu-20261026-234527.
+Split, prefix restoration, new GPU kernels and code-512 remain in progress.
+
 Final source-gate refinement: if any segment uses residency/prefetch, every
 segment uses the same source service, including zero-resident-budget segments.
 This prevents legacy uncached demand reads from bypassing the shared admission

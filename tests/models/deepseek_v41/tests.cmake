@@ -10,6 +10,9 @@ else()
     -fno-fast-math -ffp-contract=off -frounding-math)
 endif()
 set_tests_properties(infernix_deepseek_v41_canonical_cpu_test PROPERTIES SKIP_RETURN_CODE 77)
+infernix_add_test(infernix_deepseek_v41_prefix_state_cache_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_state_cache.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/prefix_cache/block_hash.cpp")
 infernix_add_test(infernix_deepseek_v41_prefill_memory_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_memory.cpp")
 infernix_add_test(infernix_deepseek_v41_cpu_miss_policy_test
