@@ -1,3 +1,19 @@
+infernix_add_test(infernix_deepseek_v41_canonical_cpu_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/cpu/test_canonical_projection.cpp"
+  LIBRARIES infernix_deepseek_canonical_cpu)
+target_include_directories(infernix_deepseek_v41_canonical_cpu_test PRIVATE
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
+if(MSVC)
+  target_compile_options(infernix_deepseek_v41_canonical_cpu_test PRIVATE /fp:strict /GL-)
+else()
+  target_compile_options(infernix_deepseek_v41_canonical_cpu_test PRIVATE
+    -fno-fast-math -ffp-contract=off -frounding-math)
+endif()
+set_tests_properties(infernix_deepseek_v41_canonical_cpu_test PROPERTIES SKIP_RETURN_CODE 77)
+infernix_add_test(infernix_deepseek_v41_prefill_memory_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_memory.cpp")
+infernix_add_test(infernix_deepseek_v41_cpu_miss_policy_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cpu_miss_policy.cpp")
 infernix_add_test(infernix_deepseek_v41_prefill_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_plan.cpp")
 infernix_add_test(infernix_deepseek_v41_prefetch_test

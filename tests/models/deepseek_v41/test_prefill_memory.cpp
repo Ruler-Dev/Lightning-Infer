@@ -1,0 +1,412 @@
+#include "models/deepseek_v41/prefill_memory.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <vector>
+
+using namespace infernix::models::deepseek_v41;
+
+namespace {
+
+constexpr std::uint64_t maximum_bytes = (std::numeric_limits<std::uint64_t>::max)();
+constexpr std::uint64_t workspace_bytes = 16 * 1024 * 1024;
+
+void require(bool value, const char* message) {
+    if (!value) { throw std::runtime_error(message); }
+}
+
+template <typename Exception, typename Function>
+void rejects(Function&& function) {
+    bool rejected = false;
+    try {
+        function();
+    } catch (const Exception&) { rejected = true; }
+    require(rejected, "expected rejection");
+}
+
+PrefillMemoryGeometry release_geometry() {
+    return {5120, 4, 6, 2304, 512, 8, 131072};
+}
+
+std::array<PrefillMemoryDevice, 2> split_devices() {
+    return {{{0, 1, false, 8ULL * 1024 * 1024 * 1024, 0, 0, 0},
+             {1, 1, true, 8ULL * 1024 * 1024 * 1024, workspace_bytes, 0, 32 * 1024 * 1024}}};
+}
+
+std::uint64_t oracle_frame(const PrefillMemoryGeometry& geometry) {
+    const auto blocks = geometry.context_capacity / geometry.candidate_block_size +
+                        (geometry.context_capacity % geometry.candidate_block_size != 0);
+    const auto words = blocks / 32 + (blocks % 32 != 0);
+    const std::array<std::uint64_t, 4> buffers{
+        geometry.hidden_size * geometry.hc_mult * 4, geometry.hc_mult * 4,
+        geometry.index_topk * 4, words * 4};
+    std::uint64_t bytes = 0;
+    for (const auto buffer : buffers) { bytes += ((buffer + 255) / 256) * 256; }
+    return bytes;
+}
+
+std::uint64_t oracle_moe(const PrefillMemoryGeometry& geometry, std::uint32_t columns,
+                         bool routed) {
+    const std::uint64_t count = columns;
+    const std::array<std::uint64_t, 6> buffers{
+        count * geometry.hidden_size * 2, count * geometry.top_k_experts * 4,
+        count * geometry.top_k_experts * 4, count * geometry.hidden_size * 4,
+        routed ? count * geometry.hidden_size * 4 * geometry.top_k_experts : 0,
+        count * (geometry.hc_mult + geometry.hc_mult * geometry.hc_mult) * 4};
+    std::uint64_t bytes = 0;
+    for (const auto buffer : buffers) { bytes += buffer; }
+    return bytes;
+}
+
+std::vector<std::uint64_t> oracle_live_peaks(const PrefillMemoryGeometry& geometry,
+                                           std::span<const PrefillMemoryDevice> devices,
+                                           std::uint32_t columns) {
+    std::vector<std::size_t> owners;
+    std::size_t worker_segment = 0, worker_device = 0;
+    for (std::size_t index = 0; index < devices.size(); ++index) {
+        for (std::uint64_t segment = 0; segment < devices[index].segment_count; ++segment) {
+            if (devices[index].moe_worker) {
+                worker_segment = owners.size();
+                worker_device = index;
+            }
+            owners.push_back(index);
+        }
+    }
+    std::vector<std::uint64_t> retained(devices.size()), peaks(devices.size());
+    for (std::size_t segment = 0; segment < owners.size(); ++segment) {
+        const auto owner_device = owners[segment];
+        retained[owner_device] += oracle_frame(geometry) * columns;
+        auto live = retained;
+        for (std::size_t index = 0; index < devices.size(); ++index) {
+            live[index] += devices[index].unallocated_persistent_bytes;
+        }
+        live[owner_device] += oracle_moe(geometry, columns, segment == worker_segment);
+        if (segment != worker_segment) {
+            live[worker_device] += oracle_moe(geometry, columns, true) +
+                                   devices[worker_device].borrowed_shared_weights_bytes;
+        }
+        for (std::size_t index = 0; index < devices.size(); ++index) {
+            peaks[index] = (std::max)(peaks[index], live[index]);
+        }
+    }
+    return peaks;
+}
+
+void check_maximal(const PrefillMemoryPlan& plan, std::uint32_t remaining) {
+    if (!plan.chunk_columns) { return; }
+    bool next_fails = false;
+    for (const auto& device : plan.devices) {
+        require(device.planned_bytes <= device.budget_bytes, "selected chunk exceeds budget");
+        require(device.planned_bytes == device.fixed_bytes +
+                    device.bytes_per_column * plan.chunk_columns,
+                "planned byte report mismatch");
+        next_fails = next_fails || device.budget_bytes - device.planned_bytes <
+                                      device.bytes_per_column;
+    }
+    require(plan.chunk_columns == remaining || next_fails, "selected chunk is not maximal");
+}
+
+void test_geometry() {
+    auto geometry = release_geometry();
+    const auto terms = prefill_memory_terms(geometry);
+    require(terms.frame_bytes_per_column == 86272, "release carry geometry");
+    require(terms.owner_moe_bytes_per_column == 30848, "release owner MoE geometry");
+    require(terms.routed_moe_bytes_per_column == 153728, "release routed MoE geometry");
+    require(terms.tile_workspace_bytes == 6881280, "release fixed 128-column tile");
+    require(prefill_borrowed_shared_bytes({1, 256, 257}) == 1024, "shared alignment");
+    require(prefill_borrowed_shared_bytes({0, 0, 0}) == 0, "empty shared payload");
+    for (const auto capacity : {1ULL, 255ULL, 256ULL, 257ULL, 16384ULL, 16385ULL, 131072ULL}) {
+        geometry.context_capacity = capacity;
+        require(prefill_memory_terms(geometry).frame_bytes_per_column == oracle_frame(geometry),
+                "candidate mask rounding");
+    }
+    geometry.context_capacity = maximum_bytes;
+    geometry.candidate_block_size = maximum_bytes;
+    require(prefill_memory_terms(geometry).frame_bytes_per_column == 84480,
+            "overflow-safe candidate ceil at uint64 maximum");
+    geometry.candidate_block_size = 1;
+    require(prefill_memory_terms(geometry).frame_bytes_per_column > 84480,
+            "large candidate mask wrapped");
+}
+
+void test_budget_boundaries() {
+    const auto geometry = release_geometry();
+    auto devices = split_devices();
+    const auto unrestricted = plan_prefill_memory(geometry, devices, 50000);
+    require(unrestricted.chunk_columns > 17000, "unexpected fixed prompt cap");
+    require(unrestricted.devices[0].bytes_per_column == 117120, "owner retained frame");
+    require(unrestricted.devices[1].bytes_per_column == 240000, "worker retained frame");
+    require(unrestricted.devices[1].fixed_bytes == 32 * 1024 * 1024, "borrowed shared fixed");
+    const std::uint64_t reserve = 64 * 1024 * 1024;
+    for (const auto columns : {1U, 127U, 128U, 129U, 4096U, 17000U}) {
+        const auto fixed = devices[1].borrowed_shared_weights_bytes;
+        devices[1].free_bytes = reserve + fixed + 240000ULL * columns;
+        const auto exact = plan_prefill_memory(geometry, devices, 50000, {reserve, 0});
+        require(exact.chunk_columns == columns, "exact worker boundary");
+        check_maximal(exact, 50000);
+        --devices[1].free_bytes;
+        require(plan_prefill_memory(geometry, devices, 50000, {reserve, 0}).chunk_columns ==
+                    columns - 1,
+                "one byte below boundary");
+    }
+    devices = split_devices();
+    devices[0].unallocated_persistent_bytes = 1024;
+    devices[0].free_bytes = reserve + 1024 + 117120ULL * 4096;
+    auto plan = plan_prefill_memory(geometry, devices, 17000, {reserve, 0});
+    require(plan.chunk_columns == 4096, "minimum device capacity must win");
+    check_maximal(plan, 17000);
+    devices = split_devices();
+    const auto cap = devices[1].borrowed_shared_weights_bytes + 240000ULL * 4096;
+    plan = plan_prefill_memory(geometry, devices, 17000, {reserve, cap});
+    require(plan.chunk_columns == 4096, "explicit scratch cap");
+    require(plan.devices[1].budget_bytes == cap, "scratch cap report");
+    require(plan_prefill_memory(geometry, devices, 17, {reserve, cap}).chunk_columns == 17,
+            "remaining prompt bound");
+    require(plan_prefill_memory(geometry, devices, 17000, {0, 1}).chunk_columns == 0,
+            "one-byte explicit cap must not mean unlimited");
+    for (const auto free : std::array<std::uint64_t, 3>{0, reserve - 1, reserve}) {
+        devices[0].free_bytes = free;
+        require(plan_prefill_memory(geometry, devices, 17000, {reserve, 0}).chunk_columns == 0,
+                "headroom subtraction must saturate");
+    }
+    devices = split_devices();
+    devices[1].free_bytes = devices[1].borrowed_shared_weights_bytes;
+    require(plan_prefill_memory(geometry, devices, 1).chunk_columns == 0, "fixed-only budget");
+    devices[1].unallocated_persistent_bytes = devices[1].free_bytes + 1;
+    require(plan_prefill_memory(geometry, devices, 1).chunk_columns == 0,
+            "pending persistent allocation exceeds free budget");
+}
+
+void test_lifetimes_and_resident_arena() {
+    const auto geometry = release_geometry();
+    for (const auto worker_first : {false, true}) {
+        for (const auto worker_segments : {1ULL, 2ULL, 4ULL}) {
+            auto split = split_devices();
+            split[0].segment_count = 3;
+            split[1].segment_count = worker_segments;
+            split[0].free_bytes = split[1].free_bytes = 32ULL * 1024 * 1024 * 1024;
+            if (worker_first) { std::swap(split[0], split[1]); }
+            for (const auto columns : {1U, 127U, 128U, 129U, 4096U, 17000U}) {
+                const auto plan = plan_prefill_memory(geometry, split, columns);
+                require(plan.chunk_columns == columns, "lifetime test budget too small");
+                const auto live = oracle_live_peaks(geometry, split, columns);
+                for (std::size_t index = 0; index < split.size(); ++index) {
+                    require(plan.devices[index].planned_bytes >= live[index],
+                            "retained frames or simultaneous borrowed owner omitted");
+                }
+                check_maximal(plan, columns);
+            }
+        }
+    }
+    auto devices = split_devices();
+    devices[1].resident_worker_workspace_bytes = 6881280;
+    const auto exact_arena = plan_prefill_memory(geometry, devices, 17000);
+    devices[1].resident_worker_workspace_bytes = maximum_bytes;
+    const auto large_arena = plan_prefill_memory(geometry, devices, 17000);
+    require(exact_arena.chunk_columns == large_arena.chunk_columns &&
+                exact_arena.devices[1].planned_bytes == large_arena.devices[1].planned_bytes,
+            "resident arena charged twice or falsely credited as free memory");
+    devices[1].resident_worker_workspace_bytes = 6881279;
+    rejects<std::invalid_argument>([&] { plan_prefill_memory(geometry, devices, 1); });
+    const std::array<PrefillMemoryDevice, 1> single{
+        {{7, 1, true, 240000ULL * 17000, workspace_bytes, 0, 32 * 1024 * 1024}}};
+    const auto local = plan_prefill_memory(geometry, single, 17000);
+    require(local.chunk_columns == 17000 && local.devices[0].fixed_bytes == 0,
+            "single-segment worker must not pay borrowed shared weights");
+    const auto local_live = oracle_live_peaks(geometry, single, 17000);
+    require(local.devices[0].planned_bytes == local_live[0], "single-device payload oracle");
+    devices = split_devices();
+    devices[1].segment_count = 2;
+    const auto colocated = plan_prefill_memory(geometry, devices, 17000);
+    require(colocated.devices[1].peak_moe_bytes_per_column == 184576,
+            "colocated owner and borrowed MoE must coexist");
+}
+
+void test_monotonicity_and_exhaustive_capacity() {
+    const PrefillMemoryGeometry geometry{7, 3, 2, 5, 3, 3, 1000};
+    auto devices = split_devices();
+    devices[1].borrowed_shared_weights_bytes = 1024;
+    std::uint32_t previous_columns = 0;
+    for (std::uint64_t budget = 0; budget < 50000; budget += 113) {
+        devices[1].free_bytes = budget;
+        const auto plan = plan_prefill_memory(geometry, devices, 200);
+        require(plan.chunk_columns >= previous_columns, "more free memory reduced chunk");
+        previous_columns = plan.chunk_columns;
+        std::uint32_t expected = 0;
+        for (std::uint32_t columns = 1; columns <= 200; ++columns) {
+            const auto required = 1024 + oracle_frame(geometry) * columns +
+                                  oracle_moe(geometry, columns, true);
+            if (required <= budget) { expected = columns; }
+        }
+        require(plan.chunk_columns == expected, "exhaustive payload oracle capacity");
+        check_maximal(plan, 200);
+    }
+    devices = split_devices();
+    previous_columns = 200;
+    for (std::uint64_t reserve = 0; reserve < 100000; reserve += 137) {
+        devices[0].free_bytes = 100000;
+        const auto plan = plan_prefill_memory(geometry, devices, 200, {reserve, 0});
+        require(plan.chunk_columns <= previous_columns, "more headroom increased chunk");
+        previous_columns = plan.chunk_columns;
+    }
+    devices[1].borrowed_shared_weights_bytes = 1024;
+    devices[0].free_bytes = 1000000;
+    devices[1].free_bytes = 1000000;
+    previous_columns = 0;
+    for (std::uint64_t cap = 1; cap < 100000; cap += 251) {
+        const auto plan = plan_prefill_memory(geometry, devices, 200, {0, cap});
+        require(plan.chunk_columns >= previous_columns, "larger cap reduced chunk");
+        previous_columns = plan.chunk_columns;
+        check_maximal(plan, 200);
+    }
+    const auto release = release_geometry();
+    devices = split_devices();
+    const auto terms = prefill_memory_terms(release);
+    std::mt19937 random(170004096);
+    for (unsigned trial = 0; trial < 300; ++trial) {
+        devices[0].segment_count = 1 + random() % 4;
+        devices[1].segment_count = 1 + random() % 4;
+        devices[0].free_bytes = 1000000ULL + random();
+        devices[1].free_bytes = 1000000ULL + random();
+        const auto plan = plan_prefill_memory(release, devices, 17000);
+        check_maximal(plan, 17000);
+        require(plan.terms.tile_workspace_bytes == terms.tile_workspace_bytes,
+                "tile scratch must not scale with prompt columns");
+    }
+}
+
+void test_chunk_sequence() {
+    const auto geometry = release_geometry();
+    const auto devices = split_devices();
+    const auto cap = devices[1].borrowed_shared_weights_bytes + 240000ULL * 4096;
+    std::vector<unsigned> visits(17000);
+    std::vector<std::uint32_t> chunks;
+    const std::uint32_t begin = 77;
+    std::uint32_t position = begin;
+    while (position < begin + visits.size()) {
+        const auto remaining = static_cast<std::uint32_t>(begin + visits.size() - position);
+        const auto plan = plan_prefill_memory(geometry, devices, remaining, {0, cap});
+        require(plan.chunk_columns > 0 && plan.chunk_columns <= remaining,
+                "chunk sequence must make bounded progress");
+        check_maximal(plan, remaining);
+        chunks.push_back(plan.chunk_columns);
+        for (std::uint32_t column = 0; column < plan.chunk_columns; ++column) {
+            require(++visits[position - begin + column] == 1, "chunk overlap");
+        }
+        position += plan.chunk_columns;
+    }
+    require(position == begin + visits.size(), "chunk sequence overshot prompt");
+    require(std::all_of(visits.begin(), visits.end(), [](unsigned count) { return count == 1; }),
+            "chunk sequence coverage gap");
+    require(chunks == std::vector<std::uint32_t>{4096, 4096, 4096, 4096, 616},
+            "17K prompt / 4K budget sequence");
+}
+
+void test_rejections_and_overflow() {
+    const auto geometry = release_geometry();
+    auto devices = split_devices();
+    rejects<std::invalid_argument>([&] { plan_prefill_memory(geometry, {}, 1); });
+    rejects<std::invalid_argument>([&] { plan_prefill_memory(geometry, devices, 0); });
+    rejects<std::invalid_argument>([&] { plan_prefill_memory(geometry, devices, 131073); });
+    const std::array<std::uint64_t PrefillMemoryGeometry::*, 7> fields{
+        &PrefillMemoryGeometry::hidden_size, &PrefillMemoryGeometry::hc_mult,
+        &PrefillMemoryGeometry::top_k_experts, &PrefillMemoryGeometry::moe_intermediate_size,
+        &PrefillMemoryGeometry::index_topk, &PrefillMemoryGeometry::candidate_block_size,
+        &PrefillMemoryGeometry::context_capacity};
+    for (const auto field : fields) {
+        auto invalid = geometry;
+        invalid.*field = 0;
+        rejects<std::invalid_argument>([&] { prefill_memory_terms(invalid); });
+    }
+    for (std::size_t index = 0; index < 5; ++index) {
+        auto invalid = geometry;
+        invalid.*fields[index] = maximum_bytes;
+        rejects<std::overflow_error>([&] { prefill_memory_terms(invalid); });
+    }
+    auto overflowing = geometry;
+    overflowing.hidden_size = (maximum_bytes - 255) / 16;
+    rejects<std::overflow_error>([&] { prefill_memory_terms(overflowing); });
+    overflowing = geometry;
+    overflowing.hc_mult = 1ULL << 32;
+    rejects<std::overflow_error>([&] { prefill_memory_terms(overflowing); });
+    overflowing = geometry;
+    overflowing.moe_intermediate_size = maximum_bytes / 1280 + 1;
+    rejects<std::overflow_error>([&] { prefill_memory_terms(overflowing); });
+    devices[0].device = -1;
+    rejects<std::invalid_argument>([&] { plan_prefill_memory(geometry, devices, 1); });
+    devices = split_devices();
+    devices[0].device = 1;
+    rejects<std::invalid_argument>([&] { plan_prefill_memory(geometry, devices, 1); });
+    devices = split_devices();
+    devices[0].segment_count = 0;
+    rejects<std::invalid_argument>([&] { plan_prefill_memory(geometry, devices, 1); });
+    devices = split_devices();
+    devices[0].moe_worker = true;
+    rejects<std::invalid_argument>([&] { plan_prefill_memory(geometry, devices, 1); });
+    devices = split_devices();
+    devices[1].moe_worker = false;
+    devices[1].borrowed_shared_weights_bytes = 0;
+    rejects<std::invalid_argument>([&] { plan_prefill_memory(geometry, devices, 1); });
+    devices = split_devices();
+    devices[0].borrowed_shared_weights_bytes = 1;
+    rejects<std::invalid_argument>([&] { plan_prefill_memory(geometry, devices, 1); });
+    devices = split_devices();
+    devices[0].segment_count = maximum_bytes;
+    rejects<std::overflow_error>([&] { plan_prefill_memory(geometry, devices, 1); });
+    devices = split_devices();
+    devices[0].segment_count = maximum_bytes / 86272 + 1;
+    rejects<std::overflow_error>([&] { plan_prefill_memory(geometry, devices, 1); });
+    devices = split_devices();
+    devices[1].unallocated_persistent_bytes = maximum_bytes;
+    rejects<std::overflow_error>([&] { plan_prefill_memory(geometry, devices, 1); });
+    rejects<std::overflow_error>([&] { prefill_borrowed_shared_bytes({maximum_bytes, 0, 0}); });
+    rejects<std::overflow_error>([&] {
+        prefill_borrowed_shared_bytes({maximum_bytes / 2, maximum_bytes / 2, 0});
+    });
+    devices = split_devices();
+    devices[0].free_bytes = maximum_bytes;
+    devices[1].free_bytes = maximum_bytes;
+    check_maximal(plan_prefill_memory(geometry, devices, 17000), 17000);
+    devices[1].unallocated_persistent_bytes =
+        maximum_bytes - 240000 - devices[1].borrowed_shared_weights_bytes;
+    const auto one_at_limit = plan_prefill_memory(geometry, devices, 17000);
+    require(one_at_limit.chunk_columns == 1 &&
+                one_at_limit.devices[1].planned_bytes == maximum_bytes,
+            "largest byte budget must not overflow trial prompt multiplication");
+    --devices[1].free_bytes;
+    require(plan_prefill_memory(geometry, devices, 17000).chunk_columns == 0,
+            "near-maximum insufficient budget must not wrap");
+    devices = split_devices();
+    devices[0].free_bytes = maximum_bytes;
+    devices[1].free_bytes = maximum_bytes;
+    auto large_extent = geometry;
+    large_extent.context_capacity = (std::numeric_limits<std::uint32_t>::max)();
+    large_extent.candidate_block_size = maximum_bytes;
+    const auto bounded = plan_prefill_memory(
+        large_extent, devices, (std::numeric_limits<std::uint32_t>::max)());
+    require(bounded.chunk_columns ==
+                static_cast<std::uint32_t>((std::numeric_limits<std::int32_t>::max)()),
+            "chunk must fit Program signed tensor extent");
+}
+
+}
+
+int main() {
+    try {
+        test_geometry();
+        test_budget_boundaries();
+        test_lifetimes_and_resident_arena();
+        test_monotonicity_and_exhaustive_capacity();
+        test_chunk_sequence();
+        test_rejections_and_overflow();
+        std::puts("DeepSeek prefill memory: CPU planner checks passed");
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "DeepSeek prefill memory: %s\n", error.what());
+        return 1;
+    }
+}

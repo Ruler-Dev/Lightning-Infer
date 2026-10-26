@@ -251,8 +251,12 @@ struct ExpertResidency::Impl {
             const auto upload_seconds = elapsed(started);
             counters.upload_seconds += upload_seconds;
             counters.upload_bytes += sizes[selected];
-            if (destination) {
+            if (promotion_budget.admits(sizes[selected])) {
                 promotion_budget.complete(sizes[selected], upload_seconds);
+            } else {
+                ++counters.upload_budget_overrides;
+            }
+            if (destination) {
                 counters.promotion_bytes += sizes[selected];
                 counters.promotion_seconds += upload_seconds;
                 gpu_cache->publish(*destination);
@@ -332,6 +336,38 @@ void ExpertResidency::reset_stats() {
 std::array<Weight, 3> ExpertResidency::load(std::uint32_t layer, std::uint32_t expert) {
     impl_->device.bind_to_current_thread();
     return *impl_->load(layer, expert);
+}
+
+bool ExpertResidency::device_resident(std::uint32_t layer, std::uint32_t expert) const {
+    const auto lease = impl_->gpu_cache->acquire(impl_->key(layer, expert));
+    if (!lease) { return false; }
+    impl_->gpu_cache->release(*lease);
+    return true;
+}
+
+bool ExpertResidency::promotion_allowed(std::uint32_t layer, std::uint32_t expert) const {
+    return impl_->promotion_budget.admits(impl_->sizes.at(impl_->key(layer, expert)));
+}
+
+void ExpertResidency::on_host(std::uint32_t layer, std::uint32_t expert,
+                              const std::function<void(const std::array<Weight, 3>&)>& execute) {
+    if (!execute) { throw std::invalid_argument("DeepSeek CPU miss: missing executor"); }
+    const auto selected = impl_->key(layer, expert);
+    auto lease          = impl_->host_cache->load(selected);
+    try {
+        ++impl_->counters.requests;
+        auto* bytes = lease ? impl_->host_cache->bytes(*lease).data()
+                            : static_cast<std::byte*>(impl_->landing->data());
+        if (!lease) {
+            impl_->host_cache->read_into(selected,
+                                         {bytes, static_cast<std::size_t>(impl_->sizes[selected])});
+        }
+        execute(impl_->weights(impl_->storage.expert(layer, expert), bytes));
+    } catch (...) {
+        if (lease) { impl_->host_cache->release(*lease); }
+        throw;
+    }
+    if (lease) { impl_->host_cache->release(*lease); }
 }
 
 ExpertClassCache::SavedState ExpertResidency::saved_state() const {

@@ -7,6 +7,8 @@ target_sources(infernix_model_loading PRIVATE deepseek_v41/model.cpp)
 infernix_internal_includes(infernix_model_loading)
 target_link_libraries(infernix_model_loading PUBLIC infernix_artifact infernix_text infernix_ops)
 
+include(deepseek_v41/cpu/sources.cmake)
+
 add_library(infernix_model_runtime STATIC)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/engram.cpp)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/compressor.cpp)
@@ -14,8 +16,10 @@ target_sources(infernix_model_runtime PRIVATE deepseek_v41/expert.cpp)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/expert_class_cache.cpp)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/expert_residency.cpp)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/expert_prefetch.cpp)
+target_sources(infernix_model_runtime PRIVATE deepseek_v41/cpu_miss_policy.cpp)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/program.cpp)
 infernix_internal_includes(infernix_model_runtime)
+target_link_libraries(infernix_model_runtime PRIVATE infernix_deepseek_canonical_cpu)
 target_link_libraries(infernix_model_runtime
   PUBLIC infernix_model_loading infernix_ops infernix_runtime_support
   PRIVATE infernix_media_decode infernix_jinja infernix_grammar infernix_xgrammar)

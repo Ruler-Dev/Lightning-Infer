@@ -1292,6 +1292,42 @@ GPU paths, Engine/server registration, prefix caching, graph integration, final
 CPU miss policy, adaptive borrowed pools and final PRO trickle remain pending.
 Production Qwen binaries/configuration and model bytes are untouched; no push.
 
+## 2026-10-26: phase 4 CPU service and unified memory checkpoint
+
+CPU/build gate only; GPU qualification is blocked by production Qwen PID 31504.
+The canonical AVX2 expert path covers the actual IQ1_M/IQ2_XXS/IQ2_XS routed
+records and follows the native 64-lane separate-multiply/add reduction, BF16
+rounding, clamped portable SiLU and down projection. A bounded persistent pool
+uses at most six workers. The former 32-lane FMA qualification kernel remains
+separate. CPU/upload decisions expose configurable PCIe bandwidth, measured CPU
+throughput, CPU load, byte/time admission, forced test modes and profile counters.
+Initial bandwidths are PC-specific estimates (PRO 3.1 GB/s, 5080 28 GB/s), not
+a PCIe benchmark. The implementation computes CPU misses synchronously; it does
+not yet overlap independent CPU/GPU experts or provide idle background trickle.
+
+All device caches use the full layer key space with one adaptive class pool and
+one byte budget per device. Borrowed prefill uses that same 5080 pool; retained
+foreign experts can serve decode through Qwen BulkHandoff without reuploading
+their weights. Warm state merges rankings/counts conservatively by maximum,
+not by summing duplicate device histories. Every weight upload is accounted in
+the byte/time ledger; forced-upload/prefill overrides are explicit counters.
+
+Layer-walk chunk size is derived from current free VRAM, persistent allocations,
+worker/owner live-buffer formulas, borrowed shared weights, headroom and an
+optional scratch cap. There is no fixed 4K/8K limit. ProgramState captures all
+segments, compressed rows, sliding windows, compressor tails, HC carry, Engram
+history and route prediction state, for prefix restoration without recomputation.
+
+Build/native link and three new CPU suites pass in
+phase4-cpu-service-build-20261026-2336.log (0.72 s total). Synthetic original-byte
+full-shape expert K=5120/M=2304/T=1, six BelowNormal CPU workers, one measured
+repeat: IQ1_M 13.42 ms, IQ2_XXS 22.25 ms, IQ2_XS 23.02 ms. One-worker values
+are 74.02/127.66/129.95 ms; output checksums agree across worker counts. These
+are CPU microbenchmarks under active Qwen, not original-model or decode timings.
+See phase4-canonical-cpu-timing-20261026-2339.log. Fast GPU candidates remain
+test-only. GPU CPU/upload identity, split/prefix/chunk identity, code-512 PPL
+and end-to-end profiles remain queued, not passed.
+
 Final source-gate refinement: if any segment uses residency/prefetch, every
 segment uses the same source service, including zero-resident-budget segments.
 This prevents legacy uncached demand reads from bypassing the shared admission

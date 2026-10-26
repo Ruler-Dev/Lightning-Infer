@@ -8,7 +8,10 @@
 #include "models/deepseek_v41/engram.h"
 #include "models/deepseek_v41/engram_rows.h"
 #include "models/deepseek_v41/expert.h"
+#include "models/deepseek_v41/expert_state.h"
+#include "models/deepseek_v41/cpu/canonical_expert.h"
 #include "models/deepseek_v41/prefill_plan.h"
+#include "models/deepseek_v41/prefill_memory.h"
 #include "infernix/ops/block_float_round.h"
 #include "infernix/ops/cast.h"
 #include "infernix/ops/embedding.h"
@@ -61,6 +64,7 @@ void add_expert_stats(ExpertCacheStats& target, const ExpertCacheStats& source) 
     target.prefetch_wait_seconds += source.prefetch_wait_seconds;
     target.promotion_bytes += source.promotion_bytes;
     target.promotion_skipped += source.promotion_skipped;
+    target.upload_budget_overrides += source.upload_budget_overrides;
     target.promotion_seconds += source.promotion_seconds;
 }
 
@@ -112,6 +116,26 @@ std::size_t workspace_capacity(const Model& model, DeviceContext& device, std::u
 
 } // namespace
 
+struct ProgramState::Impl {
+    struct Segment {
+        std::vector<std::byte> carry, metadata;
+        std::vector<std::array<std::vector<std::byte>, 5>> layers;
+        EngramHasher::History history;
+        std::vector<std::uint64_t> hashes;
+        std::vector<std::vector<std::int32_t>> predictions;
+        bool has_previous = false;
+    };
+
+    const Model* model     = nullptr;
+    std::uint32_t capacity = 0, position = 0;
+    std::uint64_t payload_bytes = 0;
+    std::vector<Segment> segments;
+};
+
+std::uint32_t ProgramState::position() const noexcept { return impl_ ? impl_->position : 0; }
+
+std::uint64_t ProgramState::bytes() const noexcept { return impl_ ? impl_->payload_bytes : 0; }
+
 struct SegmentExecution {
     using Trace = Program::Trace;
     using Audit = Program::Audit;
@@ -141,6 +165,9 @@ struct SegmentExecution {
     ProgramOptions options;
     ProgramStats counters;
     std::unique_ptr<ExpertResidency> residency;
+    std::unique_ptr<CpuMissPolicy> cpu_policy;
+    CpuLoadMeter cpu_load_meter;
+    std::function<bool(std::uint32_t, std::uint32_t, const Tensor&, Tensor&)> remote_expert;
     std::vector<LayerState> layers;
     DeviceArena workspace;
     DeviceBuffer metadata{64}, frequency_window, frequency_compressed, expert_device, engram_device;
@@ -232,13 +259,25 @@ struct SegmentExecution {
             }
         }
         if (source_service) {
-            const auto& segment = ownership;
-            residency =
-                std::make_unique<ExpertResidency>(model.storage(), segment.begin, segment.end,
-                                                  c.num_experts, device, options.experts);
+            residency = std::make_unique<ExpertResidency>(model.storage(), 0, c.num_hidden_layers,
+                                                          c.num_experts, device, options.experts);
         } else {
             expert_device = DeviceBuffer(largest + 512);
             expert_host.resize(largest);
+        }
+        if (options.cpu_miss.mode != CpuMissMode::disabled) {
+            if (!cpu::canonical_projection_avx2_available()) {
+                throw std::runtime_error("DeepSeek CPU miss: canonical AVX2 is unavailable");
+            }
+            auto costs = options.cpu_miss;
+            if (costs.pcie_bytes_per_second == 0) {
+                costs.pcie_bytes_per_second =
+                    std::string_view(device.props.name).find("PRO") != std::string_view::npos
+                        ? 3.1e9
+                        : 28e9;
+            }
+            cpu_policy = std::make_unique<CpuMissPolicy>(costs);
+            sample_system_cpu_load(cpu_load_meter);
         }
         reset();
     }
@@ -594,6 +633,54 @@ struct SegmentExecution {
         return ExpertBlock(weights[0], weights[1], weights[2], c.swiglu_limit);
     }
 
+    bool execute_cpu_expert(std::uint32_t layer, std::uint32_t id, const Tensor& input,
+                            Tensor& output) {
+        if (!cpu_policy || !residency) { return false; }
+        const auto stored = model.storage().expert(layer, id);
+        const auto work = std::uint64_t(3) * c.hidden_size * c.moe_intermediate_size * input.ne[1];
+        const auto choice =
+            cpu_policy->choose(stored.bytes(), work, residency->device_resident(layer, id),
+                               residency->promotion_allowed(layer, id), counters.observed_cpu_load);
+        counters.predicted_cpu_seconds += choice.cpu_seconds;
+        counters.predicted_upload_seconds += choice.upload_seconds;
+        if (!choice.cpu) {
+            ++counters.gpu_expert_choices;
+            return false;
+        }
+        ++counters.cpu_misses;
+        counters.cpu_budget_misses += choice.budget_limited;
+        counters.cpu_calibrations += choice.calibration;
+        std::vector<std::uint16_t> host_input(input.numel());
+        std::vector<float> host_output(output.numel());
+        auto transfer_started = std::chrono::steady_clock::now();
+        device.synchronize();
+        CUDA_CHECK(
+            cudaMemcpy(host_input.data(), input.data, input.bytes(), cudaMemcpyDeviceToHost));
+        counters.cpu_transfer_seconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - transfer_started)
+                .count();
+        residency->on_host(layer, id, [&](const std::array<Weight, 3>& weights) {
+            const auto started = std::chrono::steady_clock::now();
+            cpu::canonical_expert_avx2(weights[0], weights[1], weights[2], host_input, host_output,
+                                       static_cast<std::size_t>(input.ne[1]), c.swiglu_limit,
+                                       options.cpu_miss.workers);
+            const auto seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+            counters.cpu_miss_seconds += seconds;
+            cpu_policy->observe(work, std::max(seconds, 1e-9));
+            counters.calibrated_cpu_gflops = cpu_policy->cpu_gflops();
+        });
+        transfer_started = std::chrono::steady_clock::now();
+        CUDA_CHECK(cudaMemcpyAsync(output.data, host_output.data(), output.bytes(),
+                                   cudaMemcpyHostToDevice, stream()));
+        device.synchronize();
+        counters.cpu_transfer_seconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - transfer_started)
+                .count();
+        counters.cpu_transfer_bytes += input.bytes() + output.bytes();
+        return true;
+    }
+
     void ffn(std::uint32_t layer, Tensor& residual, const Tensor& previous,
              const Coefficients& coefficients, const std::string& prefix) {
         auto scope        = workspace.scope();
@@ -622,9 +709,14 @@ struct SegmentExecution {
             if (chosen[route] < 0 || chosen[route] >= static_cast<int>(c.num_experts)) {
                 throw std::runtime_error("DeepSeek: routing selected invalid expert");
             }
-            const auto block = expert(layer, chosen[route]);
-            timed(counters.routed_compute_seconds,
-                  [&] { block.execute(input, gate_up, activation, routed, stream()); });
+            const auto id     = static_cast<std::uint32_t>(chosen[route]);
+            const bool remote = options.cpu_miss.mode != CpuMissMode::cpu && remote_expert &&
+                                remote_expert(layer, id, input, routed);
+            if (!remote && !execute_cpu_expert(layer, id, input, routed)) {
+                const auto block = expert(layer, id);
+                timed(counters.routed_compute_seconds,
+                      [&] { block.execute(input, gate_up, activation, routed, stream()); });
+            }
             const auto scale = matrix(static_cast<float*>(weights.data) + route, DType::FP32, 1);
             ops::manifold_hc_post(routed, scale, one, 1, result, stream());
         }
@@ -933,7 +1025,7 @@ struct Program::Impl {
     std::vector<std::unique_ptr<SegmentExecution>> segments;
     std::vector<std::unique_ptr<HandoffChannel>> handoffs;
     std::map<std::pair<std::size_t, std::size_t>, std::unique_ptr<BulkHandoff>> bulk_links;
-    std::map<std::size_t, std::unique_ptr<ExpertResidency>> borrowed_experts;
+
     double handoff_seconds      = 0;
     std::uint64_t handoff_bytes = 0;
 
@@ -942,7 +1034,9 @@ struct Program::Impl {
         : model(source), c(source.config()), capacity(context), options(execution_options) {
         if (devices.size() != model.segments().size() || devices.empty() ||
             (!options.segment_experts.empty() &&
-             options.segment_experts.size() != devices.size())) {
+             options.segment_experts.size() != devices.size()) ||
+            (!options.segment_cpu_miss.empty() &&
+             options.segment_cpu_miss.size() != devices.size())) {
             throw std::invalid_argument(
                 "DeepSeek Program: one context and cache budget per segment required");
         }
@@ -986,6 +1080,11 @@ struct Program::Impl {
             }
         }
         const bool source_service =
+            options.cpu_miss.mode != CpuMissMode::disabled ||
+            std::any_of(
+                options.segment_cpu_miss.begin(), options.segment_cpu_miss.end(),
+                [](const CpuMissOptions& cpu) { return cpu.mode != CpuMissMode::disabled; }) ||
+            (options.layer_walk_prefill && devices.size() > 1) ||
             std::any_of(budgets.begin(), budgets.end(), [](const ExpertCacheOptions& budget) {
                 return budget.device_bytes || budget.host_bytes || budget.host_auto ||
                        budget.prefetch;
@@ -997,6 +1096,9 @@ struct Program::Impl {
             }
             auto per_segment    = options;
             per_segment.experts = budgets[index];
+            if (!options.segment_cpu_miss.empty()) {
+                per_segment.cpu_miss = options.segment_cpu_miss[index];
+            }
             segments.push_back(std::make_unique<SegmentExecution>(
                 model, *devices[index], model.segments()[index], static_cast<std::uint32_t>(index),
                 context, trace, audit, per_segment, source_service));
@@ -1005,6 +1107,27 @@ struct Program::Impl {
                 handoffs.push_back(std::make_unique<HandoffChannel>(devices[index - 1]->device,
                                                                     devices[index]->device,
                                                                     segments[index]->carry.bytes));
+            }
+        }
+        std::size_t worker = segments.size() - 1;
+        if (options.prefill_moe_device >= 0) {
+            const auto found =
+                std::find_if(segments.begin(), segments.end(), [&](const auto& segment) {
+                    return segment->device.device == options.prefill_moe_device;
+                });
+            if (found == segments.end()) {
+                throw std::invalid_argument("DeepSeek: MoE worker must own a segment");
+            }
+            worker = static_cast<std::size_t>(found - segments.begin());
+        }
+        if (options.reuse_borrowed_decode) {
+            for (std::size_t owner = 0; owner < segments.size(); ++owner) {
+                if (owner == worker) { continue; }
+                segments[owner]->remote_expert = [this, owner,
+                                                  worker](std::uint32_t layer, std::uint32_t expert,
+                                                          const Tensor& input, Tensor& output) {
+                    return decode_borrowed_expert(owner, worker, layer, expert, input, output);
+                };
             }
         }
     }
@@ -1075,6 +1198,33 @@ struct Program::Impl {
         }
     }
 
+    bool decode_borrowed_expert(std::size_t owner, std::size_t worker, std::uint32_t layer,
+                                std::uint32_t id, const Tensor& input, Tensor& output) {
+        auto& source = *segments[owner];
+        auto& target = *segments[worker];
+        if (!target.residency || !target.residency->device_resident(layer, id) ||
+            (source.residency && source.residency->device_resident(layer, id))) {
+            return false;
+        }
+        const DeviceGuard restore(source.device.device);
+        target.device.bind_to_current_thread();
+        target.workspace.reset();
+        auto activation_input = target.alloc(DType::BF16, c.hidden_size);
+        auto gates            = target.alloc(DType::FP32, 2 * c.moe_intermediate_size);
+        auto activated        = target.alloc(DType::BF16, c.moe_intermediate_size);
+        auto result           = target.alloc(DType::FP32, c.hidden_size);
+        transfer(owner, worker, input.data, activation_input.data, input.bytes());
+        const std::array<std::int32_t, 1> used{static_cast<std::int32_t>(id)};
+        target.residency->touch(layer, used);
+        const auto block = target.expert(layer, id);
+        target.timed(target.counters.routed_compute_seconds, [&] {
+            block.execute(activation_input, gates, activated, result, target.stream());
+        });
+        transfer(worker, owner, result.data, output.data, output.bytes());
+        ++source.counters.borrowed_decode_hits;
+        return true;
+    }
+
     void prompt_moe(std::size_t owner, std::size_t worker, std::uint32_t layer,
                     SegmentExecution::PromptMoe& work) {
         const auto prefix = "text/layers/" + std::to_string(layer) + "/moe/";
@@ -1088,13 +1238,8 @@ struct Program::Impl {
         }
         const DeviceGuard worker_guard(executor.device.device);
         executor.device.bind_to_current_thread();
-        auto found = borrowed_experts.find(worker);
-        if (found == borrowed_experts.end()) {
-            found = borrowed_experts
-                        .emplace(worker, std::make_unique<ExpertResidency>(
-                                             model.storage(), 0, c.num_hidden_layers, c.num_experts,
-                                             executor.device, ExpertCacheOptions{}))
-                        .first;
+        if (!executor.residency) {
+            throw std::logic_error("DeepSeek prefill: unified expert pool is unavailable");
         }
         SegmentExecution::PromptMoe borrowed(c, work.columns);
         borrowed.chosen = work.chosen;
@@ -1114,7 +1259,7 @@ struct Program::Impl {
             weight.qdata = destination;
             offset += (weight.payload_bytes + 255) / 256 * 256;
         }
-        executor.execute_prompt_experts(layer, borrowed, shared, found->second.get());
+        executor.execute_prompt_experts(layer, borrowed, shared, executor.residency.get());
         transfer(worker, owner, borrowed.result.p, work.result.p, work.result.bytes);
         executor.device.synchronize();
         {
@@ -1174,6 +1319,9 @@ struct Program::Impl {
         for (std::size_t index = 0; index < segments.size(); ++index) {
             auto& segment = *segments[index];
             if (segment.residency) { segment.residency->begin_round(); }
+            if (segment.cpu_policy) {
+                segment.counters.observed_cpu_load = sample_system_cpu_load(segment.cpu_load_meter);
+            }
             segment.begin_token(id);
             if (index) {
                 auto& sender = *segments[index - 1];
@@ -1239,10 +1387,188 @@ std::vector<float> Program::prefill(std::span<const std::int32_t> tokens) {
     if (impl_->poisoned) {
         throw std::logic_error("DeepSeek: reset required after failed execution");
     }
-    if (impl_->options.layer_walk_prefill) { return impl_->prefill(tokens); }
+    if (impl_->options.layer_walk_prefill) {
+        std::size_t worker = impl_->segments.size() - 1;
+        if (impl_->options.prefill_moe_device >= 0) {
+            for (std::size_t index = 0; index < impl_->segments.size(); ++index) {
+                if (impl_->segments[index]->device.device == impl_->options.prefill_moe_device) {
+                    worker = index;
+                }
+            }
+        }
+        const auto& config = impl_->c;
+        const PrefillMemoryGeometry geometry{config.hidden_size,   config.hc_mult,
+                                             config.top_k_experts, config.moe_intermediate_size,
+                                             config.index_topk,    config.candidate_block_size,
+                                             impl_->capacity};
+        std::uint64_t shared_bytes = 0;
+        for (std::size_t index = 0; index < impl_->segments.size(); ++index) {
+            if (index == worker) { continue; }
+            const auto range = impl_->segments[index]->ownership;
+            for (auto layer = range.begin; layer < range.end; ++layer) {
+                const auto prefix = "text/layers/" + std::to_string(layer) + "/moe/";
+                shared_bytes      = std::max(
+                    shared_bytes, prefill_borrowed_shared_bytes(
+                                      {impl_->model.weight(prefix + "shared_gate").payload_bytes,
+                                       impl_->model.weight(prefix + "shared_up").payload_bytes,
+                                       impl_->model.weight(prefix + "shared_down").payload_bytes}));
+            }
+        }
+        std::vector<float> result;
+        for (std::size_t begin = 0; begin < tokens.size();) {
+            std::vector<PrefillMemoryDevice> devices;
+            for (std::size_t index = 0; index < impl_->segments.size(); ++index) {
+                auto& segment = *impl_->segments[index];
+                segment.device.bind_to_current_thread();
+                segment.device.synchronize();
+                const bool is_worker = index == worker;
+                devices.push_back({segment.device.device, 1, is_worker, segment.device.free_bytes(),
+                                   segment.workspace.capacity(), 0, is_worker ? shared_bytes : 0});
+                if (segment.residency) { segment.residency->begin_round(); }
+            }
+            const auto plan = plan_prefill_memory(
+                geometry, devices, static_cast<std::uint32_t>(tokens.size() - begin),
+                {impl_->options.prefill_headroom_bytes, impl_->options.prefill_scratch_bytes});
+            if (!plan.chunk_columns) {
+                throw std::runtime_error("DeepSeek prefill: scratch budget cannot fit one column");
+            }
+            result = impl_->prefill(tokens.subspan(begin, plan.chunk_columns));
+            for (auto& segment : impl_->segments) {
+                ++segment->counters.prefill_chunks;
+                segment->counters.maximum_prefill_chunk = std::max<std::uint64_t>(
+                    segment->counters.maximum_prefill_chunk, plan.chunk_columns);
+            }
+            begin += plan.chunk_columns;
+        }
+        return result;
+    }
     std::vector<float> result;
     for (const auto token : tokens) { result = step(token); }
     return result;
+}
+
+ProgramState Program::save_state() const {
+    if (impl_->poisoned || !impl_->next) {
+        throw std::logic_error("DeepSeek snapshot: a settled nonempty prefix is required");
+    }
+    auto state             = std::make_shared<ProgramState::Impl>();
+    state->model           = &impl_->model;
+    state->capacity        = impl_->capacity;
+    state->position        = impl_->next;
+    std::uint64_t estimate = 0;
+    for (const auto& segment : impl_->segments) {
+        estimate += segment->carry.bytes + segment->metadata.bytes;
+        for (std::uint32_t layer = 0; layer < segment->layers.size(); ++layer) {
+            const auto& buffers = segment->layers[layer];
+            const auto ratio    = impl_->c.compress_ratios[layer];
+            const auto rows     = ratio ? impl_->next / ratio : 0;
+            estimate +=
+                buffers.window.bytes + buffers.tail_values.bytes + buffers.tail_logits.bytes;
+            estimate += std::min<std::uint64_t>(buffers.latents.bytes,
+                                                std::uint64_t(rows) * impl_->c.head_dim * 2);
+            estimate += std::min<std::uint64_t>(buffers.keys.bytes,
+                                                std::uint64_t(rows) * impl_->c.index_head_dim * 2);
+        }
+    }
+    const auto available = available_host_memory_bytes();
+    const auto reserve   = impl_->options.experts.host_reserve_bytes;
+    if (available < reserve || estimate > available - reserve) {
+        throw std::runtime_error("DeepSeek snapshot: host reserve would be consumed");
+    }
+    const auto download = [&](const DeviceBuffer& source, std::vector<std::byte>& target,
+                              std::size_t bytes) {
+        target.resize(bytes);
+        if (bytes) {
+            CUDA_CHECK(cudaMemcpy(target.data(), source.p, bytes, cudaMemcpyDeviceToHost));
+        }
+        state->payload_bytes += bytes;
+    };
+    for (const auto& segment : impl_->segments) {
+        const DeviceGuard guard(segment->device.device);
+        segment->device.synchronize();
+        auto& saved = state->segments.emplace_back();
+        download(segment->carry, saved.carry, segment->carry.bytes);
+        download(segment->metadata, saved.metadata, segment->metadata.bytes);
+        saved.history      = segment->history;
+        saved.hashes       = segment->hashes;
+        saved.predictions  = segment->route_prediction;
+        saved.has_previous = segment->has_previous;
+        for (std::uint32_t layer = 0; layer < segment->layers.size(); ++layer) {
+            const auto& buffers = segment->layers[layer];
+            auto& output        = saved.layers.emplace_back();
+            const auto ratio    = impl_->c.compress_ratios[layer];
+            const auto rows     = ratio ? impl_->next / ratio : 0;
+            download(buffers.window, output[0], buffers.window.bytes);
+            download(buffers.latents, output[1],
+                     std::min<std::uint64_t>(buffers.latents.bytes,
+                                             std::uint64_t(rows) * impl_->c.head_dim * 2));
+            download(buffers.keys, output[2],
+                     std::min<std::uint64_t>(buffers.keys.bytes,
+                                             std::uint64_t(rows) * impl_->c.index_head_dim * 2));
+            download(buffers.tail_values, output[3], buffers.tail_values.bytes);
+            download(buffers.tail_logits, output[4], buffers.tail_logits.bytes);
+        }
+    }
+    return ProgramState(std::move(state));
+}
+
+void Program::restore_state(const ProgramState& state) {
+    const auto* saved = state.impl_.get();
+    if (!saved || saved->model != &impl_->model || saved->capacity != impl_->capacity ||
+        saved->segments.size() != impl_->segments.size() || !saved->position ||
+        saved->position > impl_->capacity) {
+        throw std::invalid_argument("DeepSeek snapshot: incompatible model/segments/context");
+    }
+    impl_->poisoned = true;
+    for (std::size_t index = 0; index < impl_->segments.size(); ++index) {
+        auto& segment      = *impl_->segments[index];
+        const auto& source = saved->segments[index];
+        const DeviceGuard guard(segment.device.device);
+        segment.device.synchronize();
+        if (segment.residency) { segment.residency->cancel_prefetch(); }
+        const auto upload = [&](DeviceBuffer& target, const std::vector<std::byte>& bytes) {
+            if (bytes.size() > target.bytes) {
+                throw std::invalid_argument("DeepSeek snapshot: incompatible buffer extent");
+            }
+            if (target.bytes) {
+                CUDA_CHECK(cudaMemsetAsync(target.p, 0, target.bytes, segment.stream()));
+            }
+            if (!bytes.empty()) {
+                CUDA_CHECK(cudaMemcpyAsync(target.p, bytes.data(), bytes.size(),
+                                           cudaMemcpyHostToDevice, segment.stream()));
+            }
+        };
+        upload(segment.carry, source.carry);
+        upload(segment.metadata, source.metadata);
+        for (std::size_t layer = 0; layer < segment.layers.size(); ++layer) {
+            auto& buffers     = segment.layers[layer];
+            const auto& input = source.layers.at(layer);
+            upload(buffers.window, input[0]);
+            upload(buffers.latents, input[1]);
+            upload(buffers.keys, input[2]);
+            upload(buffers.tail_values, input[3]);
+            upload(buffers.tail_logits, input[4]);
+        }
+        segment.device.synchronize();
+        segment.workspace.reset();
+        segment.history          = source.history;
+        segment.hashes           = source.hashes;
+        segment.route_prediction = source.predictions;
+        segment.has_previous     = source.has_previous;
+        segment.next             = saved->position;
+        segment.poisoned         = false;
+    }
+    impl_->next     = saved->position;
+    impl_->poisoned = false;
+}
+
+std::vector<float> Program::current_logits() {
+    if (impl_->poisoned || !impl_->next) {
+        throw std::logic_error("DeepSeek readout: no settled token");
+    }
+    auto& segment = *impl_->segments.back();
+    segment.workspace.reset();
+    return segment.logits();
 }
 
 std::uint32_t Program::position() const noexcept { return impl_->next; }
@@ -1251,9 +1577,6 @@ std::uint64_t Program::expert_read_bytes() const noexcept {
     std::uint64_t bytes = 0;
     for (const auto& segment : impl_->segments) {
         bytes += segment->residency ? segment->residency->stats().read_bytes : segment->read_bytes;
-    }
-    for (const auto& [device, cache] : impl_->borrowed_experts) {
-        bytes += cache->stats().read_bytes;
     }
     return bytes;
 }
@@ -1269,9 +1592,6 @@ std::vector<ProgramStats> Program::segment_stats() const {
         }
         result.push_back(counters);
     }
-    for (const auto& [segment, cache] : impl_->borrowed_experts) {
-        add_expert_stats(result.at(segment).experts, cache->stats());
-    }
     return result;
 }
 
@@ -1284,6 +1604,21 @@ ProgramStats Program::stats() const {
         result.shared_expert_seconds += counters.shared_expert_seconds;
         result.routed_compute_seconds += counters.routed_compute_seconds;
         result.trace_seconds += counters.trace_seconds;
+        result.cpu_misses += counters.cpu_misses;
+        result.cpu_budget_misses += counters.cpu_budget_misses;
+        result.cpu_calibrations += counters.cpu_calibrations;
+        result.cpu_transfer_bytes += counters.cpu_transfer_bytes;
+        result.gpu_expert_choices += counters.gpu_expert_choices;
+        result.borrowed_decode_hits += counters.borrowed_decode_hits;
+        result.cpu_miss_seconds += counters.cpu_miss_seconds;
+        result.cpu_transfer_seconds += counters.cpu_transfer_seconds;
+        result.predicted_cpu_seconds += counters.predicted_cpu_seconds;
+        result.predicted_upload_seconds += counters.predicted_upload_seconds;
+        result.observed_cpu_load = std::max(result.observed_cpu_load, counters.observed_cpu_load);
+        result.calibrated_cpu_gflops += counters.calibrated_cpu_gflops;
+        result.prefill_chunks = std::max(result.prefill_chunks, counters.prefill_chunks);
+        result.maximum_prefill_chunk =
+            std::max(result.maximum_prefill_chunk, counters.maximum_prefill_chunk);
         add_expert_stats(result.experts, counters.experts);
     }
     return result;
@@ -1291,14 +1626,11 @@ ProgramStats Program::stats() const {
 
 ExpertClassCache::SavedState Program::expert_state() const {
     std::vector<ExpertClassCache::SavedState> states;
-    std::vector<qwen4_exp::LayerRange> ranges;
     for (const auto& segment : impl_->segments) {
         if (!segment->residency) { throw std::logic_error("DeepSeek: expert cache is disabled"); }
         states.push_back(segment->residency->saved_state());
-        ranges.push_back({segment->ownership.begin, segment->ownership.end});
     }
-    return qwen4_exp::expert_cache::merge_saved_states(states, ranges, impl_->c.num_hidden_layers,
-                                                       impl_->c.num_experts);
+    return merge_expert_device_states(states, impl_->c.num_hidden_layers, impl_->c.num_experts);
 }
 
 std::uint32_t Program::warm_start_experts(const ExpertClassCache::SavedState& state,
@@ -1310,9 +1642,18 @@ std::uint32_t Program::warm_start_experts(const ExpertClassCache::SavedState& st
         if (!segment->residency) { throw std::logic_error("DeepSeek: expert cache is disabled"); }
     }
     std::uint32_t loaded = 0;
-    for (const auto& segment : impl_->segments) {
-        const auto local = qwen4_exp::expert_cache::split_saved_state(
-            state, segment->ownership.begin, segment->ownership.end, impl_->c.num_experts);
+    for (std::size_t index = 0; index < impl_->segments.size(); ++index) {
+        const auto& segment      = impl_->segments[index];
+        auto local               = state;
+        const auto worker_device = impl_->options.prefill_moe_device < 0
+                                       ? impl_->segments.back()->device.device
+                                       : impl_->options.prefill_moe_device;
+        if (segment->device.device != worker_device) {
+            std::erase_if(local.ranked, [&](std::uint32_t key) {
+                const auto layer = key / impl_->c.num_experts;
+                return layer < segment->ownership.begin || layer >= segment->ownership.end;
+            });
+        }
         loaded += segment->residency->warm_start(local, count_cap, max_keys - loaded);
     }
     return loaded;

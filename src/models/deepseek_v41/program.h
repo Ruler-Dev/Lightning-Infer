@@ -2,6 +2,7 @@
 
 #include "models/deepseek_v41/model.h"
 #include "models/deepseek_v41/expert_residency.h"
+#include "models/deepseek_v41/cpu_miss_policy.h"
 
 #include <functional>
 #include <memory>
@@ -23,10 +24,15 @@ struct SublayerTrace {
 
 struct ProgramOptions {
     ExpertCacheOptions experts;
-    bool profile            = false;
-    bool layer_walk_prefill = false;
-    int prefill_moe_device  = -1;
-    bool check_layer_finite = true;
+    CpuMissOptions cpu_miss;
+    std::vector<CpuMissOptions> segment_cpu_miss;
+    std::uint64_t prefill_scratch_bytes  = 0;
+    std::uint64_t prefill_headroom_bytes = 1ULL << 30;
+    bool profile                         = false;
+    bool layer_walk_prefill              = false;
+    int prefill_moe_device               = -1;
+    bool check_layer_finite              = true;
+    bool reuse_borrowed_decode           = true;
     std::vector<ExpertCacheOptions> segment_experts;
 };
 
@@ -35,6 +41,27 @@ struct ProgramStats {
     double attention_seconds = 0, shared_expert_seconds = 0, routed_compute_seconds = 0;
     double trace_seconds = 0, handoff_seconds = 0;
     std::uint64_t handoff_bytes = 0;
+    std::uint64_t cpu_misses = 0, cpu_budget_misses = 0, cpu_calibrations = 0;
+    std::uint64_t cpu_transfer_bytes = 0, gpu_expert_choices = 0, borrowed_decode_hits = 0;
+    double cpu_miss_seconds = 0, cpu_transfer_seconds = 0;
+    double predicted_cpu_seconds = 0, predicted_upload_seconds = 0;
+    double observed_cpu_load = 0, calibrated_cpu_gflops = 0;
+    std::uint64_t prefill_chunks = 0, maximum_prefill_chunk = 0;
+};
+
+class ProgramState {
+public:
+    ProgramState() = default;
+    std::uint32_t position() const noexcept;
+    std::uint64_t bytes() const noexcept;
+
+    explicit operator bool() const noexcept { return bool(impl_); }
+private:
+    struct Impl;
+    std::shared_ptr<const Impl> impl_;
+
+    explicit ProgramState(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
+    friend class Program;
 };
 
 class Program {
@@ -49,6 +76,9 @@ public:
     Program(const Program&)            = delete;
     Program& operator=(const Program&) = delete;
     void reset();
+    ProgramState save_state() const;
+    void restore_state(const ProgramState& state);
+    std::vector<float> current_logits();
     std::vector<float> step(std::int32_t token);
     std::vector<float> prefill(std::span<const std::int32_t> tokens);
     std::uint32_t position() const noexcept;

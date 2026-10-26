@@ -1,0 +1,199 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <span>
+#include <stdexcept>
+#include <vector>
+
+namespace infernix::models::deepseek_v41 {
+
+struct PrefillMemoryGeometry {
+    std::uint64_t hidden_size = 0, hc_mult = 0, top_k_experts = 0;
+    std::uint64_t moe_intermediate_size = 0, index_topk = 0;
+    std::uint64_t candidate_block_size = 0, context_capacity = 0;
+};
+
+struct PrefillMemoryDevice {
+    int device = -1;
+    std::uint64_t segment_count = 0;
+    bool moe_worker = false;
+    std::uint64_t free_bytes = 0;
+    std::uint64_t resident_worker_workspace_bytes = 0;
+    std::uint64_t unallocated_persistent_bytes = 0;
+    std::uint64_t borrowed_shared_weights_bytes = 0;
+};
+
+struct PrefillMemoryOptions {
+    std::uint64_t reserve_headroom_bytes = 0;
+    std::uint64_t prefill_scratch_bytes = 0;
+};
+
+struct PrefillMemoryTerms {
+    std::uint64_t frame_bytes_per_column = 0;
+    std::uint64_t owner_moe_bytes_per_column = 0;
+    std::uint64_t routed_moe_bytes_per_column = 0;
+    std::uint64_t tile_workspace_bytes = 0;
+};
+
+struct PrefillDeviceMemoryPlan {
+    int device = -1;
+    std::uint64_t budget_bytes = 0;
+    std::uint64_t fixed_bytes = 0;
+    std::uint64_t retained_frames_bytes_per_column = 0;
+    std::uint64_t peak_moe_bytes_per_column = 0;
+    std::uint64_t bytes_per_column = 0;
+    std::uint64_t required_tile_workspace_bytes = 0;
+    std::uint64_t column_capacity = 0;
+    std::uint64_t planned_bytes = 0;
+};
+
+struct PrefillMemoryPlan {
+    std::uint32_t chunk_columns = 0;
+    PrefillMemoryTerms terms;
+    std::vector<PrefillDeviceMemoryPlan> devices;
+};
+
+namespace prefill_memory_detail {
+
+inline std::uint64_t add(std::uint64_t left, std::uint64_t right) {
+    if (right > (std::numeric_limits<std::uint64_t>::max)() - left) {
+        throw std::overflow_error("DeepSeek prefill memory: byte sum overflow");
+    }
+    return left + right;
+}
+
+inline std::uint64_t multiply(std::uint64_t left, std::uint64_t right) {
+    if (left && right > (std::numeric_limits<std::uint64_t>::max)() / left) {
+        throw std::overflow_error("DeepSeek prefill memory: byte product overflow");
+    }
+    return left * right;
+}
+
+inline std::uint64_t ceil_divide(std::uint64_t value, std::uint64_t divisor) {
+    return value / divisor + (value % divisor != 0);
+}
+
+inline std::uint64_t aligned(std::uint64_t bytes) {
+    return add(bytes, (256 - bytes % 256) % 256);
+}
+
+}
+
+inline std::uint64_t
+prefill_borrowed_shared_bytes(const std::array<std::uint64_t, 3>& payload_bytes) {
+    std::uint64_t bytes = 0;
+    for (const auto payload : payload_bytes) {
+        bytes = prefill_memory_detail::add(bytes, prefill_memory_detail::aligned(payload));
+    }
+    return bytes;
+}
+
+inline PrefillMemoryTerms prefill_memory_terms(const PrefillMemoryGeometry& geometry) {
+    using namespace prefill_memory_detail;
+    if (!geometry.hidden_size || !geometry.hc_mult || !geometry.top_k_experts ||
+        !geometry.moe_intermediate_size || !geometry.index_topk ||
+        !geometry.candidate_block_size || !geometry.context_capacity) {
+        throw std::invalid_argument("DeepSeek prefill memory: zero geometry");
+    }
+    PrefillMemoryTerms terms;
+    const auto residual = aligned(multiply(multiply(geometry.hc_mult, geometry.hidden_size), 4));
+    const auto previous = aligned(multiply(geometry.hc_mult, 4));
+    const auto topk = aligned(multiply(geometry.index_topk, 4));
+    const auto blocks = ceil_divide(geometry.context_capacity, geometry.candidate_block_size);
+    const auto candidates = aligned(multiply(ceil_divide(blocks, 32), 4));
+    terms.frame_bytes_per_column = add(add(residual, previous), add(topk, candidates));
+    const auto coefficients = multiply(
+        add(geometry.hc_mult, multiply(geometry.hc_mult, geometry.hc_mult)), 4);
+    terms.owner_moe_bytes_per_column =
+        add(add(multiply(geometry.hidden_size, 6), multiply(geometry.top_k_experts, 8)),
+            coefficients);
+    terms.routed_moe_bytes_per_column =
+        add(terms.owner_moe_bytes_per_column,
+            multiply(multiply(geometry.hidden_size, geometry.top_k_experts), 4));
+    terms.tile_workspace_bytes =
+        multiply(add(multiply(geometry.hidden_size, 6),
+                     multiply(geometry.moe_intermediate_size, 10)),
+                 128);
+    return terms;
+}
+
+inline PrefillMemoryPlan plan_prefill_memory(const PrefillMemoryGeometry& geometry,
+                                            std::span<const PrefillMemoryDevice> devices,
+                                            std::uint32_t remaining_columns,
+                                            PrefillMemoryOptions options = {}) {
+    using namespace prefill_memory_detail;
+    PrefillMemoryPlan result;
+    result.terms = prefill_memory_terms(geometry);
+    if (devices.empty() || !remaining_columns || remaining_columns > geometry.context_capacity) {
+        throw std::invalid_argument("DeepSeek prefill memory: invalid prompt extent or layout");
+    }
+    std::uint64_t segments = 0;
+    std::size_t workers = 0;
+    for (std::size_t index = 0; index < devices.size(); ++index) {
+        const auto& device = devices[index];
+        if (device.device < 0 || !device.segment_count ||
+            (!device.moe_worker && device.borrowed_shared_weights_bytes)) {
+            throw std::invalid_argument("DeepSeek prefill memory: invalid device role");
+        }
+        for (std::size_t earlier = 0; earlier < index; ++earlier) {
+            if (devices[earlier].device == device.device) {
+                throw std::invalid_argument("DeepSeek prefill memory: duplicate device");
+            }
+        }
+        segments = add(segments, device.segment_count);
+        workers += device.moe_worker;
+    }
+    if (workers != 1) {
+        throw std::invalid_argument("DeepSeek prefill memory: exactly one MoE worker required");
+    }
+    result.chunk_columns = (std::min)(remaining_columns,
+        static_cast<std::uint32_t>((std::numeric_limits<std::int32_t>::max)()));
+    result.devices.reserve(devices.size());
+    for (const auto& device : devices) {
+        PrefillDeviceMemoryPlan plan;
+        plan.device = device.device;
+        plan.budget_bytes = device.free_bytes > options.reserve_headroom_bytes
+                                ? device.free_bytes - options.reserve_headroom_bytes
+                                : 0;
+        if (options.prefill_scratch_bytes) {
+            plan.budget_bytes = (std::min)(plan.budget_bytes, options.prefill_scratch_bytes);
+        }
+        plan.fixed_bytes = device.unallocated_persistent_bytes;
+        plan.retained_frames_bytes_per_column =
+            multiply(result.terms.frame_bytes_per_column, device.segment_count);
+        plan.peak_moe_bytes_per_column = result.terms.owner_moe_bytes_per_column;
+        if (device.moe_worker) {
+            plan.required_tile_workspace_bytes = result.terms.tile_workspace_bytes;
+            if (device.resident_worker_workspace_bytes < plan.required_tile_workspace_bytes) {
+                throw std::invalid_argument("DeepSeek prefill memory: resident tile arena too small");
+            }
+            plan.peak_moe_bytes_per_column = result.terms.routed_moe_bytes_per_column;
+            if (segments > 1) {
+                plan.fixed_bytes = add(plan.fixed_bytes, device.borrowed_shared_weights_bytes);
+                if (device.segment_count > 1) {
+                    plan.peak_moe_bytes_per_column =
+                        add(plan.peak_moe_bytes_per_column, result.terms.owner_moe_bytes_per_column);
+                }
+            }
+        }
+        plan.bytes_per_column =
+            add(plan.retained_frames_bytes_per_column, plan.peak_moe_bytes_per_column);
+        plan.column_capacity = plan.budget_bytes > plan.fixed_bytes
+                                   ? (plan.budget_bytes - plan.fixed_bytes) / plan.bytes_per_column
+                                   : 0;
+        result.chunk_columns = static_cast<std::uint32_t>(
+            (std::min)(std::uint64_t(result.chunk_columns), plan.column_capacity));
+        result.devices.push_back(plan);
+    }
+    for (auto& plan : result.devices) {
+        plan.planned_bytes = add(plan.fixed_bytes, multiply(plan.bytes_per_column,
+                                                          result.chunk_columns));
+    }
+    return result;
+}
+
+}

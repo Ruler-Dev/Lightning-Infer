@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
                 return std::string_view(argument) == "--audit-boundaries";
             });
         std::ofstream trace_output, logits_output;
-        bool quiet_layers = false;
+        bool quiet_layers = false, prefix_replay = false;
         ProgramOptions execution_options;
         std::filesystem::path expert_state_path;
         const bool replay_enabled = argc >= 5 && std::string_view(argv[4]) == "--replay";
@@ -104,6 +104,58 @@ int main(int argc, char** argv) {
             if (argument == "--expert-prefetch") { execution_options.experts.prefetch = true; }
             if (argument.starts_with("--prefill-moe-device=")) {
                 execution_options.prefill_moe_device = std::stoi(std::string(argument.substr(21)));
+            }
+            if (argument.starts_with("--cpu-miss=")) {
+                const auto mode = argument.substr(std::string_view("--cpu-miss=").size());
+                if (mode == "off") {
+                    execution_options.cpu_miss.mode = CpuMissMode::disabled;
+                } else if (mode == "auto") {
+                    execution_options.cpu_miss.mode = CpuMissMode::automatic;
+                } else if (mode == "cpu") {
+                    execution_options.cpu_miss.mode = CpuMissMode::cpu;
+                } else if (mode == "upload") {
+                    execution_options.cpu_miss.mode = CpuMissMode::upload;
+                } else {
+                    throw std::invalid_argument("invalid CPU miss mode");
+                }
+            }
+            if (argument.starts_with("--cpu-workers=")) {
+                execution_options.cpu_miss.workers = static_cast<std::uint32_t>(std::stoul(
+                    std::string(argument.substr(std::string_view("--cpu-workers=").size()))));
+            }
+            if (argument.starts_with("--cpu-gflops=")) {
+                execution_options.cpu_miss.cpu_gflops = std::stod(
+                    std::string(argument.substr(std::string_view("--cpu-gflops=").size())));
+            }
+            if (argument.starts_with("--cpu-load=")) {
+                execution_options.cpu_miss.cpu_load =
+                    std::stod(std::string(argument.substr(std::string_view("--cpu-load=").size())));
+            }
+            if (argument.starts_with("--pcie-gbps=")) {
+                execution_options.cpu_miss.pcie_bytes_per_second =
+                    1e9 * std::stod(std::string(
+                              argument.substr(std::string_view("--pcie-gbps=").size())));
+            }
+            if (argument.starts_with("--trickle-mib=")) {
+                execution_options.experts.promotion_bytes_per_round =
+                    bytes_option(argument.substr(std::string_view("--trickle-mib=").size()));
+            }
+            if (argument.starts_with("--trickle-ms=")) {
+                execution_options.experts.promotion_seconds_per_round =
+                    .001 * std::stod(std::string(
+                               argument.substr(std::string_view("--trickle-ms=").size())));
+            }
+            if (argument.starts_with("--prefill-scratch-mib=")) {
+                execution_options.prefill_scratch_bytes = bytes_option(
+                    argument.substr(std::string_view("--prefill-scratch-mib=").size()));
+            }
+            if (argument.starts_with("--prefill-headroom-mib=")) {
+                execution_options.prefill_headroom_bytes = bytes_option(
+                    argument.substr(std::string_view("--prefill-headroom-mib=").size()));
+            }
+            if (argument == "--prefix-replay") { prefix_replay = true; }
+            if (argument == "--no-borrowed-decode") {
+                execution_options.reuse_borrowed_decode = false;
             }
             if (argument == "--profile") { execution_options.profile = true; }
             if (argument == "--quiet-layers") { quiet_layers = true; }
@@ -283,6 +335,7 @@ int main(int argc, char** argv) {
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - prompt_started)
                         .count());
         const auto prompt_logits = logits;
+        const auto prefix_state  = prefix_replay ? program.save_state() : ProgramState{};
         const auto tokenizer     = artifact::Json::parse(model.tokenizer());
         std::map<int, std::string> spellings;
         for (const auto& [spelling, id] : tokenizer.at("model").at("vocab").items()) {
@@ -312,6 +365,27 @@ int main(int argc, char** argv) {
             logits = forward(order[0]);
         }
         std::printf("greedy_ids=%s\n", artifact::Json(greedy_ids).dump().c_str());
+        if (prefix_replay) {
+            const auto next_token = greedy_ids.front();
+            program.restore_state(prefix_state);
+            const auto restored = program.current_logits();
+            if (restored.size() != prompt_logits.size() ||
+                std::memcmp(restored.data(), prompt_logits.data(), restored.size() * 4) != 0) {
+                throw std::runtime_error("prefix restore readout differs");
+            }
+            const auto continuation = program.step(next_token);
+            program.reset();
+            program.restore_state(prefix_state);
+            const auto repeated = program.step(next_token);
+            if (continuation.size() != repeated.size() ||
+                std::memcmp(continuation.data(), repeated.data(), repeated.size() * 4) != 0) {
+                throw std::runtime_error("prefix restore continuation differs");
+            }
+            std::printf("prefix_restore=BIT_IDENTICAL frontier=%u bytes=%llu segments=%zu\n",
+                        prefix_state.position(),
+                        static_cast<unsigned long long>(prefix_state.bytes()),
+                        model.segments().size());
+        }
         if (audit_enabled) { oracle.report(); }
         if (replay_enabled) {
             program.reset();
@@ -347,11 +421,26 @@ int main(int argc, char** argv) {
             std::printf(
                 "profile_host_wall_seconds attention=%.6f shared_experts=%.6f routed_compute=%.6f "
                 "source=%.6f upload=%.6f expert_wait=%.6f layer_trace=%.6f "
-                "handoff=%.6f handoff_bytes=%llu cpu_miss=not_implemented\n",
+                "handoff=%.6f handoff_bytes=%llu\n",
                 profile.attention_seconds, profile.shared_expert_seconds,
                 profile.routed_compute_seconds, cache.source_seconds, cache.upload_seconds,
                 cache.wait_seconds, profile.trace_seconds, profile.handoff_seconds,
                 static_cast<unsigned long long>(profile.handoff_bytes));
+            std::printf(
+                "cpu_miss_profile count=%llu budget=%llu calibrations=%llu compute=%.6f "
+                "transfer=%.6f transfer_bytes=%llu predicted_cpu=%.6f predicted_upload=%.6f "
+                "borrowed_decode_hits=%llu upload_budget_overrides=%llu prefill_chunks=%llu "
+                "max_chunk=%llu\n",
+                static_cast<unsigned long long>(profile.cpu_misses),
+                static_cast<unsigned long long>(profile.cpu_budget_misses),
+                static_cast<unsigned long long>(profile.cpu_calibrations), profile.cpu_miss_seconds,
+                profile.cpu_transfer_seconds,
+                static_cast<unsigned long long>(profile.cpu_transfer_bytes),
+                profile.predicted_cpu_seconds, profile.predicted_upload_seconds,
+                static_cast<unsigned long long>(profile.borrowed_decode_hits),
+                static_cast<unsigned long long>(cache.upload_budget_overrides),
+                static_cast<unsigned long long>(profile.prefill_chunks),
+                static_cast<unsigned long long>(profile.maximum_prefill_chunk));
             const auto segments = program.segment_stats();
             for (std::size_t index = 0; index < segments.size(); ++index) {
                 const auto& current = segments[index];
@@ -369,6 +458,12 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(current.experts.prefetch_waits),
                     static_cast<unsigned long long>(current.experts.promotion_bytes),
                     static_cast<unsigned long long>(current.experts.promotion_skipped));
+                std::printf("segment_cpu index=%zu count=%llu compute=%.6f transfer=%.6f "
+                            "load=%.6f calibrated_gflops=%.6f borrowed_hits=%llu\n",
+                            index, static_cast<unsigned long long>(current.cpu_misses),
+                            current.cpu_miss_seconds, current.cpu_transfer_seconds,
+                            current.observed_cpu_load, current.calibrated_cpu_gflops,
+                            static_cast<unsigned long long>(current.borrowed_decode_hits));
             }
         }
         if (!expert_state_path.empty()) {

@@ -6,6 +6,7 @@
 #include "models/deepseek_v41/gguf_storage.h"
 
 #include <array>
+#include <functional>
 #include <memory>
 
 namespace infernix::models::deepseek_v41 {
@@ -29,6 +30,7 @@ struct ExpertCacheStats {
     std::uint64_t prefetch_reads = 0, prefetch_waits = 0, prefetch_errors = 0;
     std::uint64_t prefetch_queued = 0, prefetch_loading = 0;
     std::uint64_t promotion_bytes = 0, promotion_skipped = 0;
+    std::uint64_t upload_budget_overrides = 0;
     double prefetch_wait_seconds = 0, promotion_seconds = 0;
     double source_seconds = 0, upload_seconds = 0, wait_seconds = 0;
 };
@@ -48,6 +50,10 @@ public:
     void begin_round();
     void reset_stats();
     std::array<Weight, 3> load(std::uint32_t layer, std::uint32_t expert);
+    bool device_resident(std::uint32_t layer, std::uint32_t expert) const;
+    bool promotion_allowed(std::uint32_t layer, std::uint32_t expert) const;
+    void on_host(std::uint32_t layer, std::uint32_t expert,
+                 const std::function<void(const std::array<Weight, 3>&)>& execute);
     ExpertClassCache::SavedState saved_state() const;
     std::uint32_t warm_start(const ExpertClassCache::SavedState& state, std::uint32_t count_cap,
                              std::uint32_t max_keys);
