@@ -1027,5 +1027,18 @@ and phase3-ppl-wikitext-baseline-gpu0-20261026.log is retained as incomplete.
 Its partial PPL 2.021750924 is **not** the requested 512-target result. The
 queued code run consequently did not start in that attempt.
 
+The full WikiText retry completed successfully: **PPL 1.95641999**, NLL
+343.611530 over all 512 predeclared targets, with 513 finite vocabulary outputs
+and 20520 finite layer residual traces. Private diagnostic wall time 7778.578 s;
+aligned expert-read counter 1060139457568 bytes. Guard exited zero and released
+its lock before the separate code run acquired it. The short-corpus metric is
+in a plausible range, but is not directly comparable to the published 1.75 bpw
+NInfer WikiText result: quantization, text span, context and arithmetic differ.
+No claim of improvement over that result is made. Scoring consumes previous
+position logits; all positions 1..512 are retained. At this span no target
+requires meaningful compressed top-k pruning, and the last scored prediction
+precedes window wrap; long-context/state qualification remains open. Evidence:
+phase3-ppl-wikitext-512-gpu0-20261026.log and its fixed-token fixture JSON.
+
 
 
