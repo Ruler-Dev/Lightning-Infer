@@ -1182,5 +1182,123 @@ GEMV. The server binary remains in this worktree's build-windows/bin only; no
 production binary was copied or replaced. At 21:51 PID 31504 was still active and
 gpu.lock absent. All GPU gates and code-512 scoring therefore remain deferred.
 
+## Phase 4 continuation, 2026-10-26 evening: compiled integration, GPU gates pending
+
+This checkpoint supersedes the earlier phase-4 pending list only where stated
+below. Production Qwen PID 31504 remained active throughout; no CUDA device was
+queried or used, no model payload was loaded, and no GPU lock was acquired.
+Only original GGUF headers were read to resolve the actual expert inventory.
+The seven-format GEMV candidate checkpoint is local commit 3abe35f2; all new
+GPU mathematics remain test-only and disabled in Program/public Ops dispatch.
+
+### Async source service and segment ownership
+
+ExpertPrefetch wraps the existing byte-budgeted class cache with one bounded,
+lazy worker per segment and an injected source reader. Ready publication follows
+complete original-byte I/O. Demand leases, loading reservations, stale serials,
+cancellation and worker errors remain explicit. A process-wide admission gate
+allows only one DeepSeek GGUF expert reader at a time across all segments and gives
+waiting demands priority over queued predictions. This overlaps one source read
+with GPU compute, not multiple competing SSD reads. Prediction uses the next
+layer's routes from the previous position; it never replaces exact current
+routing. First-position predictions may be empty and usefulness is unmeasured.
+
+ExpertResidency now supplies that reader with original GGUF gate/up/down records
+and pinned regions; it still synchronizes staging uploads before publication.
+RAM blocks remain <=8 GiB, default reserve 8 GiB (valid range 4..8 GiB); automatic
+multi-segment planning divides one global host budget and leaves additional
+headroom for transfer rings and landing records. Allocation is not exercised
+while Qwen runs. GPU and host class pools/rankings remain segment-owned, with
+Qwen split/merge helpers for saved counts and warm-start keys.
+
+Program accepts one DeviceContext per Model DeviceSegment. Carry handoff reuses
+Qwen HandoffChannel; larger transfers reuse BulkHandoff without P2P assumptions.
+Carry includes residual, HC premix, index top-k and candidate bitmap. Cross-boundary
+source imports copy both compressed latent KV and index keys, only newly completed
+rows for ratios 1/2. Reset, arbitrary prompt chunks and global warm-state ranges
+are composed across segments. The test harness exposes --devices=0,1 and
+--layer-split=K; K=24 is an initial test, NOT an optimized/measured split.
+
+ExpertPromotionBudget admits resident promotions by bytes and elapsed copy time
+per round, with a CPU-tested nonpreemptive-record policy. The last admitted copy
+can exceed the time budget by one record. This is NOT Qwen's final asynchronous
+idle trickle: without CPU miss execution, a nonresident expert still uploads to
+staging when retention is denied. It does not cap total PRO-link traffic, and
+no measured slow-link defaults are enabled. CPU miss/upload selection remains
+unimplemented despite the previously qualified AVX2 projection primitives.
+
+### Opt-in layer-walk and borrowed MoE
+
+--layer-walk-prefill stores prompt carries, then walks each layer in causal token
+order for attention, compression, Engram and routing. Routed experts are grouped
+across that layer's prompt and loaded once, with bounded 128-column compute tiles.
+Reduction retains original top-k rank order rather than expert iteration order.
+Default execution remains the prior token loop until GPU equivalence passes.
+Integer scalar updates use the existing set_i32_scalar Op instead of a stack
+upload plus stream synchronization; GPU regression of that composition is pending.
+
+For a split prompt, --prefill-moe-device=1 lends the PRO segment's MoE to the 5080:
+BF16 normalized activations/weights cross, shared-expert weights copy once per
+layer, original routed records are read/uploaded directly on the worker, and only
+the reduced FP32 hidden result returns. Borrowed experts currently use a separate
+staging-only reader supporting all classes, NOT the final shared adaptive 5080
+resident pool/warm profile. This limitation must be closed for rule 0.
+
+Layer-walk retains O(prompt * hidden * top-k) FP32 routed results plus carries;
+17K tokens alone require about 2 GB routed scratch plus about 1.4 GB carries,
+before other workspace. Adaptive memory planning/reuse is not implemented.
+Attention still runs token-wise inside each layer. Expert compute still uses the
+qualified scalar baseline, not the unqualified fast GEMV or tensor-core candidate.
+No measured end-to-end speedup is claimed.
+
+### Isolated tensor-core candidate and verification scope
+
+The test-only gguf_prefill archive covers IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S,
+IQ3_XXS, Q5_K and MXFP4. Three exact TF32 components represent decoded FP32
+weights; unsafe exponents use explicit FP32 arithmetic. No weight is silently
+requantized. WMMA reassociates sums: baseline bit identity is NOT promised.
+The conservative FP64 error bound is intentionally too loose to authorize model
+quality or production enablement. Device conformance, quality and performance
+remain required before dispatch integration. See its README for the exact scope.
+
+Final Release build of native forward, server, two new CPU targets and both
+isolated GPU candidates passes with six BelowNormal jobs. Final log:
+phase4-final-build-cpu-20261026-2252.log in the external work directory.
+Seven CPU suites pass (0.51 s): prefill planning/promotion budgets, threaded
+prefetch, AVX2 projection, DSML frontend, OutputSession, class cache and exact
+TF32-decomposition proof. Prefetch's twelve groups also pass 100 consecutive
+CTest runs (0.84 s); they cover global source serialization and demand priority.
+GEMV --host-only passes all seven byte/oracle formats and basis T=1..6 without
+CUDA calls. Earlier integration builds failed on Trace/Audit qualification and
+TF32 intrinsic namespace respectively; both compile issues were fixed and the
+final integrated build passes. These are host/build gates, not GPU qualification.
+
+The external phase4_gpu_queue.py has CPU-validated listing, binary logit parsing
+and comparison helpers. --if-free checks foreign processes first and returned
+77 for production Qwen without GPU queries. The manual queue acquires/releases
+the existing full guard for each case: cold/warm/reset/persisted-state identity,
+complete code-512 PPL, synthetic and original-byte expert GEMV on both GPUs,
+TC candidate on both GPUs, split/single/chunk parity at 70 SM, then short/4K
+profiling. No job is left waiting or running in the background. Logit records
+contain exact FP32 bits and positions; monolithic layer-walk only scores its
+last prompt logit, never a falsely reported full-prompt perplexity.
+
+Profiling now exposes segment compute/cache counters, logical handoff bytes/time,
+and per-position wall time. Scopes overlap with asynchronous source I/O and are
+not an additive percentage breakdown. Layer diagnostic downloads remain enabled
+by default; --quiet-layers --no-layer-checks disables them explicitly for timing
+only after correctness gates. No timing result exists yet. Code-512 PPL, all new
+GPU paths, Engine/server registration, prefix caching, graph integration, final
+CPU miss policy, adaptive borrowed pools and final PRO trickle remain pending.
+Production Qwen binaries/configuration and model bytes are untouched; no push.
+
+Final source-gate refinement: if any segment uses residency/prefetch, every
+segment uses the same source service, including zero-resident-budget segments.
+This prevents legacy uncached demand reads from bypassing the shared admission
+gate in mixed-budget configurations. A staging-only segment still has no
+resident frames. Final rebuild/relink and seven CPU suites pass again (0.50 s),
+with seven-format GEMV host checks passing, recorded in
+phase4-source-gate-final-20261026-2258.log.
+
 
 

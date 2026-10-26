@@ -1,5 +1,6 @@
 #include "models/deepseek_v41/model.h"
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 
@@ -18,6 +19,11 @@ Model::Model(const std::filesystem::path& path, std::span<DeviceContext* const> 
         const auto end = segment_ends[index];
         if (!devices[index] || end <= begin || end > config_.num_hidden_layers) {
             throw std::invalid_argument("DeepSeek Model: invalid layer segment");
+        }
+        if (std::any_of(segments_.begin(), segments_.end(), [&](const auto& segment) {
+                return segment.device == devices[index]->device;
+            })) {
+            throw std::invalid_argument("DeepSeek Model: segment devices must be distinct");
         }
         segments_.push_back({begin, end, devices[index]->device});
         begin = end;

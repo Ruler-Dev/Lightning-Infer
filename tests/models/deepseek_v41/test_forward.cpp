@@ -27,9 +27,34 @@ int main(int argc, char** argv) {
     if (argc < 3) { return 77; }
     try {
         const auto* ordinal = std::getenv("INFERNIX_TEST_CUDA_DEVICE");
-        DeviceContext device(ordinal ? std::stoi(ordinal) : 0);
-        std::array<DeviceContext*, 1> devices{&device};
-        const std::array<std::uint32_t, 1> ends{40};
+        std::vector<int> ordinals{ordinal ? std::stoi(ordinal) : 0};
+        std::uint32_t split = 0;
+        for (int index = 4; index < argc; ++index) {
+            const std::string_view argument(argv[index]);
+            if (argument.starts_with("--devices=")) {
+                ordinals.clear();
+                std::stringstream list(std::string(argument.substr(10)));
+                std::string value;
+                while (std::getline(list, value, ',')) { ordinals.push_back(std::stoi(value)); }
+            }
+            if (argument.starts_with("--layer-split=")) {
+                split = static_cast<std::uint32_t>(std::stoul(std::string(argument.substr(14))));
+            }
+        }
+        if ((ordinals.size() == 1 && split != 0) || ordinals.empty() || ordinals.size() > 2 ||
+            (ordinals.size() == 2 && (split == 0 || split >= 40 || ordinals[0] == ordinals[1]))) {
+            throw std::invalid_argument(
+                "expected one GPU or two distinct GPUs with split in [1,39]");
+        }
+        std::vector<std::unique_ptr<DeviceContext>> owned_devices;
+        std::vector<DeviceContext*> devices;
+        std::vector<std::uint32_t> ends;
+        for (std::size_t index = 0; index < ordinals.size(); ++index) {
+            owned_devices.push_back(std::make_unique<DeviceContext>(ordinals[index]));
+            devices.push_back(owned_devices.back().get());
+            ends.push_back(index + 1 == ordinals.size() ? 40 : split);
+        }
+        auto& device       = *devices.front();
         const auto started = std::chrono::steady_clock::now();
         Model model(argv[1], devices, ends);
         std::printf(
@@ -45,12 +70,13 @@ int main(int argc, char** argv) {
         if (generated < 1 || generated > 64 || prompt.empty()) {
             throw std::invalid_argument("invalid prompt/generation extent");
         }
-        std::vector<std::uint64_t> hashes;
+        std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint64_t> hashes;
         const bool audit_enabled =
             std::any_of(argv + std::min(argc, 4), argv + argc, [](const char* argument) {
                 return std::string_view(argument) == "--audit-boundaries";
             });
-        std::ofstream trace_output;
+        std::ofstream trace_output, logits_output;
+        bool quiet_layers = false;
         ProgramOptions execution_options;
         std::filesystem::path expert_state_path;
         const bool replay_enabled = argc >= 5 && std::string_view(argv[4]) == "--replay";
@@ -75,7 +101,22 @@ int main(int argc, char** argv) {
                 execution_options.experts.host_bytes = bytes_option(argument.substr(18));
             }
             if (argument == "--expert-host-auto") { execution_options.experts.host_auto = true; }
+            if (argument == "--expert-prefetch") { execution_options.experts.prefetch = true; }
+            if (argument.starts_with("--prefill-moe-device=")) {
+                execution_options.prefill_moe_device = std::stoi(std::string(argument.substr(21)));
+            }
             if (argument == "--profile") { execution_options.profile = true; }
+            if (argument == "--quiet-layers") { quiet_layers = true; }
+            if (argument.starts_with("--logits-file=")) {
+                const std::filesystem::path path(argument.substr(14));
+                if (std::filesystem::exists(path)) {
+                    throw std::invalid_argument("logit output exists");
+                }
+                logits_output.open(path, std::ios::binary);
+                if (!logits_output) { throw std::runtime_error("cannot create logit output"); }
+            }
+            if (argument == "--layer-walk-prefill") { execution_options.layer_walk_prefill = true; }
+            if (argument == "--no-layer-checks") { execution_options.check_layer_finite = false; }
             if (argument.starts_with("--expert-state-file=")) {
                 expert_state_path = std::string(argument.substr(20));
                 if (expert_state_path.empty()) {
@@ -117,9 +158,12 @@ int main(int argc, char** argv) {
             !execution_options.experts.host_bytes && !execution_options.experts.host_auto) {
             throw std::invalid_argument("expert state requires an enabled expert cache");
         }
+        if (quiet_layers && replay_enabled) {
+            throw std::invalid_argument("chunk replay needs layer traces");
+        }
         Program program(
-            model, device, static_cast<std::uint32_t>(prompt.size() + generated),
-            [&](const LayerTrace& trace) {
+            model, devices, static_cast<std::uint32_t>(prompt.size() + generated),
+            quiet_layers ? Program::Trace{} : Program::Trace([&](const LayerTrace& trace) {
                 emit(1, trace.position, trace.layer, trace.residual);
                 std::uint64_t hash = 14695981039346656037ULL;
                 double squares     = 0;
@@ -129,18 +173,20 @@ int main(int argc, char** argv) {
                     squares += double(value) * value;
                 }
                 if (replaying) {
-                    if (replay_index >= hashes.size() || hashes[replay_index++] != hash) {
+                    const auto found = hashes.find({trace.position, trace.layer});
+                    if (found == hashes.end() || found->second != hash) {
                         throw std::runtime_error("layer trace differs after reset/chunk replay");
                     }
+                    ++replay_index;
                 } else {
-                    hashes.push_back(hash);
+                    hashes.emplace(std::make_pair(trace.position, trace.layer), hash);
                 }
                 std::printf("position=%u segment=%u layer=%u hash=%016llx rms=%.9g\n",
                             trace.position, trace.segment, trace.layer,
                             static_cast<unsigned long long>(hash),
                             std::sqrt(squares / trace.residual.size()));
                 std::fflush(stdout);
-            },
+            }),
             (audit_enabled || trace_output.is_open())
                 ? Program::Audit([&](const SublayerTrace& trace) {
                       if (audit_enabled) { oracle.check(trace); }
@@ -181,33 +227,61 @@ int main(int argc, char** argv) {
                 std::printf("expert_warm_start=none reason=%s\n", state.message.c_str());
             }
         }
+        const auto write_logits = [&](std::uint32_t position, const std::vector<float>& values) {
+            emit(2, position, std::numeric_limits<std::uint32_t>::max(), values);
+            if (logits_output.is_open()) {
+                const std::array<std::uint32_t, 2> header{
+                    position, static_cast<std::uint32_t>(values.size())};
+                logits_output.write(reinterpret_cast<const char*>(header.data()), sizeof(header));
+                logits_output.write(reinterpret_cast<const char*>(values.data()),
+                                    values.size() * sizeof(float));
+                if (!logits_output) { throw std::runtime_error("cannot write logit output"); }
+            }
+        };
         const auto forward = [&](std::int32_t token) {
             const auto position = program.position();
+            const auto started  = std::chrono::steady_clock::now();
             auto result         = program.step(token);
-            emit(2, position, std::numeric_limits<std::uint32_t>::max(), result);
+            if (execution_options.profile) {
+                std::printf(
+                    "forward_wall position=%u seconds=%.6f\n", position,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - started)
+                        .count());
+            }
+            write_logits(position, result);
             return result;
         };
         std::vector<float> logits;
         double negative_log_likelihood = 0;
-        for (std::size_t index = 0; index < prompt.size(); ++index) {
-            if (index > 0) {
-                const double maximum = *std::max_element(logits.begin(), logits.end());
-                double denominator   = 0;
-                for (const auto logit : logits) {
-                    denominator += std::exp(double(logit) - maximum);
+        const auto prompt_started      = std::chrono::steady_clock::now();
+        if (execution_options.layer_walk_prefill && !replay_enabled) {
+            logits = program.prefill(prompt);
+            write_logits(static_cast<std::uint32_t>(prompt.size() - 1), logits);
+            std::puts("prompt_scoring=last_logits_only_layer_walk");
+        } else {
+            for (std::size_t index = 0; index < prompt.size(); ++index) {
+                if (index > 0) {
+                    const double maximum = *std::max_element(logits.begin(), logits.end());
+                    double denominator   = 0;
+                    for (const auto logit : logits) {
+                        denominator += std::exp(double(logit) - maximum);
+                    }
+                    const double loss = maximum + std::log(denominator) - logits.at(prompt[index]);
+                    negative_log_likelihood += loss;
+                    std::printf("prompt_target position=%zu id=%d nll=%.9g probability=%.9g\n",
+                                index, prompt[index], loss, std::exp(-loss));
                 }
-                const double loss = maximum + std::log(denominator) - logits.at(prompt[index]);
-                negative_log_likelihood += loss;
-                std::printf("prompt_target position=%zu id=%d nll=%.9g probability=%.9g\n", index,
-                            prompt[index], loss, std::exp(-loss));
+                logits = forward(prompt[index]);
             }
-            logits = forward(prompt[index]);
+            if (prompt.size() > 1) {
+                std::printf("prompt_perplexity=%.9g scored_tokens=%zu nll=%.9g\n",
+                            std::exp(negative_log_likelihood / (prompt.size() - 1)),
+                            prompt.size() - 1, negative_log_likelihood);
+            }
         }
-        if (prompt.size() > 1) {
-            std::printf("prompt_perplexity=%.9g scored_tokens=%zu nll=%.9g\n",
-                        std::exp(negative_log_likelihood / (prompt.size() - 1)), prompt.size() - 1,
-                        negative_log_likelihood);
-        }
+        std::printf("prompt_tokens=%zu prompt_seconds=%.6f\n", prompt.size(),
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - prompt_started)
+                        .count());
         const auto prompt_logits = logits;
         const auto tokenizer     = artifact::Json::parse(model.tokenizer());
         std::map<int, std::string> spellings;
@@ -273,10 +347,29 @@ int main(int argc, char** argv) {
             std::printf(
                 "profile_host_wall_seconds attention=%.6f shared_experts=%.6f routed_compute=%.6f "
                 "source=%.6f upload=%.6f expert_wait=%.6f layer_trace=%.6f "
-                "cpu_miss=not_implemented handoff=not_implemented\n",
+                "handoff=%.6f handoff_bytes=%llu cpu_miss=not_implemented\n",
                 profile.attention_seconds, profile.shared_expert_seconds,
                 profile.routed_compute_seconds, cache.source_seconds, cache.upload_seconds,
-                cache.wait_seconds, profile.trace_seconds);
+                cache.wait_seconds, profile.trace_seconds, profile.handoff_seconds,
+                static_cast<unsigned long long>(profile.handoff_bytes));
+            const auto segments = program.segment_stats();
+            for (std::size_t index = 0; index < segments.size(); ++index) {
+                const auto& current = segments[index];
+                std::printf(
+                    "segment_profile index=%zu device=%d attention=%.6f shared=%.6f routed=%.6f "
+                    "source=%.6f upload=%.6f wait=%.6f reads=%llu upload_bytes=%llu "
+                    "prefetch_hits=%llu prefetch_waits=%llu promotion_bytes=%llu skipped=%llu\n",
+                    index, devices[index]->device, current.attention_seconds,
+                    current.shared_expert_seconds, current.routed_compute_seconds,
+                    current.experts.source_seconds, current.experts.upload_seconds,
+                    current.experts.wait_seconds,
+                    static_cast<unsigned long long>(current.experts.read_bytes),
+                    static_cast<unsigned long long>(current.experts.upload_bytes),
+                    static_cast<unsigned long long>(current.experts.prefetch_hits),
+                    static_cast<unsigned long long>(current.experts.prefetch_waits),
+                    static_cast<unsigned long long>(current.experts.promotion_bytes),
+                    static_cast<unsigned long long>(current.experts.promotion_skipped));
+            }
         }
         if (!expert_state_path.empty()) {
             const auto error = expert_state_io::save_expert_state(

@@ -23,13 +23,18 @@ struct SublayerTrace {
 
 struct ProgramOptions {
     ExpertCacheOptions experts;
-    bool profile = false;
+    bool profile            = false;
+    bool layer_walk_prefill = false;
+    int prefill_moe_device  = -1;
+    bool check_layer_finite = true;
+    std::vector<ExpertCacheOptions> segment_experts;
 };
 
 struct ProgramStats {
     ExpertCacheStats experts;
     double attention_seconds = 0, shared_expert_seconds = 0, routed_compute_seconds = 0;
-    double trace_seconds = 0;
+    double trace_seconds = 0, handoff_seconds = 0;
+    std::uint64_t handoff_bytes = 0;
 };
 
 class Program {
@@ -38,6 +43,8 @@ public:
     using Audit = std::function<void(const SublayerTrace&)>;
     Program(const Model& model, DeviceContext& device, std::uint32_t context, Trace trace = {},
             Audit audit = {}, ProgramOptions options = {});
+    Program(const Model& model, std::span<DeviceContext* const> devices, std::uint32_t context,
+            Trace trace = {}, Audit audit = {}, ProgramOptions options = {});
     ~Program();
     Program(const Program&)            = delete;
     Program& operator=(const Program&) = delete;
@@ -47,6 +54,7 @@ public:
     std::uint32_t position() const noexcept;
     std::uint64_t expert_read_bytes() const noexcept;
     ProgramStats stats() const;
+    std::vector<ProgramStats> segment_stats() const;
     ExpertClassCache::SavedState expert_state() const;
     std::uint32_t warm_start_experts(const ExpertClassCache::SavedState& state,
                                      std::uint32_t count_cap, std::uint32_t max_keys);

@@ -3,9 +3,12 @@
 #include "core/host_memory.h"
 #include "core/read_only_file.h"
 #include "core/weight_view.h"
+#include "models/deepseek_v41/expert_prefetch.h"
+#include "models/deepseek_v41/promotion_budget.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -35,21 +38,29 @@ struct ExpertResidency::Impl {
     std::vector<PinnedHostBuffer> host;
     DeviceBuffer resident, staging;
     std::unique_ptr<PinnedHostBuffer> landing;
-    std::unique_ptr<ExpertClassCache> gpu_cache, host_cache;
+    std::unique_ptr<ExpertClassCache> gpu_cache;
     std::optional<ExpertClassCache::Lease> active;
     std::map<std::size_t, ReadOnlyFile> files;
-    std::vector<std::byte> ring = std::vector<std::byte>(65 * 4096);
+    std::vector<std::byte> ring;
     ExpertCacheStats counters;
+    const ExpertCacheOptions options;
+    ExpertPromotionBudget promotion_budget;
+    std::unique_ptr<ExpertPrefetch> host_cache;
 
     Impl(const GgufStorage& source, std::uint32_t first, std::uint32_t last,
          std::uint32_t expert_count, DeviceContext& execution_device,
          const ExpertCacheOptions& options)
-        : storage(source), device(execution_device), begin(first), end(last),
-          experts(expert_count) {
+        : storage(source), device(execution_device), begin(first), end(last), experts(expert_count),
+          options(options),
+          promotion_budget(options.promotion_bytes_per_round, options.promotion_seconds_per_round) {
         if (begin >= end || !experts ||
             std::uint64_t(end - begin) * experts > std::numeric_limits<std::uint32_t>::max() ||
             options.host_reserve_bytes < (4ULL << 30) ||
-            options.host_reserve_bytes > (8ULL << 30)) {
+            options.host_reserve_bytes > (8ULL << 30) ||
+            !std::isfinite(options.promotion_seconds_per_round) ||
+            options.promotion_seconds_per_round < 0 ||
+            (options.prefetch &&
+             (!options.prefetch_queue_capacity || options.prefetch_queue_capacity > 1024))) {
             throw std::invalid_argument("DeepSeek residency: invalid segment or RAM reserve");
         }
         device.bind_to_current_thread();
@@ -64,8 +75,13 @@ struct ExpertResidency::Impl {
             options.device_bytes > std::numeric_limits<std::size_t>::max()) {
             throw std::invalid_argument("DeepSeek residency: capacity overflows address space");
         }
+        constexpr std::uint64_t scratch_bytes = 65 * 4096;
+        if (largest > std::numeric_limits<std::size_t>::max() - scratch_bytes) {
+            throw std::invalid_argument("DeepSeek residency: staging overflows address space");
+        }
+        const auto host_staging = largest + scratch_bytes;
         if ((options.device_bytes && options.device_bytes < largest) ||
-            (options.host_bytes && options.host_bytes < largest)) {
+            (options.host_bytes && options.host_bytes < host_staging)) {
             throw std::invalid_argument(
                 "DeepSeek residency: expert budget must cover landing frame");
         }
@@ -73,10 +89,17 @@ struct ExpertResidency::Impl {
             throw std::invalid_argument(
                 "DeepSeek residency: choose automatic or explicit host budget");
         }
-        landing      = std::make_unique<PinnedHostBuffer>(static_cast<std::size_t>(largest));
-        auto regions = plan_expert_host_blocks(
-            available_host_memory_bytes(), options.host_reserve_bytes,
-            options.host_bytes ? options.host_bytes - largest : 0, options.host_auto, useful_bytes);
+        const auto available = available_host_memory_bytes();
+        if (available < options.host_reserve_bytes ||
+            host_staging > available - options.host_reserve_bytes) {
+            throw std::runtime_error("DeepSeek residency: staging consumes RAM reserve");
+        }
+        auto regions =
+            plan_expert_host_blocks(available - host_staging, options.host_reserve_bytes,
+                                    options.host_bytes ? options.host_bytes - host_staging : 0,
+                                    options.host_auto, useful_bytes);
+        ring.resize(static_cast<std::size_t>(scratch_bytes));
+        landing = std::make_unique<PinnedHostBuffer>(static_cast<std::size_t>(largest));
         for (const auto bytes : regions) {
             const auto available = available_host_memory_bytes();
             if (available < options.host_reserve_bytes ||
@@ -85,7 +108,25 @@ struct ExpertResidency::Impl {
             }
             host.emplace_back(static_cast<std::size_t>(bytes));
         }
-        host_cache = std::make_unique<ExpertClassCache>(sizes, regions);
+        std::vector<std::span<std::byte>> host_regions;
+        for (auto& buffer : host) {
+            host_regions.emplace_back(static_cast<std::byte*>(buffer.data()), buffer.size());
+        }
+        host_cache = std::make_unique<ExpertPrefetch>(
+            sizes, host_regions,
+            [this](std::uint32_t selected, std::span<std::byte> target) {
+                const auto record = storage.expert(begin + selected / experts, selected % experts);
+                const auto positions = offsets(record);
+                if (positions[3] != target.size()) {
+                    throw std::runtime_error("DeepSeek residency: expert class changed");
+                }
+                std::memset(target.data(), 0, target.size());
+                auto bytes = read(record.gate, target.data());
+                bytes += read(record.up, target.data() + positions[1]);
+                bytes += read(record.down, target.data() + positions[2]);
+                return bytes;
+            },
+            options.prefetch ? options.prefetch_queue_capacity : 0);
         regions.clear();
         if (options.device_bytes) {
             regions.push_back((options.device_bytes - largest) / 256 * 256);
@@ -94,10 +135,12 @@ struct ExpertResidency::Impl {
         gpu_cache = std::make_unique<ExpertClassCache>(sizes, regions);
         resident  = DeviceBuffer(static_cast<std::size_t>(gpu_cache->capacity_bytes()));
         staging   = DeviceBuffer(static_cast<std::size_t>(largest));
-        counters.host_capacity   = host_cache->capacity_bytes();
+        counters.host_capacity   = host_cache->stats().capacity_bytes;
         counters.device_capacity = gpu_cache->capacity_bytes();
         counters.landing_bytes   = largest;
     }
+
+    ~Impl() { host_cache.reset(); }
 
     void settle() {
         const auto started = Clock::now();
@@ -116,7 +159,7 @@ struct ExpertResidency::Impl {
         return (layer - begin) * experts + expert;
     }
 
-    void read(const StoredMatrix& matrix, std::byte* destination) {
+    std::uint64_t read(const StoredMatrix& matrix, std::byte* destination) {
         auto found = files.find(matrix.file);
         if (found == files.end()) {
             found = files
@@ -131,7 +174,7 @@ struct ExpertResidency::Impl {
         }
         const auto address   = reinterpret_cast<std::uintptr_t>(ring.data());
         auto* aligned        = ring.data() + ((4096 - address % 4096) % 4096);
-        std::uint64_t copied = 0;
+        std::uint64_t copied = 0, total = 0;
         while (copied < matrix.bytes) {
             const auto at = matrix.offset + copied, block = at / 4096 * 4096;
             const auto skip      = at - block;
@@ -144,8 +187,9 @@ struct ExpertResidency::Impl {
             }
             std::memcpy(destination + copied, aligned + skip, static_cast<std::size_t>(wanted));
             copied += wanted;
-            counters.read_bytes += received;
+            total += received;
         }
+        return total;
     }
 
     std::array<Weight, 3> weights(const StoredExpert& record, void* base) const {
@@ -169,7 +213,8 @@ struct ExpertResidency::Impl {
                                               std::span<const std::uint32_t> protect = {},
                                               bool retain_only                       = false) {
         const auto selected = key(layer, expert);
-        const auto record   = storage.expert(layer, expert);
+        host_cache->check_error();
+        const auto record = storage.expert(layer, expert);
         if (offsets(record)[3] != sizes[selected]) {
             throw std::runtime_error("DeepSeek residency: layer class changed within expert bank");
         }
@@ -180,35 +225,22 @@ struct ExpertResidency::Impl {
             ++counters.device_hits;
             return weights(record, static_cast<std::byte*>(resident.p) + hit->offset);
         }
-        auto destination = gpu_cache->reserve(selected, protect);
+        const bool promotion_allowed = promotion_budget.admits(sizes[selected]);
+        std::optional<ExpertClassCache::Lease> destination;
+        if (promotion_allowed) {
+            destination = gpu_cache->reserve(selected, protect);
+        } else if (gpu_cache->capacity_bytes() >= sizes[selected]) {
+            ++counters.promotion_skipped;
+        }
         std::optional<ExpertClassCache::Lease> host_lease;
-        bool host_loading = false;
         try {
-            host_lease = host_cache->acquire(selected);
-            if (host_lease) {
-                ++counters.host_hits;
-            } else {
-                host_lease   = host_cache->reserve(selected, protect);
-                host_loading = host_lease.has_value();
-            }
+            host_lease = host_cache->load(selected, protect);
             if (retain_only && !destination && !host_lease) { return {}; }
             ++counters.requests;
-            auto* bytes = host_lease ? static_cast<std::byte*>(host[host_lease->region].data()) +
-                                           host_lease->offset
+            auto* bytes = host_lease ? host_cache->bytes(*host_lease).data()
                                      : static_cast<std::byte*>(landing->data());
-            if (!host_lease || host_loading) {
-                const auto started   = Clock::now();
-                const auto positions = offsets(record);
-                std::memset(bytes, 0, static_cast<std::size_t>(sizes[selected]));
-                read(record.gate, bytes);
-                read(record.up, bytes + positions[1]);
-                read(record.down, bytes + positions[2]);
-                counters.source_seconds += elapsed(started);
-                ++counters.source_loads;
-                if (host_loading) {
-                    host_cache->publish(*host_lease);
-                    host_loading = false;
-                }
+            if (!host_lease) {
+                host_cache->read_into(selected, {bytes, static_cast<std::size_t>(sizes[selected])});
             }
             const auto started = Clock::now();
             auto* target = destination ? static_cast<std::byte*>(resident.p) + destination->offset
@@ -216,9 +248,13 @@ struct ExpertResidency::Impl {
             CUDA_CHECK(cudaMemcpyAsync(target, bytes, static_cast<std::size_t>(sizes[selected]),
                                        cudaMemcpyHostToDevice, device.stream));
             device.synchronize();
-            counters.upload_seconds += elapsed(started);
+            const auto upload_seconds = elapsed(started);
+            counters.upload_seconds += upload_seconds;
             counters.upload_bytes += sizes[selected];
             if (destination) {
+                promotion_budget.complete(sizes[selected], upload_seconds);
+                counters.promotion_bytes += sizes[selected];
+                counters.promotion_seconds += upload_seconds;
                 gpu_cache->publish(*destination);
                 active = destination;
             }
@@ -229,13 +265,7 @@ struct ExpertResidency::Impl {
             return weights(record, target);
         } catch (...) {
             cudaStreamSynchronize(device.stream);
-            if (host_lease) {
-                if (host_loading) {
-                    host_cache->cancel(*host_lease);
-                } else {
-                    host_cache->release(*host_lease);
-                }
-            }
+            if (host_lease) { host_cache->release(*host_lease); }
             if (destination && !active) { gpu_cache->cancel(*destination); }
             throw;
         }
@@ -248,6 +278,7 @@ ExpertResidency::ExpertResidency(const GgufStorage& storage, std::uint32_t begin
     : impl_(std::make_unique<Impl>(storage, begin, end, experts, device, options)) {}
 
 ExpertResidency::~ExpertResidency() {
+    impl_->host_cache.reset();
     impl_->device.bind_to_current_thread_noexcept();
     cudaStreamSynchronize(impl_->device.stream);
 }
@@ -260,6 +291,42 @@ void ExpertResidency::touch(std::uint32_t layer, std::span<const std::int32_t> e
     }
     impl_->gpu_cache->touch(keys);
     impl_->host_cache->touch(keys);
+}
+
+void ExpertResidency::prefetch(std::uint32_t layer, std::span<const std::int32_t> experts) {
+    std::vector<std::uint32_t> keys;
+    for (auto expert : experts) {
+        if (expert < 0) { throw std::out_of_range("DeepSeek residency: negative prediction"); }
+        keys.push_back(impl_->key(layer, static_cast<std::uint32_t>(expert)));
+    }
+    if (!impl_->options.prefetch) { return; }
+    std::vector<std::uint32_t> missing;
+    for (auto key : keys) {
+        if (auto lease = impl_->gpu_cache->acquire(key)) {
+            impl_->gpu_cache->release(*lease);
+        } else {
+            missing.push_back(key);
+        }
+    }
+    impl_->host_cache->prefetch(missing);
+}
+
+void ExpertResidency::cancel_prefetch() { impl_->host_cache->cancel(); }
+
+void ExpertResidency::drain_prefetch() { impl_->host_cache->drain(); }
+
+void ExpertResidency::begin_round() {
+    impl_->host_cache->check_error();
+    impl_->promotion_budget.begin_round();
+}
+
+void ExpertResidency::reset_stats() {
+    impl_->host_cache->reset_stats();
+    const auto old                  = impl_->counters;
+    impl_->counters                 = {};
+    impl_->counters.device_capacity = old.device_capacity;
+    impl_->counters.host_capacity   = old.host_capacity;
+    impl_->counters.landing_bytes   = old.landing_bytes;
 }
 
 std::array<Weight, 3> ExpertResidency::load(std::uint32_t layer, std::uint32_t expert) {
@@ -280,6 +347,8 @@ ExpertClassCache::SavedState ExpertResidency::saved_state() const {
 
 std::uint32_t ExpertResidency::warm_start(const ExpertClassCache::SavedState& state,
                                           std::uint32_t count_cap, std::uint32_t max_keys) {
+    impl_->device.bind_to_current_thread();
+    drain_prefetch();
     impl_->gpu_cache->seed_counts(state, count_cap);
     impl_->host_cache->seed_counts(state, count_cap);
     std::uint32_t loaded = 0;
@@ -287,8 +356,9 @@ std::uint32_t ExpertResidency::warm_start(const ExpertClassCache::SavedState& st
     for (auto key : state.ranked) {
         if (loaded >= max_keys) { break; }
         const auto bytes = impl_->sizes.at(key);
+        const auto host  = impl_->host_cache->stats();
         if (bytes > impl_->gpu_cache->capacity_bytes() - impl_->gpu_cache->used_bytes() &&
-            bytes > impl_->host_cache->capacity_bytes() - impl_->host_cache->used_bytes()) {
+            bytes > host.capacity_bytes - host.used_bytes) {
             continue;
         }
         if (impl_->load(impl_->begin + key / impl_->experts, key % impl_->experts, protected_keys,
@@ -301,6 +371,26 @@ std::uint32_t ExpertResidency::warm_start(const ExpertClassCache::SavedState& st
     return loaded;
 }
 
-ExpertCacheStats ExpertResidency::stats() const { return impl_->counters; }
+ExpertCacheStats ExpertResidency::stats() const {
+    const auto host              = impl_->host_cache->stats();
+    auto result                  = impl_->counters;
+    result.host_hits             = host.host_hits;
+    result.source_loads          = host.source_loads;
+    result.read_bytes            = host.read_bytes;
+    result.source_seconds        = host.source_seconds;
+    result.prefetch_submitted    = host.submitted;
+    result.prefetch_deduplicated = host.deduplicated;
+    result.prefetch_dropped      = host.dropped;
+    result.prefetch_cancelled    = host.cancelled;
+    result.prefetch_hits         = host.hits;
+    result.prefetch_misses       = host.misses;
+    result.prefetch_reads        = host.reads;
+    result.prefetch_waits        = host.waits;
+    result.prefetch_errors       = host.errors;
+    result.prefetch_queued       = host.queued;
+    result.prefetch_loading      = host.loading;
+    result.prefetch_wait_seconds = host.wait_seconds;
+    return result;
+}
 
 } // namespace infernix::models::deepseek_v41

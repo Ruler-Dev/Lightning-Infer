@@ -1,0 +1,531 @@
+#include "models/deepseek_v41/expert_prefetch.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <future>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+
+using infernix::models::deepseek_v41::ExpertPrefetch;
+using namespace std::chrono_literals;
+
+namespace {
+void require(bool condition, const char* message) {
+    if (!condition) { throw std::runtime_error(message); }
+}
+
+template <typename Function>
+void rejects(Function&& function) {
+    bool rejected = false;
+    try {
+        function();
+    } catch (const std::exception&) { rejected = true; }
+    require(rejected, "expected exception");
+}
+
+template <typename Predicate>
+bool until(Predicate&& predicate) {
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!predicate()) {
+        if (std::chrono::steady_clock::now() >= deadline) { return false; }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+std::byte original(std::uint32_t key, std::size_t offset) {
+    return std::byte((key * 31 + offset * 7 + 19) % 256);
+}
+
+void verify(const ExpertPrefetch& cache, const ExpertPrefetch::Lease& lease) {
+    const auto bytes = cache.bytes(lease);
+    for (std::size_t offset = 0; offset < bytes.size(); ++offset) {
+        require(bytes[offset] == original(lease.key, offset), "original bytes changed");
+    }
+}
+
+struct Reader {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool allowed = false, fail = false;
+    std::uint32_t permits      = 0;
+    std::uint32_t active_reads = 0, peak_reads = 0;
+    std::vector<std::uint32_t> calls;
+    std::vector<std::thread::id> threads;
+
+    std::uint64_t read(std::uint32_t key, std::span<std::byte> target) {
+        std::unique_lock lock(mutex);
+        calls.push_back(key);
+        threads.push_back(std::this_thread::get_id());
+        ++active_reads;
+        peak_reads     = std::max(peak_reads, active_reads);
+        target.front() = std::byte{0xee};
+        changed.notify_all();
+        const bool completed = changed.wait_for(lock, 5s, [&] { return allowed || permits; });
+        if (completed && !allowed) { --permits; }
+        --active_reads;
+        if (!completed) { throw std::runtime_error("synthetic reader barrier timeout"); }
+        if (fail) { throw std::runtime_error("synthetic read failure"); }
+        for (std::size_t offset = 0; offset < target.size(); ++offset) {
+            target[offset] = original(key, offset);
+        }
+        return target.size();
+    }
+
+    void entered(std::size_t count) {
+        std::unique_lock lock(mutex);
+        require(changed.wait_for(lock, 2s, [&] { return calls.size() >= count; }),
+                "reader did not enter");
+    }
+
+    void open(bool failure = false) {
+        std::lock_guard lock(mutex);
+        fail    = failure;
+        allowed = true;
+        changed.notify_all();
+    }
+
+    void allow_one() {
+        std::lock_guard lock(mutex);
+        ++permits;
+        changed.notify_all();
+    }
+
+    ExpertPrefetch::Reader callback() {
+        return [this](auto key, auto target) { return read(key, target); };
+    }
+};
+
+struct OpenOnExit {
+    Reader& reader;
+
+    ~OpenOnExit() { reader.open(); }
+};
+
+void disabled_and_no_host_tier() {
+    Reader reader;
+    reader.open();
+    std::array<std::byte, 24> memory{};
+    const std::array<std::uint64_t, 2> sizes{8, 16};
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch cache(sizes, buffers, reader.callback());
+    const std::array keys{0U, 1U};
+    require(reader.calls.empty(), "constructor performed I/O");
+    cache.prefetch(keys);
+    cache.drain();
+    require(reader.calls.empty(), "disabled prefetch performed I/O");
+    const auto lease = cache.load(0);
+    require(lease.has_value(), "synchronous demand missing");
+    verify(cache, *lease);
+    require(cache.bytes(*lease).data() == memory.data(), "cache copied its borrowed buffer");
+    cache.release(*lease);
+    const auto hit = cache.load(0);
+    cache.release(*hit);
+    require(reader.calls.size() == 1 && reader.threads[0] == std::this_thread::get_id(),
+            "disabled path did not stay synchronous");
+
+    ExpertPrefetch no_host(sizes, {}, reader.callback(), 2);
+    no_host.prefetch(keys);
+    no_host.drain();
+    require(reader.calls.size() == 1 && !no_host.load(0), "no-host tier started a read");
+    std::array<std::byte, 8> landing{};
+    no_host.read_into(0, landing);
+    for (std::size_t offset = 0; offset < landing.size(); ++offset) {
+        require(landing[offset] == original(0, offset), "landing bytes changed");
+    }
+    require(no_host.stats().submitted == 0 && no_host.stats().capacity_bytes == 0,
+            "no-host tier allocated frames");
+}
+
+void completion_dedupe_and_bounds() {
+    Reader reader;
+    std::array<std::byte, 24> memory{};
+    const std::array<std::uint64_t, 3> sizes{8, 16, 24};
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch cache(sizes, buffers, reader.callback(), 2);
+    OpenOnExit cleanup{reader};
+    require(reader.calls.empty(), "opt-in constructor started I/O");
+    const std::array predictions{0U, 0U, 1U, 2U};
+    cache.prefetch(predictions);
+    reader.entered(1);
+    const auto loading = cache.stats();
+    require(loading.loading == 1 && loading.queued == 1 && loading.used_bytes == 24,
+            "in-flight queue or byte bound exceeded");
+    require(cache.saved_state().ranked.empty(), "partial read published ready");
+    const std::array duplicate{0U, 1U};
+    cache.prefetch(duplicate);
+    auto demand            = std::async(std::launch::async, [&] { return cache.load(0); });
+    const bool waiting     = until([&] { return cache.stats().waits == 1; });
+    const bool unpublished = demand.wait_for(0ms) != std::future_status::ready;
+    reader.open();
+    const auto lease = demand.get();
+    require(waiting && unpublished, "matching demand did not wait for original bytes");
+    require(lease.has_value(), "matching prefetch was not consumed");
+    verify(cache, *lease);
+    cache.release(*lease);
+    cache.drain();
+    const auto second = cache.load(1);
+    verify(cache, *second);
+    cache.release(*second);
+    const auto complete = cache.stats();
+    require(complete.submitted == 2 && complete.deduplicated == 3 && complete.dropped == 1,
+            "prefetch admission counters");
+    require(complete.reads == 2 && complete.source_loads == 2 && complete.read_bytes == 24 &&
+                complete.hits == 2 && complete.waits == 1 && complete.misses == 0,
+            "prefetch consumption or read counters");
+    require(reader.threads[0] != std::this_thread::get_id() &&
+                reader.threads[0] == reader.threads[1],
+            "prediction reads did not use one background reader");
+    const auto saved = cache.saved_state();
+    cache.reset_stats();
+    const auto reset = cache.stats();
+    require(reset.source_loads == 0 && reset.hits == 0 && reset.used_bytes == 24 &&
+                reset.capacity_bytes == 24 && cache.saved_state().ranked == saved.ranked,
+            "stats reset changed residency");
+}
+
+void loading_and_held_ownership() {
+    Reader reader;
+    reader.open();
+    std::array<std::byte, 24> memory{};
+    const std::array<std::uint64_t, 4> sizes{8, 8, 16, 24};
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch cache(sizes, buffers, reader.callback(), 2);
+    OpenOnExit cleanup{reader};
+    const std::array first{0U};
+    cache.touch(first);
+    const auto held = cache.load(0);
+    require(held.has_value(), "initial held frame missing");
+    {
+        std::lock_guard lock(reader.mutex);
+        reader.allowed = false;
+    }
+    const std::array prediction{2U};
+    cache.prefetch(prediction);
+    reader.entered(2);
+    const std::array replacement{3U};
+    cache.touch(replacement);
+    require(!cache.load(3), "loading or held record evicted");
+    verify(cache, *held);
+    require(cache.stats().used_bytes == 24, "ownership byte accounting");
+    cache.release(*held);
+    require(!cache.load(3), "loading frame evicted after unrelated reader release");
+    reader.open();
+    cache.drain();
+    const auto large = cache.load(3);
+    require(large.has_value() && large->bytes == 24, "exact-size rebalance failed");
+    verify(cache, *large);
+    rejects([&] { cache.release(*held); });
+    cache.release(*large);
+    rejects([&] { cache.release(*large); });
+    require(cache.stats().used_bytes == 24, "rebalance exceeded host budget");
+}
+
+void queued_matching_demand() {
+    Reader reader;
+    std::array<std::byte, 16> memory{};
+    const std::array<std::uint64_t, 2> sizes{8, 8};
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch cache(sizes, buffers, reader.callback(), 2);
+    OpenOnExit cleanup{reader};
+    const std::array keys{0U, 1U};
+    cache.prefetch(keys);
+    reader.entered(1);
+    auto demand            = std::async(std::launch::async, [&] { return cache.load(1); });
+    const bool waited      = until([&] { return cache.stats().waits == 1; });
+    const bool unpublished = demand.wait_for(0ms) != std::future_status::ready;
+    reader.open();
+    const auto lease = demand.get();
+    cache.drain();
+    require(waited && unpublished && lease.has_value(), "queued matching demand did not wait");
+    verify(cache, *lease);
+    cache.release(*lease);
+    require(reader.calls == std::vector<std::uint32_t>{0, 1} && cache.stats().source_loads == 2 &&
+                cache.stats().hits == 1,
+            "queued matching demand issued duplicate source read");
+}
+
+void global_reader_serialization_and_cancel() {
+    Reader reader;
+    std::array<std::byte, 8> first_memory{}, second_memory{}, landing{};
+    const std::array<std::uint64_t, 3> sizes{8, 8, 8};
+    const std::array first_buffers{std::span<std::byte>(first_memory)};
+    const std::array second_buffers{std::span<std::byte>(second_memory)};
+    ExpertPrefetch first(sizes, first_buffers, reader.callback(), 1);
+    ExpertPrefetch second(sizes, second_buffers, reader.callback(), 1);
+    ExpertPrefetch demand_only(sizes, {}, reader.callback());
+    OpenOnExit cleanup{reader};
+    const std::array first_key{0U}, second_key{1U};
+    first.prefetch(first_key);
+    reader.entered(1);
+    second.prefetch(second_key);
+    const bool second_loading = until([&] { return second.stats().loading == 1; });
+    std::promise<void> started;
+    auto entered = started.get_future();
+    auto demand  = std::async(std::launch::async, [&] {
+        started.set_value();
+        demand_only.read_into(2, landing);
+    });
+    entered.wait();
+    const bool demand_queued  = until([&] { return demand_only.stats().waits == 1; });
+    std::size_t blocked_calls = 0;
+    {
+        std::lock_guard lock(reader.mutex);
+        blocked_calls = reader.calls.size();
+    }
+    auto cancellation = std::async(std::launch::async, [&] { second.cancel(); });
+    const bool cancelled_before_release =
+        until([&] { return cancellation.wait_for(0ms) == std::future_status::ready; });
+    const bool blocked_demand = demand.wait_for(0ms) != std::future_status::ready;
+    reader.open();
+    first.drain();
+    demand.get();
+    cancellation.get();
+    second.drain();
+    require(second_loading && demand_queued && cancelled_before_release && blocked_calls == 1 &&
+                blocked_demand && reader.peak_reads == 1 && second.stats().reads == 0 &&
+                second.stats().used_bytes == 0,
+            "source callbacks overlapped across DeepSeek residencies");
+    for (std::size_t offset = 0; offset < landing.size(); ++offset) {
+        require(landing[offset] == original(2, offset), "global demand bytes changed");
+    }
+}
+
+void queued_demand_priority() {
+    Reader reader;
+    std::array<std::byte, 32 * 8> memory{};
+    std::array<std::byte, 8> first_landing{}, second_landing{};
+    std::array<std::uint64_t, 34> sizes;
+    sizes.fill(8);
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch predictions(sizes, buffers, reader.callback(), 32);
+    ExpertPrefetch first_demand(sizes, {}, reader.callback());
+    ExpertPrefetch second_demand(sizes, {}, reader.callback());
+    OpenOnExit cleanup{reader};
+    std::array<std::uint32_t, 32> keys;
+    for (std::uint32_t key = 0; key < keys.size(); ++key) { keys[key] = key; }
+    predictions.prefetch(keys);
+    reader.entered(1);
+    auto first = std::async(std::launch::async, [&] { first_demand.read_into(32, first_landing); });
+    auto second =
+        std::async(std::launch::async, [&] { second_demand.read_into(33, second_landing); });
+    const bool both_queued =
+        until([&] { return first_demand.stats().waits == 1 && second_demand.stats().waits == 1; });
+    const bool first_blocked  = first.wait_for(0ms) != std::future_status::ready;
+    const bool second_blocked = second.wait_for(0ms) != std::future_status::ready;
+    reader.allow_one();
+    reader.entered(2);
+    reader.allow_one();
+    reader.entered(3);
+    std::vector<std::uint32_t> admitted;
+    {
+        std::lock_guard lock(reader.mutex);
+        admitted = reader.calls;
+    }
+    reader.open();
+    first.get();
+    second.get();
+    predictions.drain();
+    const bool demands_first =
+        admitted.size() == 3 && admitted[0] == 0 &&
+        ((admitted[1] == 32 && admitted[2] == 33) || (admitted[1] == 33 && admitted[2] == 32));
+    require(both_queued && first_blocked && second_blocked && demands_first,
+            "waiting demands did not precede the next prediction");
+    require(reader.peak_reads == 1 && reader.calls.size() == 34 && predictions.stats().reads == 32,
+            "priority gate lost reads or overlapped callbacks");
+    for (std::size_t offset = 0; offset < first_landing.size(); ++offset) {
+        require(first_landing[offset] == original(32, offset) &&
+                    second_landing[offset] == original(33, offset),
+                "priority admission changed demand bytes");
+    }
+}
+
+void cancellation_and_reuse() {
+    Reader reader;
+    std::array<std::byte, 24> memory{};
+    const std::array<std::uint64_t, 3> sizes{8, 8, 8};
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch cache(sizes, buffers, reader.callback(), 3);
+    OpenOnExit cleanup{reader};
+    const std::array keys{0U, 1U, 2U};
+    cache.prefetch(keys);
+    reader.entered(1);
+    auto cancellation  = std::async(std::launch::async, [&] { cache.cancel(); });
+    const bool dropped = until([&] { return cache.stats().queued == 0; });
+    const auto active  = cache.stats();
+    const bool joined  = cancellation.wait_for(0ms) != std::future_status::ready;
+    reader.open();
+    cancellation.get();
+    require(dropped && joined && active.used_bytes == 8 && active.loading == 1,
+            "cancel reused active destination before I/O completed");
+    const auto cancelled = cache.stats();
+    require(cancelled.cancelled == 3 && cancelled.reads == 1 && cancelled.used_bytes == 0 &&
+                cache.saved_state().ranked.empty(),
+            "cancel published stale bytes or retained reservations");
+    const std::array next{1U};
+    cache.prefetch(next);
+    cache.drain();
+    const auto lease = cache.load(1);
+    verify(cache, *lease);
+    cache.release(*lease);
+    require(cache.stats().hits == 1 && cache.stats().reads == 2, "cancel poisoned later work");
+}
+
+void worker_error_surfaces_and_releases() {
+    Reader reader;
+    std::array<std::byte, 16> memory{};
+    const std::array<std::uint64_t, 2> sizes{8, 8};
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch cache(sizes, buffers, reader.callback(), 2);
+    OpenOnExit cleanup{reader};
+    const std::array keys{0U, 1U};
+    cache.prefetch(keys);
+    reader.entered(1);
+    auto demand        = std::async(std::launch::async, [&] { return cache.load(0); });
+    const bool waiting = until([&] { return cache.stats().waits == 1; });
+    reader.open(true);
+    rejects([&] { demand.get(); });
+    require(waiting, "error test demand did not reach matching wait");
+    rejects([&] { cache.drain(); });
+    rejects([&] { cache.prefetch(keys); });
+    rejects([&] { cache.load(1); });
+    rejects([&] { cache.touch(keys); });
+    rejects([&] { cache.saved_state(); });
+    rejects([&] { cache.reset_stats(); });
+    rejects([&] { cache.cancel(); });
+    const auto failed = cache.stats();
+    require(failed.errors == 1 && failed.reads == 1 && failed.source_loads == 1 &&
+                failed.cancelled == 1 && failed.used_bytes == 0 && failed.loading == 0 &&
+                failed.queued == 0,
+            "worker error leaked frames or continued queued I/O");
+}
+
+void synchronous_error_and_validation() {
+    Reader reader;
+    reader.open(true);
+    std::array<std::byte, 8> memory{};
+    const std::array<std::uint64_t, 2> sizes{8, 8};
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch cache(sizes, buffers, reader.callback());
+    rejects([&] { cache.load(0); });
+    require(cache.stats().used_bytes == 0, "demand error leaked loading frame");
+    reader.open();
+    const auto lease = cache.load(0);
+    verify(cache, *lease);
+    cache.release(*lease);
+    const std::array invalid{0U, 2U};
+    rejects([&] { cache.prefetch(invalid); });
+    rejects([&] { cache.load(2); });
+    rejects([&] { cache.read_into(0, std::span<std::byte>(memory).first(7)); });
+    rejects([&] { ExpertPrefetch invalid_cache(sizes, buffers, reader.callback(), 1025); });
+    rejects([&] { ExpertPrefetch invalid_cache(sizes, buffers, {}); });
+    require(cache.stats().source_loads == 2, "invalid request performed I/O");
+}
+
+void destructor_joins_reader() {
+    Reader reader;
+    std::array<std::byte, 8> memory{};
+    const std::array<std::uint64_t, 1> sizes{8};
+    const std::array buffers{std::span<std::byte>(memory)};
+    auto cache = std::make_unique<ExpertPrefetch>(sizes, buffers, reader.callback(), 1);
+    OpenOnExit cleanup{reader};
+    const std::array key{0U};
+    cache->prefetch(key);
+    reader.entered(1);
+    std::promise<void> started;
+    auto entered = started.get_future();
+    auto destruction =
+        std::async(std::launch::async, [owned = std::move(cache), &started]() mutable {
+            started.set_value();
+            owned.reset();
+        });
+    entered.wait();
+    const bool joined = destruction.wait_for(0ms) != std::future_status::ready;
+    reader.open();
+    destruction.get();
+    require(joined && reader.calls.size() == 1, "destructor did not join its active reader");
+    const auto stable = memory;
+    std::this_thread::yield();
+    require(memory == stable, "reader retained borrowed RAM after destruction");
+}
+
+void warm_state_and_prediction_serials() {
+    Reader reader;
+    reader.open();
+    std::array<std::byte, 8> memory{};
+    const std::array<std::uint64_t, 2> sizes{8, 8};
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch cache(sizes, buffers, reader.callback(), 1);
+    ExpertPrefetch::SavedState seed{{2, 0}, {0}};
+    cache.seed_counts(seed, 1);
+    require(reader.calls.empty() && cache.saved_state().ranked.empty(),
+            "warm count seed published unread bytes");
+    require(cache.saved_state().counts[0] == 1, "warm count cap ignored");
+    const std::array first{0U};
+    cache.prefetch(first);
+    cache.drain();
+    rejects([&] { cache.seed_counts(seed, 1); });
+    const std::array second{1U};
+    cache.touch(second);
+    const auto replacement = cache.load(1);
+    require(replacement.has_value(), "prediction victim did not rebalance");
+    cache.release(*replacement);
+    cache.touch(first);
+    cache.touch(first);
+    const auto reread = cache.load(0);
+    require(reread.has_value(), "evicted prediction did not reload");
+    verify(cache, *reread);
+    cache.release(*reread);
+    require(cache.stats().hits == 0 && cache.stats().misses == 2 && cache.stats().source_loads == 3,
+            "stale prediction serial counted as a hit");
+}
+
+void multiple_borrowed_regions() {
+    Reader reader;
+    reader.open();
+    std::array<std::byte, 8> small{};
+    std::array<std::byte, 16> large{};
+    const std::array<std::uint64_t, 3> sizes{8, 16, 24};
+    const std::array buffers{std::span<std::byte>(small), std::span<std::byte>(large)};
+    ExpertPrefetch cache(sizes, buffers, reader.callback(), 2);
+    const std::array keys{0U, 1U};
+    cache.prefetch(keys);
+    cache.drain();
+    const auto first = cache.load(0), second = cache.load(1);
+    require(first && second && first->region != second->region, "region ownership changed");
+    verify(cache, *first);
+    verify(cache, *second);
+    require(!cache.load(2), "fragmented or held regions admitted oversized expert");
+    cache.release(*first);
+    cache.release(*second);
+    require(cache.stats().capacity_bytes == 24 && cache.stats().used_bytes == 24,
+            "borrowed region budget changed");
+}
+} // namespace
+
+int main() {
+    try {
+        disabled_and_no_host_tier();
+        completion_dedupe_and_bounds();
+        loading_and_held_ownership();
+        queued_matching_demand();
+        global_reader_serialization_and_cancel();
+        queued_demand_priority();
+        cancellation_and_reuse();
+        worker_error_surfaces_and_releases();
+        synchronous_error_and_validation();
+        destructor_joins_reader();
+        warm_state_and_prediction_serials();
+        multiple_borrowed_regions();
+        std::puts("expert_prefetch=PASS groups=12 CUDA=none payload_IO=none");
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "expert_prefetch=FAIL %s\n", error.what());
+        return 1;
+    }
+}

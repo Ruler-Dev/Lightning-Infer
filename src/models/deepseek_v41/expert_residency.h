@@ -12,14 +12,24 @@ namespace infernix::models::deepseek_v41 {
 
 struct ExpertCacheOptions {
     std::uint64_t device_bytes = 0, host_bytes = 0;
-    std::uint64_t host_reserve_bytes = 8ULL << 30;
-    bool host_auto                   = false;
+    std::uint64_t host_reserve_bytes        = 8ULL << 30;
+    bool host_auto                          = false;
+    bool prefetch                           = false;
+    std::uint32_t prefetch_queue_capacity   = 32;
+    std::uint64_t promotion_bytes_per_round = 0;
+    double promotion_seconds_per_round      = 0;
 };
 
 struct ExpertCacheStats {
     std::uint64_t requests = 0, device_hits = 0, host_hits = 0, source_loads = 0;
     std::uint64_t read_bytes = 0, upload_bytes = 0, device_capacity = 0, host_capacity = 0;
-    std::uint64_t landing_bytes = 0;
+    std::uint64_t landing_bytes      = 0;
+    std::uint64_t prefetch_submitted = 0, prefetch_deduplicated = 0, prefetch_dropped = 0;
+    std::uint64_t prefetch_cancelled = 0, prefetch_hits = 0, prefetch_misses = 0;
+    std::uint64_t prefetch_reads = 0, prefetch_waits = 0, prefetch_errors = 0;
+    std::uint64_t prefetch_queued = 0, prefetch_loading = 0;
+    std::uint64_t promotion_bytes = 0, promotion_skipped = 0;
+    double prefetch_wait_seconds = 0, promotion_seconds = 0;
     double source_seconds = 0, upload_seconds = 0, wait_seconds = 0;
 };
 
@@ -32,6 +42,11 @@ public:
     ExpertResidency(const ExpertResidency&)            = delete;
     ExpertResidency& operator=(const ExpertResidency&) = delete;
     void touch(std::uint32_t layer, std::span<const std::int32_t> experts);
+    void prefetch(std::uint32_t layer, std::span<const std::int32_t> experts);
+    void cancel_prefetch();
+    void drain_prefetch();
+    void begin_round();
+    void reset_stats();
     std::array<Weight, 3> load(std::uint32_t layer, std::uint32_t expert);
     ExpertClassCache::SavedState saved_state() const;
     std::uint32_t warm_start(const ExpertClassCache::SavedState& state, std::uint32_t count_cap,

@@ -1,3 +1,10 @@
+infernix_add_test(infernix_deepseek_v41_prefill_plan_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_plan.cpp")
+infernix_add_test(infernix_deepseek_v41_prefetch_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_prefetch.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/expert_prefetch.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/expert_class_cache.cpp"
+  LIBRARIES infernix_qwen4_exp_expert_cache)
 infernix_add_test(infernix_deepseek_v41_cpu_projection_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/cpu/test_gguf_projection.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/cpu/gguf_projection.cpp"
