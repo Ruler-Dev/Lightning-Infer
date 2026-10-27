@@ -1564,6 +1564,15 @@ passes without CUDA. GPU correctness and throughput are still pending.
 - Optional native `--expert-state-checkpoint-per-step` requires `--expert-state-file` and initialized residency; checkpoints retain exact routing-frequency state before a resource stop. This is recovery, not cache-biased routing.
 - Evidence: external `phase4-fast-20261027-030834` through `phase4-fast-20261027-031155`; resident attempt `phase4-resident-20261027-025739`. Full six-record integrated parity and public-Engine decode profiling remain required after the integration build.
 
+### Integrated qualification, 03:33
+
+- Commit `86e547df` built BelowNormal with four jobs; all 23 selected CPU tests passed in 1.77 s. The integrated opt-in GEMV route then matched all six archived full-vocabulary records bitwise at K24/70 SM; reset/irregular-chunk replay also matched every traced layer and readout. Greedy token 11111 is unchanged (Paris).
+- Run `phase4-resident-20261027-032015`: initial fill 14,562 experts / 125,207,642,112 source bytes / 680.703 s; six prompt positions 33.658 s. Net post-initialization expert reads 807,022,592 bytes across prompt plus replay, not decode. This correctness run requested only its first greedy token and therefore has zero measured decode steps, not a measured zero-SSD decode rate.
+- After replay, tiers were: PRO4000 VRAM 2,161 ready experts / 17,890,467,840 bytes, RAM 6,545 / 54,326,661,120; RTX5080 VRAM 1,172 / 10,627,522,560, RAM 4,157 / 37,842,370,560. Capacities differ from ready occupancy and should not be confused with it.
+- Across both six-position passes: 1,381 CPU misses (1,374 forced by promotion-budget exhaustion), CPU compute 22.955 s, CPU transfers 0.862 s, attention 3.379 s, shared experts 0.700 s, routed GPU compute 0.750 s, handoff 0.00842 s / 1,029,120 bytes. Source/upload totals include startup and are not steady-state costs. These host-wall scopes can overlap.
+- A single public Engine instance is queued for short repeated prompts followed by 4K repeated prompts, with initialized residency, prefix cache and phase deltas. Claude authorized a dedicated 40-minute lease for this run; other guard defaults remain 20 minutes. CPU-only sidecar work now targets exact canonical block dequantization, the measured dominant compute path; no approximate routing or deferred experts are introduced.
+
+
 
 
 
