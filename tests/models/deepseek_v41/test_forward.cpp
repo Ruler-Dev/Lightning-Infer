@@ -193,6 +193,10 @@ int main(int argc, char** argv) {
                 execution_options.reuse_borrowed_decode = false;
             }
             if (argument == "--profile") { execution_options.profile = true; }
+            if (argument == "--profile-attention-ops") {
+                execution_options.profile = true;
+                execution_options.profile_attention_ops = true;
+            }
             if (argument == "--quiet-layers") { quiet_layers = true; }
             if (argument.starts_with("--logits-file=")) {
                 const std::filesystem::path path(argument.substr(14));
@@ -523,6 +527,15 @@ int main(int argc, char** argv) {
         if (execution_options.profile) {
             const auto tiers = program.expert_tiers();
             emit_expert_tier_profile(tiers);
+            const auto operation_segments = program.segment_stats();
+            for (std::size_t index = 0; index < operation_segments.size(); ++index) {
+                for (const auto& operation : operation_segments[index].attention_ops) {
+                    std::printf("deepseek_attention_op cumulative=1 phase=finish segment=%zu "
+                                "op=%s calls=%llu gpu_stream_s=%.9f nested_scopes=1\n",
+                                index, operation.label.c_str(),
+                                static_cast<unsigned long long>(operation.calls), operation.seconds);
+                }
+            }
             std::printf(
                 "profile_host_wall_seconds attention=%.6f shared_experts=%.6f routed_compute=%.6f "
                 "source=%.6f upload=%.6f expert_wait=%.6f layer_trace=%.6f "

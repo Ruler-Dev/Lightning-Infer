@@ -15,6 +15,13 @@ inline void emit_deepseek_v41_profile(const models::deepseek_v41::Program& progr
         const auto segments = program.segment_stats();
         for (std::size_t index = 0; index < segments.size(); ++index) {
             const auto& state = segments[index];
+            for (const auto& operation : state.attention_ops) {
+                std::fprintf(stderr,
+                             "deepseek_attention_op cumulative=1 phase=%s segment=%zu op=%s "
+                             "calls=%llu gpu_stream_s=%.9f nested_scopes=1\n",
+                             phase, index, operation.label.c_str(),
+                             static_cast<unsigned long long>(operation.calls), operation.seconds);
+            }
             std::fprintf(stderr,
                          "deepseek_engram segment=%zu hot_bytes=%llu hits=%llu misses=%llu "
                          "mapped_row_bytes=%llu physical_disk_bytes=unknown\n",

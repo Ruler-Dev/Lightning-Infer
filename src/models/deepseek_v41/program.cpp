@@ -7,6 +7,7 @@
 #include "core/device_guard.h"
 #include "core/host_memory.h"
 #include "models/deepseek_v41/compressor.h"
+#include "models/deepseek_v41/attention_op_profile.h"
 #include "models/deepseek_v41/engram.h"
 #include "models/deepseek_v41/engram_rows.h"
 #include "models/deepseek_v41/expert.h"
@@ -170,6 +171,7 @@ struct SegmentExecution {
     Audit audit;
     ProgramOptions options;
     ProgramStats counters;
+    AttentionOpProfile attention_ops;
     std::unique_ptr<ExpertResidency> residency;
     std::unique_ptr<CpuMissPolicy> cpu_policy;
     CpuLoadMeter cpu_load_meter;
@@ -193,12 +195,14 @@ struct SegmentExecution {
         : model(source), device(execution_device), c(source.config()), ownership(range),
           ordinal(segment), route_prediction(c.num_hidden_layers), capacity(context),
           trace(std::move(hook)), audit(std::move(audit_hook)), options(execution_options),
+          attention_ops(options.profile_attention_ops, execution_device.device),
           workspace(workspace_capacity(source, execution_device, context)),
           engram_rows(source.storage(), c.engram),
           engram_workspace(c.engram.columns(),
                            static_cast<std::size_t>(options.engram_hot_bytes.value_or(0))),
           hashes(source.hasher().rows_per_token()),
           engram_host(c.engram.columns() * EngramRows::row_bytes), read_ring(65 * 4096) {
+        options.profile = options.profile || options.profile_attention_ops;
         device.bind_to_current_thread();
         auto* words         = static_cast<std::int32_t*>(metadata.p);
         token               = Tensor(words, DType::I32, {1});
@@ -513,11 +517,15 @@ struct SegmentExecution {
         auto query_raw = alloc(DType::FP32, c.index_heads * c.index_head_dim),
              query     = alloc(DType::BF16, c.index_heads * c.index_head_dim),
              weights = alloc(DType::FP32, c.index_heads), scores = alloc(DType::FP32, capacity);
-        project(qr, prefix + "indexer/query", query_raw);
+        attention_ops.measure("indexer_query", stream(), [&] {
+            project(qr, prefix + "indexer/query", query_raw);
+        });
         ops::cast_fp32_to_bf16(query_raw, query, stream());
         rotate(query, position, freq, c.index_heads);
         round(query, ops::BlockFloatRounding::E2M1_E8M0);
-        project(input, prefix + "indexer/weights", weights);
+        attention_ops.measure("indexer_weights", stream(), [&] {
+            project(input, prefix + "indexer/weights", weights);
+        });
         scalar(count, static_cast<int>((next + 1) / c.compress_ratios[layer]));
         const auto keys = bank(layers[source].keys, c.index_head_dim, capacity);
         const auto shaped =
@@ -525,17 +533,23 @@ struct SegmentExecution {
         const Tensor* mask = static_cast<int>(layer) > c.candidate_source && c.candidate_source >= 0
                                  ? &candidates
                                  : nullptr;
-        ops::weighted_relu_scores(shaped, weights, keys, count, sequence,
-                                  1 / std::sqrt(float(c.index_head_dim)) /
-                                      std::sqrt(float(c.index_heads)),
-                                  mask, c.candidate_block_size, scores, stream());
+        attention_ops.measure("weighted_relu_scores", stream(), [&] {
+            ops::weighted_relu_scores(shaped, weights, keys, count, sequence,
+                                      1 / std::sqrt(float(c.index_head_dim)) /
+                                          std::sqrt(float(c.index_heads)),
+                                      mask, c.candidate_block_size, scores, stream());
+        });
         if (static_cast<int>(layer) == c.candidate_source) {
             auto scratch = alloc(DType::FP32,
                                  (capacity + c.candidate_block_size - 1) / c.candidate_block_size);
-            ops::prefix_block_candidates(scores, count, c.candidate_block_size, c.candidate_blocks,
-                                         candidates, scratch, stream());
+            attention_ops.measure("prefix_block_candidates", stream(), [&] {
+                ops::prefix_block_candidates(scores, count, c.candidate_block_size, c.candidate_blocks,
+                                             candidates, scratch, stream());
+            });
         }
-        ops::prefix_topk(scores, count, topk, stream());
+        attention_ops.measure("prefix_topk", stream(), [&] {
+            ops::prefix_topk(scores, count, topk, stream());
+        });
     }
 
     void attention(std::uint32_t layer, Tensor& residual, const Tensor* previous,
@@ -546,25 +560,49 @@ struct SegmentExecution {
         const auto attention = prefix + "attention/";
         const auto freq      = frequencies_for(layer);
         auto input32         = alloc(DType::FP32, c.hidden_size);
-        auto input = normalize(residual, prefix + "attention_norm", &input32, previous, c.hc_mult);
+        Tensor input;
+        attention_ops.measure("input_norm", stream(), [&] {
+            input = normalize(residual, prefix + "attention_norm", &input32, previous, c.hc_mult);
+        });
         auto query_a = alloc(DType::FP32, c.q_lora_rank), kv_raw = alloc(DType::FP32, c.head_dim);
-        project(input, attention + "query_a", query_a);
-        project(input, attention + "kv", kv_raw);
+        attention_ops.measure("query_a", stream(), [&] {
+            project(input, attention + "query_a", query_a);
+        });
+        attention_ops.measure("kv_projection", stream(), [&] {
+            project(input, attention + "kv", kv_raw);
+        });
         auto qr32 = alloc(DType::FP32, c.q_lora_rank);
-        auto qr   = normalize(query_a, attention + "query_a_norm", &qr32);
-        auto kv   = normalize(kv_raw, attention + "kv_norm");
-        rotate(kv, position, freq, 1);
-        round(kv, ops::BlockFloatRounding::E4M3_E8M0);
+        Tensor qr, kv;
+        attention_ops.measure("query_kv_norm", stream(), [&] {
+            qr = normalize(query_a, attention + "query_a_norm", &qr32);
+            kv = normalize(kv_raw, attention + "kv_norm");
+        });
+        attention_ops.measure("kv_rope_round", stream(), [&] {
+            rotate(kv, position, freq, 1);
+            round(kv, ops::BlockFloatRounding::E4M3_E8M0);
+        });
         auto window = bank(layers[layer].window, c.head_dim, c.sliding_window);
-        ops::mqa_ring_write(kv, position, sequence, window, stream());
+        attention_ops.measure("window_write", stream(), [&] {
+            ops::mqa_ring_write(kv, position, sequence, window, stream());
+        });
         auto query_raw = alloc(DType::FP32, c.num_attention_heads * c.head_dim),
              query     = alloc(DType::BF16, c.num_attention_heads * c.head_dim);
-        project(qr, attention + "query_b", query_raw);
-        ops::cast_fp32_to_bf16(query_raw, query, stream());
-        rotate(query, position, freq, c.num_attention_heads);
-        if (c.kv_source[layer]) { compress(layer, input, attention, freq); }
+        attention_ops.measure("query_b", stream(), [&] {
+            project(qr, attention + "query_b", query_raw);
+        });
+        attention_ops.measure("query_rope_cast", stream(), [&] {
+            ops::cast_fp32_to_bf16(query_raw, query, stream());
+            rotate(query, position, freq, c.num_attention_heads);
+        });
+        if (c.kv_source[layer]) {
+            attention_ops.measure("compressor", stream(), [&] {
+                compress(layer, input, attention, freq);
+            });
+        }
         if (c.index_source[layer]) {
-            index(layer, qr32, input32, attention, freq, topk, candidates);
+            attention_ops.measure("indexer_total", stream(), [&] {
+                index(layer, qr32, input32, attention, freq, topk, candidates);
+            });
         }
         const auto source = c.kv_source_of(layer);
         Tensor latents;
@@ -576,33 +614,43 @@ struct SegmentExecution {
             {static_cast<int>(c.head_dim), static_cast<int>(c.num_attention_heads), 1});
         auto shaped_output = output.reshape(
             {static_cast<int>(c.head_dim), static_cast<int>(c.num_attention_heads), 1});
-        ops::sparse_mqa(shaped_query, window, position, sequence, vector(attention + "sinks"),
-                        c.sliding_window, c.compress_ratios[layer] ? &latents : nullptr,
-                        c.compress_ratios[layer] ? &topk : nullptr,
-                        1 / std::sqrt(float(c.head_dim)), shaped_output, stream());
-        rotate(output, position, freq, c.num_attention_heads, true);
-        round(output, ops::BlockFloatRounding::E4M3_E8M0);
+        attention_ops.measure("sparse_mqa", stream(), [&] {
+            ops::sparse_mqa(shaped_query, window, position, sequence, vector(attention + "sinks"),
+                            c.sliding_window, c.compress_ratios[layer] ? &latents : nullptr,
+                            c.compress_ratios[layer] ? &topk : nullptr,
+                            1 / std::sqrt(float(c.head_dim)), shaped_output, stream());
+        });
+        attention_ops.measure("output_rope_round", stream(), [&] {
+            rotate(output, position, freq, c.num_attention_heads, true);
+            round(output, ops::BlockFloatRounding::E4M3_E8M0);
+        });
         auto latent           = alloc(DType::FP32, c.o_groups * c.o_lora_rank);
         const auto& whole     = model.weight(attention + "output_a");
         const int group_width = c.num_attention_heads * c.head_dim / c.o_groups;
-        for (std::uint32_t group = 0; group < c.o_groups; ++group) {
-            auto part            = whole;
-            const auto row_bytes = whole.payload_bytes / whole.n;
-            part.qdata =
-                static_cast<const std::byte*>(whole.qdata) + group * c.o_lora_rank * row_bytes;
-            part.n = part.shape[0] = part.padded_shape[0] = c.o_lora_rank;
-            Tensor grouped(static_cast<std::uint16_t*>(output.data) + group * group_width,
-                           DType::BF16, {group_width, 1});
-            auto result = matrix(static_cast<float*>(latent.data) + group * c.o_lora_rank,
-                                 DType::FP32, c.o_lora_rank);
-            ops::projection_fp32(grouped, part, result, stream());
-        }
+        attention_ops.measure("output_a", stream(), [&] {
+            for (std::uint32_t group = 0; group < c.o_groups; ++group) {
+                auto part            = whole;
+                const auto row_bytes = whole.payload_bytes / whole.n;
+                part.qdata =
+                    static_cast<const std::byte*>(whole.qdata) + group * c.o_lora_rank * row_bytes;
+                part.n = part.shape[0] = part.padded_shape[0] = c.o_lora_rank;
+                Tensor grouped(static_cast<std::uint16_t*>(output.data) + group * group_width,
+                               DType::BF16, {group_width, 1});
+                auto result = matrix(static_cast<float*>(latent.data) + group * c.o_lora_rank,
+                                     DType::FP32, c.o_lora_rank);
+                ops::projection_fp32(grouped, part, result, stream());
+            }
+        });
         auto latent16 = alloc(DType::BF16, c.o_groups * c.o_lora_rank),
              result   = alloc(DType::FP32, c.hidden_size);
-        ops::cast_fp32_to_bf16(latent, latent16, stream());
-        project(latent16, attention + "output_b", result);
-        ops::manifold_hc_post(result, coefficients.post, coefficients.comb, c.hc_mult, residual,
-                              stream());
+        attention_ops.measure("output_b", stream(), [&] {
+            ops::cast_fp32_to_bf16(latent, latent16, stream());
+            project(latent16, attention + "output_b", result);
+        });
+        attention_ops.measure("hc_post", stream(), [&] {
+            ops::manifold_hc_post(result, coefficients.post, coefficients.comb, c.hc_mult, residual,
+                                  stream());
+        });
         audit_sublayer(layer, true, before, input, result, coefficients, residual);
     }
 
@@ -935,6 +983,7 @@ struct SegmentExecution {
                     attention(layer, residual, layer ? &previous : nullptr, attention_coefficients,
                               topk, candidates, prefix);
                 });
+                attention_ops.collect_after_sync();
                 const auto ffn_coefficients = coefficients(residual, prefix + "hc_ffn/");
                 auto input32                = alloc(DType::FP32, c.hidden_size);
                 auto input                  = normalize(residual, prefix + "ffn_norm", &input32,
@@ -1032,6 +1081,7 @@ struct SegmentExecution {
                 attention(layer, residual, has_previous ? &previous : nullptr,
                           attention_coefficients, topk, candidates, prefix);
             });
+            attention_ops.collect_after_sync();
             const auto ffn_coefficients = coefficients(residual, prefix + "hc_ffn/");
             ffn(layer, residual, attention_coefficients.pre, ffn_coefficients, prefix);
             CUDA_CHECK(cudaMemcpyAsync(previous.data, ffn_coefficients.pre.data, previous.bytes(),
@@ -1545,6 +1595,20 @@ std::vector<float> Program::prefill(std::span<const std::int32_t> tokens) {
             const auto plan = plan_prefill_memory(
                 geometry, devices, static_cast<std::uint32_t>(tokens.size() - begin),
                 {impl_->options.prefill_headroom_bytes, impl_->options.prefill_scratch_bytes});
+            if (impl_->options.profile) {
+                for (const auto& memory : plan.devices) {
+                    std::fprintf(stderr,
+                                 "deepseek_prefill_plan begin=%zu remaining=%zu chunk=%u "
+                                 "device=%d budget_bytes=%llu fixed_bytes=%llu "
+                                 "bytes_per_column=%llu column_capacity=%llu\n",
+                                 begin, tokens.size() - begin, plan.chunk_columns, memory.device,
+                                 static_cast<unsigned long long>(memory.budget_bytes),
+                                 static_cast<unsigned long long>(memory.fixed_bytes),
+                                 static_cast<unsigned long long>(memory.bytes_per_column),
+                                 static_cast<unsigned long long>(memory.column_capacity));
+                }
+                std::fflush(stderr);
+            }
             if (!plan.chunk_columns) {
                 throw std::runtime_error("DeepSeek prefill: scratch budget cannot fit one column");
             }
@@ -1718,6 +1782,9 @@ std::vector<ProgramStats> Program::segment_stats() const {
     std::vector<ProgramStats> result;
     for (const auto& segment : impl_->segments) {
         auto counters                = segment->counters;
+        for (const auto& [label, timing] : segment->attention_ops.totals()) {
+            counters.attention_ops.push_back({label, timing.calls, timing.seconds});
+        }
         const auto engram            = segment->engram_workspace.counters();
         counters.engram_hot_bytes    = segment->engram_workspace.hot_cache_bytes();
         counters.engram_hits         = engram.cache_hits;
@@ -1792,6 +1859,16 @@ ProgramStats Program::stats() const {
         result.engram_misses += counters.engram_misses;
         result.engram_mapped_bytes += counters.engram_mapped_bytes;
         result.attention_seconds += counters.attention_seconds;
+        for (const auto& operation : counters.attention_ops) {
+            auto found = std::find_if(result.attention_ops.begin(), result.attention_ops.end(),
+                                      [&](const auto& total) { return total.label == operation.label; });
+            if (found == result.attention_ops.end()) {
+                result.attention_ops.push_back(operation);
+            } else {
+                found->calls += operation.calls;
+                found->seconds += operation.seconds;
+            }
+        }
         result.shared_expert_seconds += counters.shared_expert_seconds;
         result.routed_compute_seconds += counters.routed_compute_seconds;
         result.trace_seconds += counters.trace_seconds;

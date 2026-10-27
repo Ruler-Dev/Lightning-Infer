@@ -6,6 +6,7 @@
 #include <map>
 #include <type_traits>
 #include "models/registry.h"
+#include "models/deepseek_v41/attention_op_profile.h"
 
 #include <array>
 #include <cmath>
@@ -204,6 +205,7 @@ void sampling_and_contract() {
                                                    {"INFERNIX_DEEPSEEK_CPU_FAST_BLOCKS", "1"},
                                                    {"INFERNIX_DEEPSEEK_CPU_FAST_BLOCKS_0", "0"},
                                                    {"INFERNIX_DEEPSEEK_FAST_EXPERTS", "1"},
+                                                   {"INFERNIX_DEEPSEEK_PROFILE_ATTENTION_OPS", "1"},
                                                    {"INFERNIX_DEEPSEEK_CPU_MISS_1", "upload"},
                                                    {"INFERNIX_DEEPSEEK_PROMOTION_BYTES", "64"}};
     const auto read = [&](std::string_view name) -> std::optional<std::string> {
@@ -219,6 +221,8 @@ void sampling_and_contract() {
     require(native.cpu_miss.workers == 6 && native.segment_cpu_miss.size() == 2 &&
                 native.segment_cpu_miss[1].mode == models::deepseek_v41::CpuMissMode::upload,
             "global and segment CPU options");
+    require(native.profile && native.profile_attention_ops,
+            "per-op GPU profiling enables the existing synchronization boundary");
     require(native.fast_experts && native.cpu_miss.fast_blocks &&
                 !native.segment_cpu_miss[0].fast_blocks && native.segment_cpu_miss[1].fast_blocks,
             "measured exact fast paths are explicit and preserve segment overrides");
@@ -255,6 +259,18 @@ void sampling_and_contract() {
 
 int main() {
     try {
+        models::deepseek_v41::AttentionOpProfile inactive(false, -123);
+        int calls = 0;
+        inactive.measure("outer", nullptr, [&] {
+            ++calls;
+            inactive.measure("inner", nullptr, [&] { ++calls; });
+        });
+        rejects([&] {
+            inactive.measure("throwing", nullptr, [] { throw std::runtime_error("expected"); });
+        });
+        inactive.collect_after_sync();
+        require(calls == 2 && inactive.totals().empty(),
+                "disabled per-op profiling preserves execution without CUDA calls");
         score_alignment();
         score_boundaries();
         options_and_dispatch();

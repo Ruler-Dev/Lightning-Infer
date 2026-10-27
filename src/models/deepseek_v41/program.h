@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 
 namespace infernix::models::deepseek_v41 {
 
@@ -33,6 +34,7 @@ struct ProgramOptions {
     std::uint64_t prefill_scratch_bytes  = 0;
     std::uint64_t prefill_headroom_bytes = 1ULL << 30;
     bool profile                         = false;
+    bool profile_attention_ops           = false;
     bool fast_experts                    = false;
     bool layer_walk_prefill              = false;
     int prefill_moe_device               = -1;
@@ -41,7 +43,14 @@ struct ProgramOptions {
     std::vector<ExpertCacheOptions> segment_experts;
 };
 
+struct AttentionOpTiming {
+    std::string label;
+    std::uint64_t calls = 0;
+    double seconds = 0;
+};
+
 struct ProgramStats {
+    std::vector<AttentionOpTiming> attention_ops;
     ExpertCacheStats experts;
     std::uint64_t engram_hot_bytes = 0, engram_hits = 0, engram_misses = 0, engram_mapped_bytes = 0;
     double attention_seconds = 0, shared_expert_seconds = 0, routed_compute_seconds = 0;

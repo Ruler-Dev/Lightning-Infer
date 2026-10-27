@@ -1596,6 +1596,12 @@ Whole-request tier fractions: VRAM 663/1865 (35.55%) -> 1744/1865 (93.51%); RAM 
 
 The GPU guard stopped before 4K after retroactively reading the first cold decode checkpoint. Unlike its native per-step branch, the Engine checkpoint branch had not implemented the documented three-step warmup. External guard now exempts exactly those first three computed decode steps; the 64 MiB/token limit remains unchanged afterward, and missing a checkpoint at the warmup boundary fails closed. Eleven CPU guard regressions pass, including replay of the actual archived run. Public 4K and realistic multi-turn measurements remain pending; do not call this a complete performance phase.
 
+### 2026-10-27 — opt-in attention operation attribution
+
+Add INFERNIX_DEEPSEEK_PROFILE_ATTENTION_OPS=1 (native --profile-attention-ops), which enables existing host profiling boundaries and records reused CUDA event pairs around attention projections, normalization/RoPE, compressor, indexer/weighted ReLU/candidate/top-k, sparse MQA and output projection/post. No per-operation synchronization is introduced. Events are collected after the existing whole-attention synchronization. Stream elapsed durations can include host enqueue gaps and nested scopes (indexer_total includes its children); they are not exclusive kernel timings or a speed optimization. Default-off route allocates no events and executes the same callables. Disabled execution, nesting and exception propagation are checked by the CPU Engine adapter test. GPU timing/call-count qualification is pending a short reserved run.
+
+Also print each actual prefill chunk plan (budget/fixed bytes/bytes per column/capacity) before execution. A six-token Engine request reporting max_chunk=5 does not by itself prove memory limits because the Engine may slice the last token separately. Do not change reserves or claim a planner bug until this telemetry and the call chain establish it. The 4K retry in phase4-engine-profile-20261027-042428 was stopped prudentially at 04:42:38 after high ongoing source I/O; no completed 4K decode/prefill rate is available. Warm short repeat reproduced 5.521545 tok/s with unchanged IDs.
+
 
 
 
