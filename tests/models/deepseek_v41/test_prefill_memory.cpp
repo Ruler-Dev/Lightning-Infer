@@ -227,6 +227,59 @@ void test_lifetimes_and_resident_arena() {
             "colocated owner and borrowed MoE must coexist");
 }
 
+// Residency-aware placement (owner_routed_storage): every owner keeps routed slots for all of its
+// columns and combines locally; during an owner's layers the worker holds only the borrowed input
+// and packed outputs (at worst every route) and never the owner's shared-expert weights.
+void test_owner_routed_storage() {
+    const auto geometry = release_geometry();
+    PrefillMemoryOptions local;
+    local.owner_routed_storage = true;
+    for (const auto worker_first : {false, true}) {
+        auto devices = split_devices();
+        devices[0].segment_count  = 2;
+        devices[1].borrowed_shared_weights_bytes = 0;
+        devices[0].free_bytes = devices[1].free_bytes = 32ULL * 1024 * 1024 * 1024;
+        if (worker_first) { std::swap(devices[0], devices[1]); }
+        const auto owner  = worker_first ? 1 : 0;
+        const auto worker = 1 - owner;
+        for (const auto columns : {1U, 23U, 128U, 129U, 4096U, 17000U}) {
+            const auto plan = plan_prefill_memory(geometry, devices, columns, local);
+            require(plan.chunk_columns == columns, "owner routed storage budget too small");
+            require(plan.devices[owner].peak_moe_bytes_per_column ==
+                        plan.terms.routed_moe_bytes_per_column,
+                    "owner must be charged its routed slots");
+            const auto legacy = plan_prefill_memory(geometry, devices, columns);
+            require(plan.devices[worker].bytes_per_column == legacy.devices[worker].bytes_per_column &&
+                        plan.devices[worker].fixed_bytes == legacy.devices[worker].fixed_bytes,
+                    "worker charge must not change");
+            std::vector<std::uint64_t> live(devices.size()), peak(devices.size());
+            const std::uint64_t count = columns;
+            live[owner] = devices[owner].segment_count * oracle_frame(geometry) * count;
+            live[worker] = devices[worker].segment_count * oracle_frame(geometry) * count;
+            for (std::size_t index = 0; index < devices.size(); ++index) {
+                peak[index] = live[index];
+            }
+            // Owner layers: owner PromptMoe with routed slots; worker borrowed input + packed
+            // outputs. Worker layers: worker PromptMoe with routed slots.
+            peak[owner] += oracle_moe(geometry, columns, true);
+            peak[worker] = (std::max)(
+                peak[worker] + count * geometry.hidden_size * 2 +
+                    count * geometry.top_k_experts * geometry.hidden_size * 4,
+                live[worker] + oracle_moe(geometry, columns, true));
+            for (std::size_t index = 0; index < devices.size(); ++index) {
+                require(plan.devices[index].planned_bytes >= peak[index],
+                        "owner routed storage live bytes omitted");
+            }
+            check_maximal(plan, columns);
+        }
+    }
+    auto devices = split_devices();
+    devices[0].free_bytes = 240000ULL * 100;
+    const auto tight = plan_prefill_memory(geometry, devices, 1000, local);
+    require(tight.devices[0].bytes_per_column == 240000 && tight.chunk_columns == 100,
+            "owner routed column charge (frame 86272 + routed 153728)");
+}
+
 void test_monotonicity_and_exhaustive_capacity() {
     const PrefillMemoryGeometry geometry{7, 3, 2, 5, 3, 3, 1000};
     auto devices = split_devices();
@@ -522,6 +575,7 @@ int main() {
         test_geometry();
         test_budget_boundaries();
         test_lifetimes_and_resident_arena();
+        test_owner_routed_storage();
         test_monotonicity_and_exhaustive_capacity();
         test_chunk_sequence();
         test_attention_scratch_budget();

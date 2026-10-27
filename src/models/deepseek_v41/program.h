@@ -26,7 +26,43 @@ struct SublayerTrace {
     std::span<const float> route_weights;
 };
 
+// Exact execution-schedule switches (WP3). Each one changes only when the host waits and where an
+// expert is computed, never which experts are routed or how any value is computed: every expert
+// output is produced by the same kernels/canonical CPU code from the same bytes, and the routed sum
+// is accumulated in the same route order. All default to the previous behaviour and may be changed
+// between calls with Program::set_toggles (in-process A/B gates).
+struct ProgramToggles {
+    // timed() scopes record CUDA event pairs that are read once per step/prefill instead of
+    // synchronizing the device twice per scope (INFERNIX_DEEPSEEK_EVENT_PROFILE).
+    bool event_profile = false;
+    // Per-step attribution line (wall vs traced scopes) when profiling
+    // (INFERNIX_DEEPSEEK_STEP_PROFILE; also printed whenever event_profile is on).
+    bool step_profile = false;
+    // record_layer keeps the first non-finite layer index on the device and reads it once per
+    // step/prefill segment instead of one sync plus residual download per layer
+    // (INFERNIX_DEEPSEEK_DEVICE_FINITE_CHECK). Layer traces keep the synchronous path.
+    bool device_finite_check = false;
+    // Routing ids are copied asynchronously into pinned memory; the host waits for that copy only,
+    // so the shared expert keeps running (INFERNIX_DEEPSEEK_ASYNC_ROUTING).
+    bool async_routing = false;
+    // CPU lane: one pinned download of the layer input per layer for all CPU experts, outputs packed
+    // into pinned memory and returned with one asynchronous upload, no device synchronization per
+    // expert; routed contributions are combined after all routes in route order
+    // (INFERNIX_DEEPSEEK_CPU_LANE_IO).
+    bool cpu_lane_io = false;
+    // CPU lane overlap: the first CPU expert of a layer runs on a helper thread while the host
+    // launches the layer's VRAM-resident experts (implies cpu_lane_io;
+    // INFERNIX_DEEPSEEK_CPU_LANE_OVERLAP).
+    bool cpu_lane_overlap = false;
+    // Layer-walk prefill computes the owner segment's shared expert and its VRAM-resident routed
+    // experts on the owner device; only the other experts and activations cross the link. Used
+    // for a chunk only when the owner's extra routed slots do not shrink that chunk
+    // (INFERNIX_DEEPSEEK_PREFILL_LOCAL_MOE).
+    bool prefill_local_moe = false;
+};
+
 struct ProgramOptions {
+    ProgramToggles toggles;
     ExpertCacheOptions experts;
     CpuMissOptions cpu_miss;
     std::vector<CpuMissOptions> segment_cpu_miss;
@@ -73,6 +109,16 @@ struct ProgramStats {
     double predicted_cpu_seconds = 0, predicted_upload_seconds = 0;
     double observed_cpu_load = 0, calibrated_cpu_gflops = 0;
     std::uint64_t prefill_chunks = 0, maximum_prefill_chunk = 0;
+    // Attribution (WP3). steps/step_wall_seconds: Program::step calls and their host wall time;
+    // span_seconds: per segment, the device-stream span of its layers per step (event profile) or
+    // the host time of its layer loop otherwise; host_syncs: blocking host waits issued by the
+    // Program itself (device/event synchronizations and blocking copies; residency-internal waits
+    // are not included); expert_loads: residency loads (each currently settles the device once);
+    // cpu_lane_wait_seconds: host time spent waiting for the overlapped CPU expert after the GPU
+    // work of its layer had been launched.
+    std::uint64_t steps = 0, host_syncs = 0, expert_loads = 0;
+    double step_wall_seconds = 0, span_seconds = 0, cpu_lane_wait_seconds = 0;
+    std::uint64_t cpu_lane_overlaps = 0;
 };
 
 class ProgramStateCapacityError : public std::runtime_error {
@@ -127,6 +173,20 @@ public:
                                      bool preserve_live_counts = false);
     std::uint32_t warm_start_experts(const ExpertClassCache::SavedState& state,
                                      std::uint32_t count_cap, std::uint32_t max_keys);
+    // ---- WP5 runtime option reload (between requests only) --------------------------------
+    // Applies the runtime-switchable fields of `requested` (profile, fast_experts, fast_dense,
+    // reuse_promotions, check_layer_finite, batch_borrowed_decode, cpu_miss/segment_cpu_miss,
+    // toggles via set_toggles, the CPU library's default fused/tile kernel) to the program and
+    // every segment, and rebuilds each segment's CPU miss policy from its cost options so
+    // calibration restarts from the same state. Every other field is construction-only and
+    // ignored (callers reject such changes, see runtime::deepseek_v41_runtime_switchable).
+    // Validates before mutating; throws on error.
+    void update_runtime_options(const ProgramOptions& requested);
+    // ---- end WP5 runtime option reload ----------------------------------------------------
+    // ---- WP3 exact schedule switches (between calls only; next step/prefill uses them) -----
+    void set_toggles(const ProgramToggles& toggles);
+    ProgramToggles toggles() const noexcept;
+    // ---- end WP3 ------------------------------------------------------------------------------
 
 private:
     struct Impl;

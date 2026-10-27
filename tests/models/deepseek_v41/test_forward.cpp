@@ -14,6 +14,7 @@
 #include <fstream>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <type_traits>
 
@@ -79,6 +80,39 @@ int main(int argc, char** argv) {
         std::ofstream trace_output, logits_output;
         bool quiet_layers = false, prefix_replay = false;
         ProgramOptions execution_options;
+        // WP3 in-process A/B: --toggles=LIST sets the first pass, --toggle-ab=LIST the second.
+        std::optional<ProgramToggles> toggle_ab;
+        const auto parse_toggles = [](std::string_view list) {
+            ProgramToggles toggles;
+            std::stringstream names{std::string(list)};
+            std::string name;
+            while (std::getline(names, name, ',')) {
+                const bool all = name == "all";
+                bool known     = all || name == "none";
+                const auto set = [&](const char* key, bool& field) {
+                    if (all || name == key) {
+                        field = true;
+                        known = true;
+                    }
+                };
+                set("event_profile", toggles.event_profile);
+                set("step_profile", toggles.step_profile);
+                set("device_finite_check", toggles.device_finite_check);
+                set("async_routing", toggles.async_routing);
+                set("cpu_lane_io", toggles.cpu_lane_io);
+                set("cpu_lane_overlap", toggles.cpu_lane_overlap);
+                set("prefill_local_moe", toggles.prefill_local_moe);
+                if (!known) { throw std::invalid_argument("unknown toggle: " + name); }
+            }
+            return toggles;
+        };
+        for (int index = 4; index < argc; ++index) {
+            const std::string_view argument(argv[index]);
+            if (argument.starts_with("--toggles=")) {
+                execution_options.toggles = parse_toggles(argument.substr(10));
+            }
+            if (argument.starts_with("--toggle-ab=")) { toggle_ab = parse_toggles(argument.substr(12)); }
+        }
         std::vector<std::uint64_t> segment_upload_bytes;
         std::vector<double> segment_upload_seconds;
         std::filesystem::path expert_state_path;
@@ -208,6 +242,11 @@ int main(int argc, char** argv) {
                 if (!logits_output) { throw std::runtime_error("cannot create logit output"); }
             }
             if (argument == "--layer-walk-prefill") { execution_options.layer_walk_prefill = true; }
+            // WP3: production residency paths for the in-process toggle A/B.
+            if (argument == "--exclusive-tiers") { execution_options.experts.exclusive_tiers = true; }
+            if (argument == "--batch-borrowed-decode") {
+                execution_options.batch_borrowed_decode = true;
+            }
             if (argument == "--no-layer-checks") { execution_options.check_layer_finite = false; }
             if (argument.starts_with("--expert-state-file=")) {
                 expert_state_path = std::string(argument.substr(20));
@@ -377,6 +416,7 @@ int main(int argc, char** argv) {
                 if (!logits_output) { throw std::runtime_error("cannot write logit output"); }
             }
         };
+        std::vector<std::vector<float>> pass_logits; // first-pass logits for --toggle-ab
         const auto forward = [&](std::int32_t token, const char* phase) {
             const auto position     = program.position();
             const auto started      = std::chrono::steady_clock::now();
@@ -384,6 +424,7 @@ int main(int argc, char** argv) {
             auto result             = program.step(token);
             const auto seconds =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+            if (toggle_ab) { pass_logits.push_back(result); }
             write_logits(position, result);
             checkpoint_experts();
             if (expert_initialize) {
@@ -402,6 +443,7 @@ int main(int argc, char** argv) {
         const auto prompt_started      = std::chrono::steady_clock::now();
         if (execution_options.layer_walk_prefill && !replay_enabled) {
             logits = program.prefill(prompt);
+            if (toggle_ab) { pass_logits.push_back(logits); }
             write_logits(static_cast<std::uint32_t>(prompt.size() - 1), logits);
             checkpoint_experts();
             std::puts("prompt_scoring=last_logits_only_layer_walk");
@@ -501,6 +543,45 @@ int main(int argc, char** argv) {
                     "vocabulary logits or layer traces differ across chunk replay");
             }
             std::puts("reset_and_irregular_chunks=BIT_IDENTICAL");
+        }
+        if (toggle_ab) {
+            // Same prompt and greedy continuation again with the second toggle set (after the
+            // first pass changed the expert tiers): every vocabulary logit must match bitwise and,
+            // unless --quiet-layers, every layer residual hash (the trace hook compares them).
+            const auto first = program.toggles();
+            program.reset();
+            program.set_toggles(*toggle_ab);
+            replaying = !quiet_layers;
+            std::size_t record = 0;
+            const auto compare = [&](const std::vector<float>& actual) {
+                if (record >= pass_logits.size() || actual.size() != pass_logits[record].size() ||
+                    std::memcmp(actual.data(), pass_logits[record].data(), actual.size() * 4) != 0) {
+                    throw std::runtime_error("toggle A/B logits differ at record " +
+                                             std::to_string(record));
+                }
+                ++record;
+            };
+            if (execution_options.layer_walk_prefill && !replay_enabled) {
+                compare(program.prefill(prompt));
+            } else {
+                for (const auto token : prompt) { compare(program.step(token)); }
+            }
+            for (std::size_t index = 0; index + 1 < greedy_ids.size(); ++index) {
+                compare(program.step(greedy_ids[index]));
+            }
+            if (record != pass_logits.size()) {
+                throw std::runtime_error("toggle A/B replayed a different record count");
+            }
+            const auto& second = *toggle_ab;
+            std::printf("toggle_ab=BIT_IDENTICAL records=%zu layer_traces=%d first=%d%d%d%d%d%d%d "
+                        "second=%d%d%d%d%d%d%d (event,step,finite,async,lane_io,overlap,prefill)\n",
+                        record, replaying ? 1 : 0, first.event_profile, first.step_profile,
+                        first.device_finite_check, first.async_routing, first.cpu_lane_io,
+                        first.cpu_lane_overlap, first.prefill_local_moe, second.event_profile,
+                        second.step_profile, second.device_finite_check, second.async_routing,
+                        second.cpu_lane_io, second.cpu_lane_overlap, second.prefill_local_moe);
+            std::fflush(stdout);
+            replaying = false;
         }
         std::printf(
             "expert_runtime_read_bytes=%llu initial_read_bytes=%llu\n",

@@ -32,6 +32,12 @@ struct PrefillMemoryDevice {
 struct PrefillMemoryOptions {
     std::uint64_t reserve_headroom_bytes = 0;
     std::uint64_t prefill_scratch_bytes = 0;
+    // Residency-aware placement (ProgramToggles::prefill_local_moe): every owner segment keeps
+    // packed routed outputs for all of its columns (it combines locally), so non-worker devices
+    // are charged the routed MoE term instead of the owner term. The worker's per-column peak is
+    // unchanged (its borrowed input plus packed outputs never exceed the routed term) and the
+    // caller passes no borrowed shared-expert bytes because shared experts stay on their owner.
+    bool owner_routed_storage = false;
 };
 
 struct PrefillMemoryTerms {
@@ -198,7 +204,9 @@ inline PrefillMemoryPlan plan_prefill_memory(const PrefillMemoryGeometry& geomet
                                geometry.attention_tile_scratch_bytes);
         plan.retained_frames_bytes_per_column =
             multiply(result.terms.frame_bytes_per_column, device.segment_count);
-        plan.peak_moe_bytes_per_column = result.terms.owner_moe_bytes_per_column;
+        plan.peak_moe_bytes_per_column = options.owner_routed_storage
+                                             ? result.terms.routed_moe_bytes_per_column
+                                             : result.terms.owner_moe_bytes_per_column;
         if (device.moe_worker) {
             plan.required_tile_workspace_bytes = result.terms.tile_workspace_bytes;
             if (device.resident_worker_workspace_bytes < plan.required_tile_workspace_bytes) {
