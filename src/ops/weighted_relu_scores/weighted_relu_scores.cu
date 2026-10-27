@@ -94,10 +94,10 @@ __global__ void score_kernel(Arguments args) {
 void weighted_relu_scores(const Tensor& query, const Tensor& weights, const Tensor& keys,
                           const Tensor& counts, const Tensor& sequences, float scale,
                           const Tensor* candidates, std::int32_t block_size, Tensor& out,
-                          cudaStream_t stream) {
+                          cudaStream_t stream, std::int32_t maximum_count) {
     const int width = query.ne[0], heads = query.ne[1], tokens = query.ne[2], rows = keys.ne[1];
     if (width < 1 || width > 128 || heads < 1 || heads > 32 || !std::isfinite(scale) ||
-        block_size <= 0) {
+        block_size <= 0 || maximum_count < -1 || maximum_count > rows) {
         throw std::invalid_argument("weighted ReLU scores: invalid geometry or scale");
     }
     volume(query, width, heads, tokens);
@@ -110,6 +110,8 @@ void weighted_relu_scores(const Tensor& query, const Tensor& weights, const Tens
         const auto blocks = (std::int64_t(rows) + block_size - 1) / block_size;
         matrix(*candidates, DType::I32, static_cast<int>((blocks + 31) / 32), tokens);
     }
+    const auto scheduled_rows = maximum_count < 0 ? rows : maximum_count;
+    if (!scheduled_rows) { return; }
     Arguments args{static_cast<const __nv_bfloat16*>(query.data),
                    static_cast<const float*>(weights.data),
                    static_cast<const __nv_bfloat16*>(keys.data),
@@ -125,11 +127,11 @@ void weighted_relu_scores(const Tensor& query, const Tensor& weights, const Tens
                    out.nb[1] / 4,
                    width,
                    heads,
-                   rows,
+                   scheduled_rows,
                    tokens,
                    block_size,
                    scale};
-    const auto jobs = std::int64_t(rows) * tokens;
+    const auto jobs = std::int64_t(scheduled_rows) * tokens;
     score_kernel<<<static_cast<unsigned>(std::min<std::int64_t>((jobs + 3) / 4, 65535)), 128, 0,
                    stream>>>(args);
     CUDA_CHECK(cudaGetLastError());

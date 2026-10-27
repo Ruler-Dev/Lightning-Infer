@@ -15,6 +15,7 @@ struct PrefillMemoryGeometry {
     std::uint64_t hidden_size = 0, hc_mult = 0, top_k_experts = 0;
     std::uint64_t moe_intermediate_size = 0, index_topk = 0;
     std::uint64_t candidate_block_size = 0, context_capacity = 0;
+    std::uint64_t attention_scratch_bytes_per_column = 0;
 };
 
 struct PrefillMemoryDevice {
@@ -90,6 +91,18 @@ prefill_borrowed_shared_bytes(const std::array<std::uint64_t, 3>& payload_bytes)
         bytes = prefill_memory_detail::add(bytes, prefill_memory_detail::aligned(payload));
     }
     return bytes;
+}
+
+inline std::uint64_t prefill_attention_scratch_bytes(std::uint64_t head_dim,
+                                                      std::uint64_t heads,
+                                                      std::uint64_t streams) {
+    using namespace prefill_memory_detail;
+    if (!head_dim || !heads || !streams) {
+        throw std::invalid_argument("DeepSeek prefill attention: zero geometry");
+    }
+    const auto attention = multiply(head_dim, add(multiply(heads, 4), 2));
+    const auto coefficients = multiply(add(multiply(streams, 3), multiply(streams, streams)), 4);
+    return add(add(attention, coefficients), 3 * sizeof(std::int32_t));
 }
 
 inline PrefillMemoryTerms prefill_memory_terms(const PrefillMemoryGeometry& geometry) {
@@ -180,8 +193,9 @@ inline PrefillMemoryPlan plan_prefill_memory(const PrefillMemoryGeometry& geomet
                 }
             }
         }
-        plan.bytes_per_column =
-            add(plan.retained_frames_bytes_per_column, plan.peak_moe_bytes_per_column);
+        plan.bytes_per_column = add(
+            add(plan.retained_frames_bytes_per_column, plan.peak_moe_bytes_per_column),
+            geometry.attention_scratch_bytes_per_column);
         plan.column_capacity = plan.budget_bytes > plan.fixed_bytes
                                    ? (plan.budget_bytes - plan.fixed_bytes) / plan.bytes_per_column
                                    : 0;

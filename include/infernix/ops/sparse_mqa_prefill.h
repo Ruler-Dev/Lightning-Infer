@@ -1,0 +1,46 @@
+#pragma once
+
+#include "infernix/ops/sparse_mqa.h"
+
+namespace infernix::ops {
+
+/**
+ * Op: causal sparse MQA over one sequence's immutable previous ring and chunk.
+ * BF16 query/out [D,H,T], old_window [D,R,1], chunk_kv [D,T], FP32 sinks [H].
+ * Column t has global position p=begin+t and attends global positions
+ * max(0,p-W+1)..p, in that order. A position g<begin reads physical slot g%R
+ * in old_window; g>=begin reads chunk_kv[:,g-begin]. old_window is the snapshot
+ * immediately BEFORE begin: each max(0,begin-W+1)<=g<begin must be in slot g%R.
+ * This snapshot and chunk_kv must remain unchanged until the Op completes.
+ * T may exceed R; future chunk columns never replace rows needed by earlier ones.
+ *
+ * Optional BF16 compressed [D,C,1] and I32 selected [K,T] appear together.
+ * Optional contiguous I32 selected_counts [T] gives each column's logical list
+ * length in [0,K]; absent counts mean K. Counts require the bank/list pair.
+ * Only that prefix is visited; -1 holes are skipped, duplicates retain mass.
+ * Entries in each visited prefix must be -1 or [0,C); callers express compressed
+ * row visibility via these lists, even if compressed contains future rows.
+ * Counts must match the corresponding decode call's list extent for bitwise
+ * FP32 equivalence: trimming -1 slots changes the eight-way partition boundaries.
+ *
+ * Mathematics, sink mass, BF16_RNE output and finite-input/FP32 range restrictions
+ * are those of sparse_mqa. For identical logical rows and list lengths, preserves
+ * its FP64 baseline and partitioned FP32 arithmetic per column. This does not
+ * equate FP32 with FP64. Independent FP64-oracle pointwise criterion after BF16
+ * storage: 2e-6+abs(ideal)/256. D=1..512; H,T,R positive; 1<=W<=R; begin>=0 and
+ * begin+T-1<=INT32_MAX. C,K positive when supplied. One sequence only.
+ * Features contiguous; ring/compressed rows contiguous; chunk rows, selected
+ * columns and query/out token slabs may be pitched, with nonoverlapping strides.
+ * Device index/count values and input finiteness are caller preconditions, not
+ * host readbacks. Writes out only; all inputs disjoint from out. No allocation,
+ * workspace, ring writes or synchronization; stream ordered and capture safe.
+ * A caller committing T>R rows afterward must retain only the final min(T,W)
+ * rows (or issue ordered writes), never colliding slots in one mqa_ring_write.
+ */
+void sparse_mqa_prefill(const Tensor& query, const Tensor& old_window, const Tensor& chunk_kv,
+                        std::int32_t begin, const Tensor& sinks, std::int32_t window_size,
+                        const Tensor* compressed, const Tensor* selected,
+                        const Tensor* selected_counts, float scale, Tensor& out,
+                        cudaStream_t stream, SparseMqaPrecision precision = SparseMqaPrecision::fp64);
+
+}

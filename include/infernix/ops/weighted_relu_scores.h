@@ -25,10 +25,13 @@ namespace infernix::ops {
  * Feature/head and feature/row axes contiguous; token/sequence pitches allowed.
  * Effects: writes visible output only; disjoint operands. No workspace/allocation;
  * stream ordered, CUDA Graph compatible, batch/column results bit-identical.
+ * Optional maximum_count=-1 schedules full capacity (default); otherwise it is a
+ * caller-proven upper bound on every count[t], in [0,C]. Only that prefix is
+ * scheduled, with identical arithmetic, visibility and untouched output suffix.
  */
 void weighted_relu_scores(const Tensor& query, const Tensor& weights, const Tensor& keys,
                           const Tensor& counts, const Tensor& sequences, float scale,
                           const Tensor* candidates, std::int32_t block_size, Tensor& out,
-                          cudaStream_t stream);
+                          cudaStream_t stream, std::int32_t maximum_count = -1);
 
 }

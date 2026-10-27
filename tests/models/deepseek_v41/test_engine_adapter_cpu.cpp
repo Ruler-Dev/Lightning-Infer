@@ -220,6 +220,13 @@ void sampling_and_contract() {
     require(native.experts.host_reserve_bytes == (4ULL << 30),
             "DeepSeek defaults to its separate 4 GiB RAM reserve");
     require(!native.attention_fp32, "FP32 attention remains experimental");
+    require(!native.attention_prefill_batch, "batched attention remains experimental");
+    environment["INFERNIX_DEEPSEEK_ATTENTION_PREFILL_BATCH"] = "1";
+    require(runtime::deepseek_v41_native_options(engine, read).attention_prefill_batch,
+            "batched attention can be selected explicitly");
+    environment["INFERNIX_DEEPSEEK_ATTENTION_PREFILL_BATCH"] = "2";
+    rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
+    environment.erase("INFERNIX_DEEPSEEK_ATTENTION_PREFILL_BATCH");
     environment["INFERNIX_DEEPSEEK_ATTENTION_FP32"] = "1";
     require(runtime::deepseek_v41_native_options(engine, read).attention_fp32,
             "explicit FP32 attention profile is configurable");

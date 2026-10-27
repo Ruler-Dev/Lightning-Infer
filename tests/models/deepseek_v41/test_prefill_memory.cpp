@@ -307,6 +307,34 @@ void test_chunk_sequence() {
             "17K prompt / 4K budget sequence");
 }
 
+void test_attention_scratch_budget() {
+    auto geometry = release_geometry();
+    const auto devices = split_devices();
+    const auto serial = plan_prefill_memory(geometry, devices, 65536);
+    geometry.attention_scratch_bytes_per_column = prefill_attention_scratch_bytes(512, 64, 4);
+    require(geometry.attention_scratch_bytes_per_column == 132220,
+            "attention ledger must cover both Q/output, KV, coefficients and metadata");
+    rejects<std::invalid_argument>([&] { prefill_attention_scratch_bytes(0, 64, 4); });
+    rejects<std::overflow_error>([&] { prefill_attention_scratch_bytes(maximum_bytes, 64, 4); });
+    const auto batched = plan_prefill_memory(geometry, devices, 65536);
+    require(batched.chunk_columns < serial.chunk_columns,
+            "attention scratch must reduce memory-limited prompt chunks");
+    for (std::size_t index = 0; index < devices.size(); ++index) {
+        const auto& before = serial.devices[index];
+        const auto& after = batched.devices[index];
+        require(after.bytes_per_column == before.bytes_per_column +
+                    geometry.attention_scratch_bytes_per_column,
+                "attention scratch must be charged beside simultaneously live MoE buffers");
+        require(after.planned_bytes <= after.budget_bytes,
+                "batched attention must stay inside each device byte budget");
+        require(after.column_capacity ==
+                    (after.budget_bytes - after.fixed_bytes) / after.bytes_per_column,
+                "batch capacity must derive from device budget rather than a fixed chunk size");
+    }
+    geometry.attention_scratch_bytes_per_column = maximum_bytes;
+    rejects<std::overflow_error>([&] { plan_prefill_memory(geometry, devices, 1); });
+}
+
 void test_rejections_and_overflow() {
     const auto geometry = release_geometry();
     auto devices = split_devices();
@@ -432,6 +460,7 @@ int main() {
         test_lifetimes_and_resident_arena();
         test_monotonicity_and_exhaustive_capacity();
         test_chunk_sequence();
+        test_attention_scratch_budget();
         test_rejections_and_overflow();
         std::puts("DeepSeek prefill memory: CPU planner checks passed");
         return 0;

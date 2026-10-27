@@ -235,6 +235,19 @@ void evaluate(int width, int heads, int tokens, int rows, bool masked, int mode,
         require(std::memcmp(values.data(), first_result.data() + std::size_t(token) * output_pitch,
                             std::size_t(rows) * 4) == 0,
                 "index scores batch differs from one-column execution");
+        device_single.copy_from_host(single_initial.data(), single_initial.size() * 4);
+        const auto bounded = [&](cudaStream_t stream) {
+            ops::weighted_relu_scores(input_column, weight_column, bank, count_column,
+                sequence_column, scale, masked ? &candidate_column : nullptr, block_size,
+                single, stream, counts[token]);
+        };
+        bounded(nullptr);
+        const auto bounded_values = from_device<float>(device_single, rows);
+        require(std::memcmp(bounded_values.data(), values.data(), std::size_t(rows) * 4) == 0,
+                "bounded visible-prefix scheduling changed score or suffix words");
+        graph_replay(bounded);
+        require(from_device<float>(device_single, rows) == bounded_values,
+                "bounded visible-prefix graph changed scores");
     }
     require(from_device<std::uint16_t>(device_query, query.size()) == original_query &&
                 from_device<std::uint16_t>(device_keys, keys.size()) == original_keys &&
@@ -272,6 +285,12 @@ void evaluate(int width, int heads, int tokens, int rows, bool masked, int mode,
         ops::weighted_relu_scores(input, weight, bank, count, sequence, scale, nullptr, 0, output,
                                   nullptr);
     });
+    for (const int bound : {-2, rows + 1}) {
+        rejects([&] {
+            ops::weighted_relu_scores(input, weight, bank, count, sequence, scale, nullptr,
+                                      block_size, output, nullptr, bound);
+        });
+    }
     ++cases;
     std::printf("weighted ReLU scores D=%d H=%d T=%d C=%d mask=%d mode=%d scale=%g: PASS\n", width,
                 heads, tokens, rows, int(masked), mode, double(scale));

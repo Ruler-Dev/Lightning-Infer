@@ -294,3 +294,12 @@ infernix_add_op_test(infernix_sparse_mqa_uniform_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_mqa_uniform.cpp"
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_sparse_mqa_uniform_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE TIMEOUT 300)
+
+infernix_add_op_test(infernix_sparse_mqa_prefill_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_mqa_prefill.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_sparse_mqa_prefill_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE TIMEOUT 600)
+
+add_test(NAME infernix_sparse_mqa_prefill_geometry_test
+  COMMAND infernix_sparse_mqa_prefill_test --geometry-only)
+set_tests_properties(infernix_sparse_mqa_prefill_geometry_test PROPERTIES LABELS "cpu")

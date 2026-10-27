@@ -1728,6 +1728,16 @@ Original GGUF header-only inventory identifies dense query_a[1280,5120] and kv[5
 - When an experimental FP32 Engine run requests the archived gate, it now first replays the FP64 reference bitwise, resets/switches precision, then performs the explicitly relative FP32 archive check. This also applies after the borrowed-prefill gate. The integrated replay for this newest caller remains pending; primitive properties do not replace it.
 - Idle/2 build plus26 CPU tests pass. GPU execution4.6+3.5s, lock released. Full model runs are coordinated by Claude to share one resident fill with MoE variants. Prepared stage1.json covers WikiText512 PPL, code1000+BOS teacher positions and code/Italian256-token greedy traces; it explicitly does not imply the remaining full relative9.2 coverage. A coordinated integrated lease and incoming MoE commits have been requested, not silently substituted by a second model load. FP64 remains default; no new PPL or Engine coding curve is yet claimed.
 
+## 2026-10-27 21:47 — exact chunk MQA, compiled checkpoint (GPU pending)
+
+New opt-in `INFERNIX_DEEPSEEK_ATTENTION_PREFILL_BATCH=1` separates the existing token-column attention preparation/output without changing their arithmetic. A causal multi-column MQA reads an immutable previous ring plus the current KV matrix, so chunks larger than W cannot overwrite rows needed by earlier columns. Per-column logical selected counts preserve the FP32 eight-way partition boundaries; only the final min(T,W) rows are committed back to the ring. Engram, dense projections, compressor and indexer remain token-column operations at this checkpoint: this is NOT a claim of fully vectorized attention or measured TTFT. Audit callbacks retain the serial route. Default is off.
+
+Temporary Q/output/KV/coefficient/metadata storage costs 132220 bytes per column for D512/H64/hc4, charged beside the live MoE buffers before deriving the per-device chunk limit. CPU tests cover overflow and budget-derived reduction. Weighted-ReLU additionally accepts a caller-proven maximum visible count (default full capacity): the native serial indexer supplies its exact causal count, skipping only provably invisible work, retaining the score suffix and arithmetic. Numerical GPU qualification is pending.
+
+`INFERNIX_DEEPSEEK_PREFILL_ATTENTION_GATE=<ids.json>` prepares full-vocabulary comparisons of each precision profile against its own token-by-token reference: whole and irregular 127/3/129 chunks spanning ring wrap, then six decode steps. It does not replace the independent Op oracle or the full FP32 relative gate. New Op test has independent FP64 oracle, batch/decode bitwise, pitched inputs, graph replay, guards, D512/H64/T129,257 and capped-grid coverage; geometry-only mode uses no GPU.
+
+Idle/2 build `phase4-attention-prefill-build-20261027-2142.log` passed; CPU27/27 passed (25 regression, metrics, geometry). No new GPU result yet. Stage1+coding uses the frozen prior executable SHA256 `50F2B9F22B47F0B8BA24F37824DC357414F50F8578DDC3DA0B45028C590D90A9`, keeping the attention-only comparison independent of this new opt-in code. Qwen reacquired the shared lock at21:31 after WP4; our guarded waiter is queued. Prepared native ISTA coding TTFT fixtures contain8192/32769 prompt tokens; not yet run.
+
 
 
 
