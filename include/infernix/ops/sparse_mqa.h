@@ -8,6 +8,8 @@
 
 namespace infernix::ops {
 
+enum class SparseMqaPrecision { fp64, fp32 };
+
 /**
  * Op: causal-window multi-query attention with selected compressed keys/values.
  * Each query head attends the window positions max(0,p-W+1)..p, read from ring
@@ -24,15 +26,19 @@ namespace infernix::ops {
  * or both absent. Finite inputs, scale and sinks. Caller has populated the named
  * window/selected rows; visibility of compressed rows is represented by the list.
  * Feature/head or feature/row axes contiguous, pitched token/sequence axes allowed.
- * Numeric: FP64 dot products and stable softmax accumulation; independent FP64
- * closed-form oracle, pointwise error <= 2e-6+abs(ideal)/256 after BF16 storage.
+ * Numeric: explicit FP64 (default) or FP32 dot products and stable softmax
+ * accumulation. FP32 requires its unscaled dot partials, scaled scores and
+ * online weighted sums to remain representable as finite FP32 values; the
+ * FP64 profile retains the full finite BF16 input domain. Independent FP64
+ * closed-form oracle, pointwise error
+ * <= 2e-6+abs(ideal)/256 after BF16 storage for either arithmetic profile.
  * Effects: writes out only; operands disjoint from out. No allocation/workspace;
  * stream ordered, CUDA Graph compatible, batch/column results bit-identical.
  */
 void sparse_mqa(const Tensor& query, const Tensor& window, const Tensor& positions,
                 const Tensor& sequences, const Tensor& sinks, std::int32_t window_size,
                 const Tensor* compressed, const Tensor* selected, float scale, Tensor& out,
-                cudaStream_t stream);
+                cudaStream_t stream, SparseMqaPrecision precision = SparseMqaPrecision::fp64);
 
 /**
  * Op: exact BF16 row assignment to sequence rings.

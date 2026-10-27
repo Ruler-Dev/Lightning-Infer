@@ -219,6 +219,11 @@ void sampling_and_contract() {
             "native receives total Host budget and per-device VRAM cap");
     require(native.experts.host_reserve_bytes == (4ULL << 30),
             "DeepSeek defaults to its separate 4 GiB RAM reserve");
+    require(!native.attention_fp32, "FP32 attention remains experimental");
+    environment["INFERNIX_DEEPSEEK_ATTENTION_FP32"] = "1";
+    require(runtime::deepseek_v41_native_options(engine, read).attention_fp32,
+            "explicit FP32 attention profile is configurable");
+    environment.erase("INFERNIX_DEEPSEEK_ATTENTION_FP32");
     require(!native.experts.exclusive_tiers && !native.batch_borrowed_decode,
             "unqualified tier exchange and batching stay opt-in");
     environment["INFERNIX_DEEPSEEK_EXCLUSIVE_TIERS"] = "1";

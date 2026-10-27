@@ -289,3 +289,8 @@ set_tests_properties(infernix_weighted_relu_scores_test PROPERTIES LABELS "gpu" 
 include("${CMAKE_CURRENT_LIST_DIR}/gguf_decode_fast/tests.cmake")
 include("${PROJECT_SOURCE_DIR}/src/ops/gguf_prefill/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/gguf_prefill/tests.cmake")
+
+infernix_add_op_test(infernix_sparse_mqa_uniform_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_mqa_uniform.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_sparse_mqa_uniform_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE TIMEOUT 300)

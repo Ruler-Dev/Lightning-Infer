@@ -145,6 +145,7 @@ struct ProgramState::Impl {
 
     const Model* model     = nullptr;
     std::uint32_t capacity = 0, position = 0;
+    bool attention_fp32 = false;
     std::uint64_t payload_bytes = 0;
     std::vector<Segment> segments;
 };
@@ -650,7 +651,9 @@ struct SegmentExecution {
             ops::sparse_mqa(shaped_query, window, position, sequence, vector(attention + "sinks"),
                             c.sliding_window, c.compress_ratios[layer] ? &latents : nullptr,
                             c.compress_ratios[layer] ? &topk : nullptr,
-                            1 / std::sqrt(float(c.head_dim)), shaped_output, stream());
+                            1 / std::sqrt(float(c.head_dim)), shaped_output, stream(),
+                            options.attention_fp32 ? ops::SparseMqaPrecision::fp32
+                                                   : ops::SparseMqaPrecision::fp64);
         });
         attention_ops.measure("output_rope_round", stream(), [&] {
             rotate(output, position, freq, c.num_attention_heads, true);
@@ -1755,6 +1758,14 @@ Program::~Program() = default;
 
 void Program::reset() { impl_->reset(); }
 
+void Program::set_attention_fp32(bool enabled) {
+    if (impl_->next || impl_->poisoned) {
+        throw std::logic_error("DeepSeek precision change requires reset");
+    }
+    impl_->options.attention_fp32 = enabled;
+    for (auto& segment : impl_->segments) { segment->options.attention_fp32 = enabled; }
+}
+
 std::vector<float> Program::step(std::int32_t token) { return impl_->step(token); }
 
 std::vector<float> Program::prefill(std::span<const std::int32_t> tokens) {
@@ -1850,6 +1861,7 @@ ProgramState Program::save_state() const {
     auto state             = std::make_shared<ProgramState::Impl>();
     state->model           = &impl_->model;
     state->capacity        = impl_->capacity;
+    state->attention_fp32  = impl_->options.attention_fp32;
     state->position        = impl_->next;
     std::uint64_t estimate = sizeof(ProgramState::Impl) + 65536;
     state->payload_bytes   = estimate;
@@ -1928,6 +1940,7 @@ ProgramState Program::save_state() const {
 void Program::restore_state(const ProgramState& state) {
     const auto* saved = state.impl_.get();
     if (!saved || saved->model != &impl_->model || saved->capacity != impl_->capacity ||
+        saved->attention_fp32 != impl_->options.attention_fp32 ||
         saved->segments.size() != impl_->segments.size() || !saved->position ||
         saved->position > impl_->capacity) {
         throw std::invalid_argument("DeepSeek snapshot: incompatible model/segments/context");

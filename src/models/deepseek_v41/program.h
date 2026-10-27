@@ -38,6 +38,7 @@ struct ProgramOptions {
     bool profile_attention_ops           = false;
     bool fast_experts                    = false;
     bool fast_dense                      = false;
+    bool attention_fp32                  = false;
     bool reuse_promotions                = false;
     bool layer_walk_prefill              = false;
     int prefill_moe_device               = -1;
@@ -105,6 +106,7 @@ public:
     Program(const Program&)            = delete;
     Program& operator=(const Program&) = delete;
     void reset();
+    void set_attention_fp32(bool enabled);
     ProgramState save_state() const;
     void restore_state(const ProgramState& state);
     std::vector<float> current_logits();

@@ -1,6 +1,8 @@
 // MQA/window/sink mathematics adapted from NInfer deepseek_v41/kernels.cu, Apache-2.0.
 #include "infernix/ops/sparse_mqa.h"
 
+#include "ops/sparse_mqa/candidate.h"
+
 #include "core/device.h"
 #include "ops/common/warp.cuh"
 
@@ -10,6 +12,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace infernix::ops {
 namespace {
@@ -46,7 +49,9 @@ struct Attention {
     float scale;
 };
 
+template <typename Accumulation, bool UniformNormalization>
 __global__ void attention_kernel(Attention args) {
+    static_assert(!UniformNormalization || std::is_same_v<Accumulation, double>);
     const int lane = threadIdx.x % 32;
     for (auto job = std::int64_t(blockIdx.x) * 4 + threadIdx.x / 32; job < args.jobs;
          job += std::int64_t(gridDim.x) * 4) {
@@ -55,7 +60,7 @@ __global__ void attention_kernel(Attention args) {
         const auto position    = std::int64_t(args.positions[token]);
         const auto first       = max(std::int64_t(0), position - args.window_size + 1);
         const int window_count = static_cast<int>(position - first + 1);
-        double query[16] = {}, accumulator[16] = {};
+        Accumulation query[16] = {}, accumulator[16] = {};
         for (int part = 0; part < 16; ++part) {
             const int feature = lane + part * 32;
             if (feature < args.width) {
@@ -63,7 +68,8 @@ __global__ void attention_kernel(Attention args) {
                     args.query[token * args.query_pitch + head * args.width + feature]);
             }
         }
-        double maximum = args.sinks[head], denominator = 1;
+        Accumulation maximum = args.sinks[head], denominator = 1;
+        bool uniform = UniformNormalization;
         const auto count = std::int64_t(window_count) + args.selected_count;
         for (std::int64_t index = 0; index < count; ++index) {
             const __nv_bfloat16* key;
@@ -76,7 +82,7 @@ __global__ void attention_kernel(Attention args) {
                 key = args.compressed + sequence * args.compressed_pitch +
                       std::int64_t(row) * args.width;
             }
-            double values[16] = {}, dot = 0;
+            Accumulation values[16] = {}, dot = 0;
             for (int part = 0; part < 16; ++part) {
                 const int feature = lane + part * 32;
                 if (feature < args.width) {
@@ -84,16 +90,40 @@ __global__ void attention_kernel(Attention args) {
                     dot += query[part] * values[part];
                 }
             }
-            const double score        = warp_sum(dot) * args.scale;
-            const double next_maximum = fmax(maximum, score);
-            const double old_mass     = exp(maximum - next_maximum);
-            const double new_mass     = exp(score - next_maximum);
-            denominator               = denominator * old_mass + new_mass;
+            const Accumulation score = warp_sum(dot) * args.scale;
+            Accumulation old_mass = 0, new_mass = 0;
+            if constexpr (UniformNormalization) {
+                if (uniform) {
+                    const auto reference = __shfl_sync(0xffffffffu, __double_as_longlong(score), 0);
+                    if (!__all_sync(0xffffffffu, __double_as_longlong(score) == reference)) {
+                        maximum = __shfl_sync(0xffffffffu, maximum, 0);
+                        denominator = __shfl_sync(0xffffffffu, denominator, 0);
+                        uniform = false;
+                    }
+                }
+            }
+            if (uniform) {
+                if (lane == 0) {
+                    const Accumulation next_maximum = fmax(maximum, score);
+                    old_mass = exp(maximum - next_maximum);
+                    new_mass = exp(score - next_maximum);
+                    denominator = denominator * old_mass + new_mass;
+                    maximum = next_maximum;
+                }
+                old_mass = __shfl_sync(0xffffffffu, old_mass, 0);
+                new_mass = __shfl_sync(0xffffffffu, new_mass, 0);
+            } else {
+                const Accumulation next_maximum = fmax(maximum, score);
+                old_mass = exp(maximum - next_maximum);
+                new_mass = exp(score - next_maximum);
+                denominator = denominator * old_mass + new_mass;
+                maximum = next_maximum;
+            }
             for (int part = 0; part < 16; ++part) {
                 accumulator[part] = accumulator[part] * old_mass + new_mass * values[part];
             }
-            maximum = next_maximum;
         }
+        if (uniform) { denominator = __shfl_sync(0xffffffffu, denominator, 0); }
         for (int part = 0; part < 16; ++part) {
             const int feature = lane + part * 32;
             if (feature < args.width) {
@@ -119,10 +149,11 @@ __global__ void write_kernel(const __nv_bfloat16* rows, std::int64_t row_pitch,
 
 }
 
-void sparse_mqa(const Tensor& query, const Tensor& window, const Tensor& positions,
+void detail::sparse_mqa_candidate(bool uniform_normalization, const Tensor& query,
+                const Tensor& window, const Tensor& positions,
                 const Tensor& sequences, const Tensor& sinks, std::int32_t window_size,
                 const Tensor* compressed, const Tensor* selected, float scale, Tensor& out,
-                cudaStream_t stream) {
+                cudaStream_t stream, bool fp32) {
     const int width = query.ne[0], heads = query.ne[1], tokens = query.ne[2];
     if (width < 1 || width > 512 || heads <= 0 || tokens <= 0 || window_size <= 0 ||
         window_size > window.ne[1] || !std::isfinite(scale) ||
@@ -165,8 +196,26 @@ void sparse_mqa(const Tensor& query, const Tensor& window, const Tensor& positio
                    selected == nullptr ? 0 : selected->ne[0],
                    scale};
     const auto blocks = static_cast<int>(std::min<std::int64_t>((jobs + 3) / 4, 65535));
-    attention_kernel<<<blocks, 128, 0, stream>>>(args);
+    if (fp32) {
+        attention_kernel<float, false><<<blocks, 128, 0, stream>>>(args);
+    } else if (uniform_normalization) {
+        attention_kernel<double, true><<<blocks, 128, 0, stream>>>(args);
+    } else {
+        attention_kernel<double, false><<<blocks, 128, 0, stream>>>(args);
+    }
     CUDA_CHECK(cudaGetLastError());
+}
+
+void sparse_mqa(const Tensor& query, const Tensor& window, const Tensor& positions,
+                const Tensor& sequences, const Tensor& sinks, std::int32_t window_size,
+                const Tensor* compressed, const Tensor* selected, float scale, Tensor& out,
+                cudaStream_t stream, SparseMqaPrecision precision) {
+    if (precision != SparseMqaPrecision::fp64 && precision != SparseMqaPrecision::fp32) {
+        throw std::invalid_argument("sparse MQA: unsupported precision");
+    }
+    detail::sparse_mqa_candidate(false, query, window, positions, sequences, sinks, window_size,
+                               compressed, selected, scale, out, stream,
+                               precision == SparseMqaPrecision::fp32);
 }
 
 void mqa_ring_write(const Tensor& rows, const Tensor& positions, const Tensor& sequences,

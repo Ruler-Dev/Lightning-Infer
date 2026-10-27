@@ -128,6 +128,7 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
     options.profile = flag("INFERNIX_DEEPSEEK_PROFILE", false) || options.profile_attention_ops;
     options.fast_experts           = flag("INFERNIX_DEEPSEEK_FAST_EXPERTS", false);
     options.fast_dense             = flag("INFERNIX_DEEPSEEK_FAST_DENSE", false);
+    options.attention_fp32 = flag("INFERNIX_DEEPSEEK_ATTENTION_FP32", false);
     options.reuse_promotions       = flag("INFERNIX_DEEPSEEK_REUSE_PROMOTIONS", false);
     options.batch_borrowed_decode = flag("INFERNIX_DEEPSEEK_BATCH_BORROWED_DECODE", false);
     if (const auto device = environment("INFERNIX_DEEPSEEK_PREFILL_MOE_DEVICE")) {
