@@ -4,6 +4,7 @@
 #include "models/deepseek_v41/program.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <functional>
@@ -78,13 +79,22 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         const auto calibration =
             unsigned_value(key("CPU_CALIBRATION_INTERVAL"), cpu.calibration_interval);
         const auto workers = unsigned_value(key("CPU_WORKERS"), cpu.workers);
+        // Fused CPU expert kernel (process-wide, read again by the CPU library) and its
+        // memory-bound cost model; CPU_BYTES_PER_SECOND overrides the measured prior.
+        cpu.fused_kernel = flag("INFERNIX_DEEPSEEK_CPU_FUSED", cpu.fused_kernel);
+        cpu.cpu_bytes_per_second =
+            real_value(key("CPU_BYTES_PER_SECOND"), cpu.cpu_bytes_per_second);
         if (cpu.pcie_bytes_per_second < 0 || cpu.cpu_gflops <= 0 || cpu.gpu_gflops <= 0 ||
             cpu.cpu_load < 0 || cpu.cpu_load > 1 || cpu.cpu_margin <= 0 || cpu.cpu_margin > 1 ||
-            !workers || workers > 6 || calibration > UINT32_MAX) {
+            !workers || workers > native::cpu_miss_max_workers || calibration > UINT32_MAX ||
+            cpu.cpu_bytes_per_second < 0) {
             throw std::invalid_argument("DeepSeek CPU miss environment option outside its domain");
         }
         cpu.workers              = static_cast<std::uint32_t>(workers);
         cpu.calibration_interval = static_cast<std::uint32_t>(calibration);
+        if (cpu.fused_kernel && !environment(key("CPU_BYTES_PER_SECOND"))) {
+            cpu.cpu_bytes_per_second = native::fused_cpu_bytes_per_second_prior(cpu.workers);
+        }
         return cpu;
     };
     native::ProgramOptions options;
@@ -113,6 +123,39 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
     if (options.experts.promotion_seconds_per_round < 0) {
         throw std::invalid_argument("DeepSeek negative promotion duration");
     }
+    // WP2 residency switches (ExpertCacheOptions); the _<segment> keys below override them.
+    const auto exchange_options = [&](native::ExpertCacheOptions& target,
+                                      const std::string& suffix) {
+        const auto count = unsigned_value("INFERNIX_DEEPSEEK_PROMOTION_COUNT" + suffix,
+                                          target.promotion_count_per_round);
+        if (count > UINT32_MAX) {
+            throw std::invalid_argument("DeepSeek promotion count outside uint32 domain");
+        }
+        target.promotion_count_per_round = static_cast<std::uint32_t>(count);
+        target.promotion_margin =
+            real_value("INFERNIX_DEEPSEEK_PROMOTION_MARGIN" + suffix, target.promotion_margin);
+        if (target.promotion_margin < 1) {
+            throw std::invalid_argument("DeepSeek promotion margin must be at least 1");
+        }
+        target.transactional_exchange = flag("INFERNIX_DEEPSEEK_TRANSACTIONAL_EXCHANGE" + suffix,
+                                             target.transactional_exchange);
+        target.background_promotions = flag("INFERNIX_DEEPSEEK_BACKGROUND_PROMOTIONS" + suffix,
+                                            target.background_promotions);
+        target.background_chunk_bytes = unsigned_value(
+            "INFERNIX_DEEPSEEK_BACKGROUND_CHUNK_BYTES" + suffix, target.background_chunk_bytes);
+        target.background_link_seconds = real_value(
+            "INFERNIX_DEEPSEEK_BACKGROUND_LINK_SECONDS" + suffix, target.background_link_seconds);
+        target.background_margin =
+            real_value("INFERNIX_DEEPSEEK_BACKGROUND_MARGIN" + suffix, target.background_margin);
+        target.background_bytes_per_round = unsigned_value(
+            "INFERNIX_DEEPSEEK_BACKGROUND_BYTES" + suffix, target.background_bytes_per_round);
+        if (!target.background_chunk_bytes || target.background_link_seconds < 0 ||
+            target.background_margin < 1) {
+            throw std::invalid_argument("DeepSeek background promotion option outside its domain");
+        }
+    };
+    exchange_options(options.experts, "");
+    options.experts.freeze_prompt = flag("INFERNIX_DEEPSEEK_PREFILL_FREEZE", false);
     if (environment("INFERNIX_DEEPSEEK_ENGRAM_HOT_BYTES")) {
         options.engram_hot_bytes = unsigned_value("INFERNIX_DEEPSEEK_ENGRAM_HOT_BYTES", 0);
     }
@@ -132,6 +175,21 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
     options.attention_prefill_batch = flag("INFERNIX_DEEPSEEK_ATTENTION_PREFILL_BATCH", false);
     options.reuse_promotions       = flag("INFERNIX_DEEPSEEK_REUSE_PROMOTIONS", false);
     options.batch_borrowed_decode = flag("INFERNIX_DEEPSEEK_BATCH_BORROWED_DECODE", false);
+    options.check_layer_finite = flag("INFERNIX_DEEPSEEK_CHECK_LAYER_FINITE", true);
+    {
+        // WP3 exact schedule switches (ProgramToggles). DECODE_PIPELINE=1 turns on the
+        // sync-free decode set by default; each individual key still overrides it.
+        const bool pipeline = flag("INFERNIX_DEEPSEEK_DECODE_PIPELINE", false);
+        auto& toggles             = options.toggles;
+        toggles.event_profile     = flag("INFERNIX_DEEPSEEK_EVENT_PROFILE", pipeline);
+        toggles.step_profile      = flag("INFERNIX_DEEPSEEK_STEP_PROFILE", false);
+        toggles.device_finite_check =
+            flag("INFERNIX_DEEPSEEK_DEVICE_FINITE_CHECK", pipeline);
+        toggles.async_routing     = flag("INFERNIX_DEEPSEEK_ASYNC_ROUTING", pipeline);
+        toggles.cpu_lane_io       = flag("INFERNIX_DEEPSEEK_CPU_LANE_IO", pipeline);
+        toggles.cpu_lane_overlap  = flag("INFERNIX_DEEPSEEK_CPU_LANE_OVERLAP", pipeline);
+        toggles.prefill_local_moe = flag("INFERNIX_DEEPSEEK_PREFILL_LOCAL_MOE", false);
+    }
     if (const auto device = environment("INFERNIX_DEEPSEEK_PREFILL_MOE_DEVICE")) {
         int ordinal = -1;
         const auto result =
@@ -161,11 +219,15 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         }
         const auto suffix = "_" + std::to_string(segment);
         for (const auto field :
-             {"EXPERT_VRAM_BYTES", "EXPERT_RAM_BYTES", "PROMOTION_BYTES", "PROMOTION_SECONDS"}) {
+             {"EXPERT_VRAM_BYTES", "EXPERT_RAM_BYTES", "PROMOTION_BYTES", "PROMOTION_SECONDS",
+              "PROMOTION_COUNT", "PROMOTION_MARGIN", "TRANSACTIONAL_EXCHANGE",
+              "BACKGROUND_PROMOTIONS", "BACKGROUND_CHUNK_BYTES", "BACKGROUND_LINK_SECONDS",
+              "BACKGROUND_MARGIN", "BACKGROUND_BYTES"}) {
             if (environment("INFERNIX_DEEPSEEK_" + std::string(field) + suffix)) {
                 segment_budgets = true;
             }
         }
+        exchange_options(budget, suffix);
         budget.device_bytes =
             unsigned_value("INFERNIX_DEEPSEEK_EXPERT_VRAM_BYTES" + suffix, budget.device_bytes);
         if (environment("INFERNIX_DEEPSEEK_EXPERT_VRAM_BYTES" + suffix)) {
@@ -187,6 +249,39 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
     }
     if (!segment_budgets) { options.segment_experts.clear(); }
     return options;
+}
+
+// Runtime option reload (benchmark variant passes, WP5). Keys listed here are applied between
+// requests by Program::update_runtime_options (CPU keys also accept a _<segment> suffix); every
+// other key read above is construction-only and a reload that changes it is rejected. To make a
+// new option runtime-switchable, copy its field in Program::update_runtime_options AND list it here.
+inline bool deepseek_v41_runtime_switchable(std::string_view key) {
+    constexpr std::string_view prefix = "INFERNIX_DEEPSEEK_";
+    if (!key.starts_with(prefix)) { return false; }
+    key.remove_prefix(prefix.size());
+    // CPU_FUSED (WP1) is process-wide; update_runtime_options sets the CPU library default.
+    static constexpr std::array<std::string_view, 8> global{
+        "PROFILE",          "PROFILE_COUNTERS",      "FAST_EXPERTS",       "FAST_DENSE",
+        "REUSE_PROMOTIONS", "BATCH_BORROWED_DECODE", "CHECK_LAYER_FINITE", "CPU_FUSED"};
+    static constexpr std::array<std::string_view, 10> per_segment{
+        "CPU_MISS",   "CPU_WORKERS", "CPU_FAST_BLOCKS",          "CPU_GFLOPS",           "GPU_GFLOPS",
+        "CPU_LOAD",   "CPU_MARGIN",  "CPU_CALIBRATION_INTERVAL", "PCIE_BYTES_PER_SECOND",
+        "CPU_BYTES_PER_SECOND"};
+    if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
+    // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
+    static constexpr std::array<std::string_view, 8> schedule{
+        "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
+        "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE"};
+    if (std::find(schedule.begin(), schedule.end(), key) != schedule.end()) { return true; }
+    for (const auto name : per_segment) {
+        if (key == name) { return true; }
+        if (key.size() > name.size() + 1 && key.starts_with(name) && key[name.size()] == '_' &&
+            std::all_of(key.begin() + static_cast<std::ptrdiff_t>(name.size()) + 1, key.end(),
+                        [](char c) { return c >= '0' && c <= '9'; })) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace infernix::runtime

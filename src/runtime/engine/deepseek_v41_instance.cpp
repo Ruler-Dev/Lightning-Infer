@@ -37,14 +37,13 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
                                        std::span<DeviceContext* const> devices,
                                        const EngineOptions& options)
     : capacity_(options.max_context), vocab_size_(model.config().vocab_size) {
-    namespace native     = models::deepseek_v41;
-    auto program_options = deepseek_v41_native_options(
-        options, [](std::string_view key) -> std::optional<std::string> {
-            const std::string name(key);
-            if (const auto* value = std::getenv(name.c_str())) { return std::string(value); }
-            return {};
-        });
-    profile_ = program_options.profile;
+    namespace native = models::deepseek_v41;
+    auto parsed      = parse_deepseek_v41_environment(options, deepseek_v41_process_environment());
+    auto program_options    = std::move(parsed.options);
+    runtime_engine_options_ = options;
+    startup_environment_    = std::move(parsed.keys);
+    profile_counters_       = parsed.profile_counters;
+    profile_                = program_options.profile || profile_counters_;
     const bool attention_fp32 = program_options.attention_fp32;
     const auto* diagnostic_value = std::getenv("INFERNIX_DEEPSEEK_ATTENTION_DIAGNOSTIC");
     if (diagnostic_value && *diagnostic_value && std::string_view(diagnostic_value) != "0" &&
@@ -207,7 +206,157 @@ void DeepSeekV41Program::reset_memory_peaks() noexcept {
     try {
         native_->reset_memory_peaks();
     } catch (...) {}
+    poll_runtime_reload();
 }
+
+// ---- WP5 between-request runtime option reload ---------------------------------------------
+DeepSeekEnvironment deepseek_v41_process_environment() {
+    return [](std::string_view key) -> std::optional<std::string> {
+        const std::string name(key);
+        if (const auto* value = std::getenv(name.c_str())) { return std::string(value); }
+        return {};
+    };
+}
+
+void set_deepseek_v41_process_environment(const std::string& key,
+                                          const std::optional<std::string>& value) {
+#ifdef _WIN32
+    if (_putenv_s(key.c_str(), value ? value->c_str() : "") != 0) {
+        throw std::runtime_error("cannot update process environment: " + key);
+    }
+#else
+    if ((value && !value->empty() ? ::setenv(key.c_str(), value->c_str(), 1)
+                                  : ::unsetenv(key.c_str())) != 0) {
+        throw std::runtime_error("cannot update process environment: " + key);
+    }
+#endif
+}
+
+DeepSeekParsedEnvironment parse_deepseek_v41_environment(const EngineOptions& options,
+                                                         const DeepSeekEnvironment& environment) {
+    DeepSeekParsedEnvironment result;
+    const DeepSeekEnvironment recording =
+        [&](std::string_view key) -> std::optional<std::string> {
+        auto value = environment(key);
+        result.keys.insert_or_assign(std::string(key), value);
+        return value;
+    };
+    result.options      = deepseek_v41_native_options(options, recording);
+    const auto counters = recording("INFERNIX_DEEPSEEK_PROFILE_COUNTERS");
+    if (counters && *counters != "0" && *counters != "1") {
+        throw std::invalid_argument("INFERNIX_DEEPSEEK_PROFILE_COUNTERS must be 0 or 1");
+    }
+    result.profile_counters = counters && *counters == "1";
+    return result;
+}
+
+DeepSeekEnvironmentChanges
+deepseek_v41_environment_changes(const DeepSeekRecordedEnvironment& startup,
+                                 const DeepSeekRecordedEnvironment& requested) {
+    DeepSeekEnvironmentChanges changes;
+    const auto value = [](const DeepSeekRecordedEnvironment& keys, const std::string& key) {
+        const auto found = keys.find(key);
+        return found == keys.end() ? std::optional<std::string>{} : found->second;
+    };
+    std::set<std::string> keys;
+    for (const auto& item : startup) { keys.insert(item.first); }
+    for (const auto& item : requested) { keys.insert(item.first); }
+    for (const auto& key : keys) {
+        if (value(startup, key) == value(requested, key)) { continue; }
+        (deepseek_v41_runtime_switchable(key) ? changes.runtime : changes.construction)
+            .push_back(key);
+    }
+    return changes;
+}
+
+std::string describe_deepseek_v41_runtime_environment(const DeepSeekRecordedEnvironment& keys) {
+    std::string text;
+    for (const auto& [key, value] : keys) {
+        if (!value || !deepseek_v41_runtime_switchable(key)) { continue; }
+        if (!text.empty()) { text += ','; }
+        text += key.substr(std::string_view("INFERNIX_DEEPSEEK_").size()) + "=" + *value;
+    }
+    return text.empty() ? "-" : text;
+}
+
+void DeepSeekV41Program::reload_runtime_options(const std::string& token) {
+    if (physical_usage().occupied.state_slots) {
+        throw std::logic_error("DeepSeek runtime reload requires an idle lane");
+    }
+    auto parsed = parse_deepseek_v41_environment(runtime_engine_options_,
+                                                 deepseek_v41_process_environment());
+    const auto changes = deepseek_v41_environment_changes(startup_environment_, parsed.keys);
+    const auto join    = [](const std::vector<std::string>& keys) {
+        std::string text;
+        for (const auto& key : keys) { text += (text.empty() ? "" : ",") + key; }
+        return text.empty() ? std::string("-") : text;
+    };
+    if (!changes.construction.empty()) {
+        throw std::invalid_argument("construction-only DeepSeek options changed: " +
+                                    join(changes.construction));
+    }
+    const auto control = [](const char* key) {
+        const auto* value = std::getenv(key);
+        if (!value || !*value || std::string_view(value) == "0") { return false; }
+        if (std::string_view(value) == "1") { return true; }
+        throw std::invalid_argument(std::string(key) + " must be 0 or 1");
+    };
+    const bool clear = control(deepseek_v41_reload_clear_key);
+    const bool gate  = control(deepseek_v41_reload_gate_key);
+    std::filesystem::path reference;
+    std::vector<std::int32_t> gate_ids;
+    if (gate) {
+        const auto* logits = std::getenv("INFERNIX_DEEPSEEK_ARCHIVED_LOGITS");
+        const auto* ids    = std::getenv("INFERNIX_DEEPSEEK_ARCHIVED_IDS");
+        if (!logits || !*logits || !ids || !*ids ||
+            std::filesystem::file_size(ids) > (1ULL << 20)) {
+            throw std::invalid_argument("reload gate requires ARCHIVED_LOGITS and bounded IDS");
+        }
+        std::ifstream input(ids, std::ios::binary);
+        gate_ids  = artifact::Json::parse(input).get<std::vector<std::int32_t>>();
+        reference = logits;
+    }
+    native_->update_runtime_options(parsed.options);
+    profile_counters_ = parsed.profile_counters;
+    profile_          = parsed.options.profile || profile_counters_;
+    if (clear) { (void)recover_after_failure(true); }
+    std::fprintf(stderr,
+                 "deepseek_runtime_reload token=%s phase=applied profile=%d event_profile=%d "
+                 "profile_counters=%d clear_prefix_cache=%d gate=%d changed=%s runtime=%s\n",
+                 token.c_str(), parsed.options.profile ? 1 : 0,
+                 parsed.options.toggles.event_profile ? 1 : 0, profile_counters_ ? 1 : 0,
+                 clear ? 1 : 0, gate ? 1 : 0, join(changes.runtime).c_str(),
+                 describe_deepseek_v41_runtime_environment(parsed.keys).c_str());
+    std::fflush(stderr);
+    if (gate) {
+        native_->reset();
+        check_deepseek_archived_logits(*native_, reference, gate_ids, vocab_size_);
+        std::fprintf(stderr, "deepseek_runtime_reload token=%s phase=gate result=PASS records=%zu\n",
+                     token.c_str(), gate_ids.size());
+        std::fflush(stderr);
+    }
+    if (profile_) { emit_deepseek_v41_profile(*native_, "reload"); }
+}
+
+void DeepSeekV41Program::poll_runtime_reload() noexcept {
+    try {
+        const auto* requested = std::getenv(deepseek_v41_reload_token_key);
+        if (!requested || !*requested || runtime_reload_token_ == requested) { return; }
+        const std::string token(requested);
+        runtime_reload_token_ = token;
+        std::string status    = token + " ok";
+        try {
+            reload_runtime_options(token);
+        } catch (const std::exception& error) {
+            status = token + " error " + error.what();
+            std::fprintf(stderr, "deepseek_runtime_reload token=%s phase=failed reason=%s\n",
+                         token.c_str(), error.what());
+            std::fflush(stderr);
+        }
+        set_deepseek_v41_process_environment(deepseek_v41_reload_status_key, status);
+    } catch (...) {}
+}
+// ---- end WP5 runtime option reload ---------------------------------------------------------
 
 void DeepSeekV41Program::persist_expert_state() noexcept {
     if (expert_state_path_.empty() || expert_state_saved_ || !native_) { return; }

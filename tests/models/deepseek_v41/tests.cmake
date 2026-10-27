@@ -10,6 +10,19 @@ else()
     -fno-fast-math -ffp-contract=off -frounding-math)
 endif()
 set_tests_properties(infernix_deepseek_v41_canonical_cpu_test PROPERTIES SKIP_RETURN_CODE 77)
+infernix_add_test(infernix_deepseek_v41_canonical_fused_cpu_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/cpu/test_canonical_fused.cpp"
+  LIBRARIES infernix_deepseek_canonical_cpu)
+target_include_directories(infernix_deepseek_v41_canonical_fused_cpu_test PRIVATE
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
+if(MSVC)
+  target_compile_options(infernix_deepseek_v41_canonical_fused_cpu_test PRIVATE /fp:strict /GL-)
+else()
+  target_compile_options(infernix_deepseek_v41_canonical_fused_cpu_test PRIVATE
+    -fno-fast-math -ffp-contract=off -frounding-math)
+endif()
+set_tests_properties(infernix_deepseek_v41_canonical_fused_cpu_test PROPERTIES
+  LABELS "cpu" SKIP_RETURN_CODE 77 TIMEOUT 900)
 infernix_add_test(infernix_deepseek_v41_tokenizer_adapter_cpu_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tokenizer_adapter_cpu.cpp"
   LIBRARIES infernix_model_runtime)
@@ -46,6 +59,20 @@ infernix_add_test(infernix_deepseek_v41_prefetch_test
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/expert_prefetch.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/expert_class_cache.cpp"
   LIBRARIES infernix_qwen4_exp_expert_cache)
+# WP2: exchange and background-move mechanics with real CUDA copies (no model file).
+infernix_add_test(infernix_deepseek_v41_exchange_cuda_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_exchange_cuda.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/expert_prefetch.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/expert_class_cache.cpp"
+  LIBRARIES infernix_qwen4_exp_expert_cache infernix_cuda_runtime)
+set_tests_properties(infernix_deepseek_v41_exchange_cuda_test PROPERTIES
+  LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 300)
+# WP2: ExpertResidency exchange, prompt freeze and background moves on a synthetic GGUF layout.
+infernix_add_test(infernix_deepseek_v41_residency_exchange_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_residency_exchange.cpp"
+  LIBRARIES infernix_model_runtime)
+set_tests_properties(infernix_deepseek_v41_residency_exchange_test PROPERTIES
+  LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 300)
 infernix_add_test(infernix_deepseek_v41_cpu_projection_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/cpu/test_gguf_projection.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/cpu/gguf_projection.cpp"
@@ -145,3 +172,25 @@ infernix_add_test(infernix_deepseek_v41_engram_hash_test
 infernix_add_test(infernix_deepseek_v41_attention_metrics_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_attention_metrics.cpp")
 set_tests_properties(infernix_deepseek_v41_attention_metrics_test PROPERTIES LABELS "cpu")
+# WP3: CPU lane (host-only, bitwise vs main thread) and the on-device residual guard (GPU).
+infernix_add_test(infernix_deepseek_v41_cpu_lane_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cpu_lane.cpp"
+  LIBRARIES infernix_deepseek_canonical_cpu)
+target_include_directories(infernix_deepseek_v41_cpu_lane_test PRIVATE
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src" "${CMAKE_CURRENT_LIST_DIR}/cpu")
+if(MSVC)
+  target_compile_options(infernix_deepseek_v41_cpu_lane_test PRIVATE /fp:strict /GL-)
+else()
+  target_compile_options(infernix_deepseek_v41_cpu_lane_test PRIVATE
+    -fno-fast-math -ffp-contract=off -frounding-math)
+endif()
+set_tests_properties(infernix_deepseek_v41_cpu_lane_test PROPERTIES
+  LABELS "cpu" SKIP_RETURN_CODE 77 TIMEOUT 300)
+infernix_add_test(infernix_deepseek_v41_residual_finite_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_residual_finite.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_deepseek_v41_residual_finite_test PROPERTIES
+  LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 120)
+infernix_add_test(infernix_deepseek_v41_schedule_toggles_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_schedule_toggles.cpp"
+  LIBRARIES infernix_model_runtime)
