@@ -1277,14 +1277,16 @@ struct Program::Impl {
                 requests.push_back(
                     {budgets[index].host_bytes, useful[index], budgets[index].host_auto});
             }
+            const auto after_runtime = host_available - hot_total - options.host_runtime_bytes;
+            const auto tracking = expert_host_tracking_allowance(after_runtime - reserve);
             const auto planned =
-                plan_expert_host_budgets(host_available - hot_total - options.host_runtime_bytes,
-                                          reserve, requests);
+                plan_expert_host_budgets(after_runtime - tracking, reserve, requests);
             if (options.profile) {
-                std::fprintf(stderr, "deepseek_host_ledger available=%llu reserve=%llu runtime_allowance=%llu\n",
+                std::fprintf(stderr, "deepseek_host_ledger available=%llu reserve=%llu runtime_allowance=%llu tracking_allowance=%llu\n",
                     static_cast<unsigned long long>(host_available),
                     static_cast<unsigned long long>(reserve),
-                    static_cast<unsigned long long>(options.host_runtime_bytes));
+                    static_cast<unsigned long long>(options.host_runtime_bytes),
+                    static_cast<unsigned long long>(tracking));
             }
             for (std::size_t index = 0; index < devices.size(); ++index) {
                 budgets[index].host_planned_auto = budgets[index].host_auto;

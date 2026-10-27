@@ -1667,6 +1667,11 @@ Original GGUF header-only inventory identifies dense query_a[1280,5120] and kv[5
 - Retry phase4-engine-profile-20261027-061700 allocated the larger pool, including one pageable8 GiB block. After pool allocation available physical RAM was4537868288B, but the first routing prefill reduced it to1.73 GiB. Main stopped only the owned fixture PID39104 immediately; no logits or throughput are reported. Lock released.
 - The shared ledger now accounts for a separate3 GiB Host runtime allowance (INFERNIX_DEEPSEEK_HOST_RUNTIME_BYTES), motivated by that first-use working-set delta; the user OS reserve remains4 GiB, not16. This allowance is configurable and not claimed to be an optimal final measurement. GPU guard samples actual free physical RAM every15s and stops immediately below the requested reserve, independently of logical allocation budgets. No spill/disk limits relaxed. Build/CPU25/25 PASS2.42s, Python guard/report19/19 PASS.
 
+### 2026-10-27 06:29 — pinned tracking is part of physical budgeting
+
+- Run062402 exercised the new hard RAM guard:4276477952B free (<4 GiB by18 MiB), automatic owned-tree stop and lock release before corpus completion/fill. No numerical result. Ledger available115324620800B versus107501682176B planned Host payload left6140334080B after pool allocation: allocator/driver physical overhead was not represented by payload bytes alone.
+- Host planning now also budgets estimated pinned-page tracking at1/64 payload, using overflow-safe ceil(usable/65) from the remaining physical ledger before proportional segment budgets. This is an empirical capacity allowance, not a proven Windows allocation formula; actual physical RAM remains the mandatory stopping oracle. Separate runtime3 GiB and OS4 GiB budgets remain unchanged. CPU test independently checks minimal integer coverage including UINT64_MAX. Below-normal4-job build and25/25 CPU PASS2.43s.
+
 
 
 

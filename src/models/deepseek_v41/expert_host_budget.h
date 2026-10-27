@@ -16,6 +16,10 @@ struct ExpertHostBudget {
     bool automatic                = false;
 };
 
+[[nodiscard]] inline std::uint64_t expert_host_tracking_allowance(std::uint64_t usable) {
+    return usable / 65 + (usable % 65 != 0);
+}
+
 namespace expert_host_budget_detail {
 
 inline void add_bytes(std::uint64_t& total, std::uint64_t bytes) {

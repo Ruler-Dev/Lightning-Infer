@@ -29,6 +29,22 @@ void rejects(Function&& function) {
     require(rejected, "expected exception was not thrown");
 }
 
+void test_physical_tracking_allowance() {
+    using infernix::models::deepseek_v41::expert_host_tracking_allowance;
+    const std::array<std::uint64_t, 9> cases{0, 1, 64, 65, 66, 4096, 100 * gib,
+                                           maximum - 1, maximum};
+    for (const auto usable : cases) {
+        const auto tracking = expert_host_tracking_allowance(usable);
+        require(tracking <= usable, "tracking allowance exceeds usable RAM");
+        const auto payload = usable - tracking;
+        require(tracking >= payload / 64 + (payload % 64 != 0),
+                "tracking allowance omitted per-page physical overhead");
+        require(payload <= tracking * 64 &&
+                    (tracking == 0 || payload + 1 > (tracking - 1) * 64),
+                "tracking allowance does not minimally bound 1/64 payload overhead");
+    }
+}
+
 void test_typical_and_mixed() {
     const std::array<ExpertHostBudget, 2> automatic{{{0, 24 * gib, true}, {0, 16 * gib, true}}};
     require(plan_expert_host_budgets(128 * gib, 8 * gib, automatic) ==
@@ -174,6 +190,7 @@ void test_randomized_oracle() {
 
 int main() {
     try {
+        test_physical_tracking_allowance();
         test_typical_and_mixed();
         test_exhaustion_and_rounding();
         test_invalid_and_overflow();
