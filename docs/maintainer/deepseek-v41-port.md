@@ -1764,6 +1764,14 @@ Evidence: external phase4-prefill-attention-ops-20261027-230704/{sparse_mqa_pref
 
 These are primitive correctness results, not a complete-model prefill gate or TTFT measurement. Kernel tests took 13.343/8.907 seconds for MQA and 6.750/2.265 seconds for the indexer on devices 0/1, including their CPU oracle work; do not interpret these wall times as kernel latency. FP32 versus FP64 full-model failure is unaffected. The prefill flag remains off by default. The retained-Q/output buffers cost 132,220 bytes per column in the existing ledger; additional tiled frontend work must be accounted separately before execution.
 
+### 2026-10-28 00:23 — private FP64 scheduling candidates, primitive qualification
+
+The one-warp candidate changes only warp-to-head scheduling and is required to match the public serial FP64 BF16 bytes. A second private candidate partitions rows into eight contiguous ranges, retains double scores/mass/weighted numerators, broadcasts uniform normalization terms from lane0, then merges in double. The latter changes accumulation order and is NOT entitled to universal bit identity or model promotion merely from these tests. The public dispatch/default remain unchanged; FP32 remains rejected by the recorded model gate.
+
+phase4-attention-candidates-20261028-002224: both GPUs passed111 profiles/cases for all seven routes, unchanged independent FP64-oracle criteria (worst0.992296137933), graph replay, batch-column equality and guards. One-warp passed strict serial-baseline bit identity. The double-partition route happened to differ in zero BF16 words across these111 cases on both devices; this is observed coverage, not a proof for arbitrary inputs or the full relative9.2 gate.
+
+For D512/H64/T1/W128/K128/p255 with128 visible compressed rows, CUDA-event medians in microseconds were PRO baseline914.335966 /one-warp880.223989 /double-partition213.914673 /FP32-partition39.498667; 5080 baseline789.050659 /one-warp754.575968 /double-partition180.949330 /FP32-partition34.149334. Double-partition is4.27x/4.36x faster than serial here. These are isolated Op contexts, not integrated K24/70SM ms/token, coding throughput or TTFT. No model fill occurred. Build Idle/2 and28 CPU tests passed; shared GPU lock released after the primitive runs.
+
 
 
 

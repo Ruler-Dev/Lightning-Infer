@@ -50,12 +50,13 @@ struct Attention {
     float scale;
 };
 
-template <typename Accumulation, bool UniformNormalization>
+template <typename Accumulation, bool UniformNormalization, int Warps = 4>
 __global__ void attention_kernel(Attention args) {
     static_assert(!UniformNormalization || std::is_same_v<Accumulation, double>);
+    static_assert(Warps == 1 || Warps == 4);
     const int lane = threadIdx.x % 32;
-    for (auto job = std::int64_t(blockIdx.x) * 4 + threadIdx.x / 32; job < args.jobs;
-         job += std::int64_t(gridDim.x) * 4) {
+    for (auto job = std::int64_t(blockIdx.x) * Warps + threadIdx.x / 32; job < args.jobs;
+         job += std::int64_t(gridDim.x) * Warps) {
         const auto token = job / args.heads, head = job % args.heads;
         const auto sequence    = args.sequences[token];
         const auto position    = std::int64_t(args.positions[token]);
@@ -135,13 +136,14 @@ __global__ void attention_kernel(Attention args) {
     }
 }
 
-template <int Warps>
+template <int Warps, typename Accumulation = float>
 __global__ void attention_partitioned_fp32_kernel(Attention args) {
+    static_assert(std::is_same_v<Accumulation, float> || std::is_same_v<Accumulation, double>);
     const int lane = threadIdx.x % 32;
     const int warp = threadIdx.x / 32;
-    __shared__ float partial[Warps][512];
-    __shared__ float maxima[Warps], denominators[Warps], weights[Warps];
-    __shared__ float denominator;
+    __shared__ Accumulation partial[Warps][512];
+    __shared__ Accumulation maxima[Warps], denominators[Warps], weights[Warps];
+    __shared__ Accumulation denominator;
     for (auto job = std::int64_t(blockIdx.x); job < args.jobs; job += gridDim.x) {
         const auto token = job / args.heads, head = job % args.heads;
         const auto sequence = args.sequences[token];
@@ -149,7 +151,7 @@ __global__ void attention_partitioned_fp32_kernel(Attention args) {
         const auto first = max(std::int64_t(0), position - args.window_size + 1);
         const auto window_count = position - first + 1;
         const auto count = window_count + args.selected_count;
-        float query[16]{}, accumulator[16]{};
+        Accumulation query[16]{}, accumulator[16]{};
         for (int part = 0; part < 16; ++part) {
             const int feature = lane + part * 32;
             if (feature < args.width) {
@@ -157,8 +159,13 @@ __global__ void attention_partitioned_fp32_kernel(Attention args) {
                     args.query[token * args.query_pitch + head * args.width + feature]);
             }
         }
-        float maximum = warp == 0 ? args.sinks[head] : -CUDART_INF_F;
-        float mass = warp == 0 ? 1.0F : 0.0F;
+        Accumulation maximum;
+        if constexpr (std::is_same_v<Accumulation, float>) {
+            maximum = warp == 0 ? args.sinks[head] : -CUDART_INF_F;
+        } else {
+            maximum = warp == 0 ? double(args.sinks[head]) : -CUDART_INF;
+        }
+        Accumulation mass = warp == 0 ? 1.0F : 0.0F;
         const auto begin = count * warp / Warps, end = count * (warp + 1) / Warps;
         for (auto index = begin; index < end; ++index) {
             const __nv_bfloat16* key;
@@ -171,7 +178,7 @@ __global__ void attention_partitioned_fp32_kernel(Attention args) {
                 key = args.compressed + sequence * args.compressed_pitch +
                       std::int64_t(row) * args.width;
             }
-            float values[16]{}, dot = 0;
+            Accumulation values[16]{}, dot = 0;
             for (int part = 0; part < 16; ++part) {
                 const int feature = lane + part * 32;
                 if (feature < args.width) {
@@ -179,10 +186,20 @@ __global__ void attention_partitioned_fp32_kernel(Attention args) {
                     dot += query[part] * values[part];
                 }
             }
-            const float score = __shfl_sync(0xffffffffu, warp_sum(dot), 0) * args.scale;
-            const float next_maximum = fmaxf(maximum, score);
-            const float old_mass = expf(maximum - next_maximum);
-            const float new_mass = expf(score - next_maximum);
+            const Accumulation score = __shfl_sync(0xffffffffu, warp_sum(dot), 0) * args.scale;
+            Accumulation next_maximum, old_mass, new_mass;
+            if constexpr (std::is_same_v<Accumulation, float>) {
+                next_maximum = fmaxf(maximum, score);
+                old_mass = expf(maximum - next_maximum);
+                new_mass = expf(score - next_maximum);
+            } else {
+                next_maximum = lane == 0 ? fmax(maximum, score) : 0;
+                old_mass = lane == 0 ? exp(maximum - next_maximum) : 0;
+                new_mass = lane == 0 ? exp(score - next_maximum) : 0;
+                next_maximum = __shfl_sync(0xffffffffu, next_maximum, 0);
+                old_mass = __shfl_sync(0xffffffffu, old_mass, 0);
+                new_mass = __shfl_sync(0xffffffffu, new_mass, 0);
+            }
             mass = mass * old_mass + new_mass;
             maximum = next_maximum;
             for (int part = 0; part < 16; ++part) {
@@ -199,25 +216,38 @@ __global__ void attention_partitioned_fp32_kernel(Attention args) {
         }
         __syncthreads();
         if (threadIdx.x == 0) {
-            float maximum_all = maxima[0];
+            Accumulation maximum_all = maxima[0];
             for (int part = 1; part < Warps; ++part) {
-                maximum_all = fmaxf(maximum_all, maxima[part]);
+                if constexpr (std::is_same_v<Accumulation, float>) {
+                    maximum_all = fmaxf(maximum_all, maxima[part]);
+                } else {
+                    maximum_all = fmax(maximum_all, maxima[part]);
+                }
             }
-            float mass_all = 0;
+            Accumulation mass_all = 0;
             for (int part = 0; part < Warps; ++part) {
-                weights[part] = expf(maxima[part] - maximum_all);
+                if constexpr (std::is_same_v<Accumulation, float>) {
+                    weights[part] = expf(maxima[part] - maximum_all);
+                } else {
+                    weights[part] = exp(maxima[part] - maximum_all);
+                }
                 mass_all += denominators[part] * weights[part];
             }
             denominator = mass_all;
         }
         __syncthreads();
         for (int feature = threadIdx.x; feature < args.width; feature += blockDim.x) {
-            float numerator = 0;
+            Accumulation numerator = 0;
             for (int part = 0; part < Warps; ++part) {
                 numerator += partial[part][feature] * weights[part];
             }
-            args.out[token * args.output_pitch + head * args.width + feature] =
-                __float2bfloat16_rn(numerator / denominator);
+            if constexpr (std::is_same_v<Accumulation, float>) {
+                args.out[token * args.output_pitch + head * args.width + feature] =
+                    __float2bfloat16_rn(numerator / denominator);
+            } else {
+                args.out[token * args.output_pitch + head * args.width + feature] =
+                    __float2bfloat16_rn(float(numerator / denominator));
+            }
         }
         __syncthreads();
     }
@@ -242,7 +272,15 @@ void detail::sparse_mqa_candidate(bool uniform_normalization, const Tensor& quer
                 const Tensor& window, const Tensor& positions,
                 const Tensor& sequences, const Tensor& sinks, std::int32_t window_size,
                 const Tensor* compressed, const Tensor* selected, float scale, Tensor& out,
-                cudaStream_t stream, bool fp32, bool partitioned_fp32) {
+                cudaStream_t stream, bool fp32, bool partitioned_fp32, bool fp64_one_warp,
+                bool fp64_partitioned) {
+    if (fp64_partitioned &&
+        (uniform_normalization || fp32 || partitioned_fp32 || fp64_one_warp)) {
+        throw std::invalid_argument("sparse MQA: conflicting partitioned FP64 profile flags");
+    }
+    if (fp64_one_warp && (uniform_normalization || fp32 || partitioned_fp32)) {
+        throw std::invalid_argument("sparse MQA: conflicting one-warp FP64 profile flags");
+    }
     const int width = query.ne[0], heads = query.ne[1], tokens = query.ne[2];
     if (width < 1 || width > 512 || heads <= 0 || tokens <= 0 || window_size <= 0 ||
         window_size > window.ne[1] || !std::isfinite(scale) ||
@@ -290,6 +328,12 @@ void detail::sparse_mqa_candidate(bool uniform_normalization, const Tensor& quer
         attention_partitioned_fp32_kernel<8><<<partition_blocks, 256, 0, stream>>>(args);
     } else if (fp32) {
         attention_kernel<float, false><<<blocks, 128, 0, stream>>>(args);
+    } else if (fp64_partitioned) {
+        const auto partition_blocks = static_cast<int>(std::min<std::int64_t>(jobs, 65535));
+        attention_partitioned_fp32_kernel<8, double><<<partition_blocks, 256, 0, stream>>>(args);
+    } else if (fp64_one_warp) {
+        const auto warp_blocks = static_cast<int>(std::min<std::int64_t>(jobs, 65535));
+        attention_kernel<double, false, 1><<<warp_blocks, 32, 0, stream>>>(args);
     } else if (uniform_normalization) {
         attention_kernel<double, true><<<blocks, 128, 0, stream>>>(args);
     } else {

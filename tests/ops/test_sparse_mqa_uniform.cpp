@@ -11,11 +11,14 @@ using namespace infernix::test;
 
 namespace {
 
-constexpr int profile_count = 5;
+constexpr int profile_count = 7;
 constexpr std::array<const char*, profile_count> names{
-    "baseline", "candidate-baseline", "lane0", "fp32-partitioned", "fp32-serial"};
+    "baseline", "candidate-baseline", "lane0", "fp32-partitioned", "fp32-serial", "fp64-one-warp",
+    "fp64-partitioned"};
 std::array<double, profile_count> worst_ratio{};
 std::array<std::size_t, profile_count> failures{};
+std::size_t partitioned_difference_cases = 0, partitioned_difference_words = 0;
+double partitioned_difference_max_abs = 0;
 int case_count = 0;
 
 void require(bool condition, const char* message) {
@@ -161,6 +164,8 @@ struct Uploaded {
                   GuardedDeviceBuffer(value.output_words() * 2),
                   GuardedDeviceBuffer(value.output_words() * 2),
                   GuardedDeviceBuffer(value.output_words() * 2),
+                  GuardedDeviceBuffer(value.output_words() * 2),
+                  GuardedDeviceBuffer(value.output_words() * 2),
                   GuardedDeviceBuffer(value.output_words() * 2)},
           input(query.buffer.data(), DType::BF16,
                 {value.spec.width, value.spec.heads, value.spec.tokens}),
@@ -206,10 +211,11 @@ struct Uploaded {
                             profile == 3 ? ops::SparseMqaPrecision::fp32
                                          : ops::SparseMqaPrecision::fp64);
         } else {
-            ops::detail::sparse_mqa_candidate(profile != 1, query_view, window_bank, position_view,
+            ops::detail::sparse_mqa_candidate(profile != 1 && profile != 5 && profile != 6, query_view,
+                                             window_bank, position_view,
                                              sequence_view, sink_values, host.spec.window_size,
                                              bank, rows, host.scale, output_view, stream,
-                                             profile == 4);
+                                             profile == 4, false, profile == 5, profile == 6);
         }
     }
 
@@ -355,6 +361,47 @@ void qualify(Uploaded& device) {
     }
     check_bits(host, eager[1], eager[0], "candidate-baseline/public-baseline");
     check_bits(host, eager[2], eager[0], "lane0/public-baseline");
+    check_bits(host, eager[5], eager[0], "fp64-one-warp/public-baseline");
+    std::size_t difference_words = 0;
+    double difference_max_abs = 0;
+    for (int token = 0; token < host.spec.tokens; ++token) {
+        for (int feature = 0; feature < host.spec.width * host.spec.heads; ++feature) {
+            const auto index = static_cast<std::size_t>(token) * host.output_pitch + feature;
+            if (eager[6][index] != eager[0][index]) {
+                ++difference_words;
+                const double difference = std::abs(double(bf16_to_f32(eager[6][index])) -
+                                                   double(bf16_to_f32(eager[0][index])));
+                difference_max_abs = std::isfinite(difference)
+                                         ? std::max(difference_max_abs, difference)
+                                         : std::numeric_limits<double>::infinity();
+            }
+        }
+    }
+    if (difference_words != 0) {
+        ++partitioned_difference_cases;
+        partitioned_difference_words += difference_words;
+        partitioned_difference_max_abs = std::max(partitioned_difference_max_abs, difference_max_abs);
+        std::printf("ORDER_DIFF fp64-partitioned/public-baseline %s bf16_words=%zu max_abs=%.17g "
+                    "(informational; serial bitidentity not required)\n",
+                    host.label().c_str(), difference_words, difference_max_abs);
+    }
+    if (case_count == 0) {
+        for (const int profile : {5, 6}) {
+            for (int conflict = 0; conflict < 4; ++conflict) {
+                bool rejected = false;
+                try {
+                    ops::detail::sparse_mqa_candidate(
+                        conflict == 0, device.input, device.window_bank, device.pos, device.seq,
+                        device.sink_values, host.spec.window_size,
+                        host.selected.empty() ? nullptr : &device.compressed_bank,
+                        host.selected.empty() ? nullptr : &device.list, host.scale,
+                        device.outputs[profile], stream.value, conflict == 1, conflict == 2,
+                        profile == 5 || conflict == 3, profile == 6 || conflict == 3);
+                } catch (const std::invalid_argument&) { rejected = true; }
+                require(rejected, "FP64 candidate accepted conflicting profile flags");
+            }
+        }
+    }
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
     definition.capture(stream.value, [&] {
@@ -387,7 +434,7 @@ void qualify(Uploaded& device) {
     }
     device.verify_inputs();
     ++case_count;
-    std::printf("Sparse MQA uniform %s: %s; bitwise/graph/column/guards PASS\n",
+    std::printf("Sparse MQA uniform %s: %s; self-bitwise/graph/column/guards PASS\n",
                 host.label().c_str(), failures_before == failures ? "PASS" : "ORACLE FAIL");
 }
 
@@ -439,18 +486,19 @@ void benchmark(Spec spec, const std::chrono::steady_clock::time_point& deadline)
     qualify(device);
     Stream stream;
     Events events;
-    constexpr std::array<int, 4> measured{0, 2, 4, 3};
+    constexpr int measured_count = 6;
+    constexpr std::array<int, measured_count> measured{0, 2, 4, 3, 5, 6};
     constexpr int rounds = 3, launches = 6;
-    std::array<std::array<double, rounds>, 4> samples{};
+    std::array<std::array<double, rounds>, measured_count> samples{};
     for (const int profile : measured) {
         for (int warmup = 0; warmup < 2; ++warmup) { device.launch(profile, stream.value); }
     }
     cuda_synchronize(stream.value);
     for (int round = 0; round < rounds; ++round) {
-        for (int order = 0; order < 4; ++order) {
+        for (int order = 0; order < measured_count; ++order) {
             require(std::chrono::steady_clock::now() < deadline,
                     "MQA benchmark exceeded bounded 30-second device budget");
-            const int index = (round + order) % 4;
+            const int index = (round + order) % measured_count;
             cuda_check(cudaEventRecord(events.begin, stream.value), "record MQA start");
             for (int launch = 0; launch < launches; ++launch) {
                 device.launch(measured[index], stream.value);
@@ -463,17 +511,20 @@ void benchmark(Spec spec, const std::chrono::steady_clock::time_point& deadline)
             samples[index][round] = double(milliseconds) * 1000 / launches;
         }
     }
-    std::array<double, 4> median{};
-    for (int index = 0; index < 4; ++index) {
+    std::array<double, measured_count> median{};
+    for (int index = 0; index < measured_count; ++index) {
         std::sort(samples[index].begin(), samples[index].end());
         median[index] = samples[index][rounds / 2];
     }
     std::printf("TIMING D=512 H=64 T=1 W=%d ring=%d K=%d C=%d position=%d valid=%d "
                 "baseline_us=%.6f lane0_us=%.6f fp32_serial_us=%.6f fp32_us=%.6f "
-                "ratio_lane0/baseline=%.6f ratio_fp32/baseline=%.6f\n",
+                "ratio_lane0/baseline=%.6f ratio_fp32/baseline=%.6f "
+                "fp64_one_warp_us=%.6f ratio_fp64_one_warp/baseline=%.6f "
+                "fp64_partitioned_us=%.6f ratio_fp64_partitioned/baseline=%.6f\n",
                 spec.window_size, spec.ring, spec.selected_count, spec.compressed_rows,
                 spec.position, spec.valid, median[0], median[1], median[2], median[3],
-                median[1] / median[0], median[3] / median[0]);
+                median[1] / median[0], median[3] / median[0], median[4], median[4] / median[0],
+                median[5], median[5] / median[0]);
     device.verify_inputs();
 }
 
@@ -530,6 +581,14 @@ int main(int argc, char** argv) {
             spec.sink = sink;
             qualify(spec);
         }
+        Spec batched;
+        batched.heads = 3;
+        batched.tokens = 6;
+        batched.ring = 256;
+        batched.window_size = 128;
+        batched.selected_count = batched.compressed_rows = 512;
+        batched.pitched = true;
+        qualify(batched);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(28);
         for (const int position : std::array<int, 4>{8, 64, 256, 511}) {
             Spec spec;
@@ -567,6 +626,10 @@ int main(int argc, char** argv) {
             if (visible == 0) { spec.mask = 1; }
             benchmark(spec, deadline);
         }
+        std::printf("ORDER_DIFF_TOTAL fp64-partitioned/public-baseline cases=%zu bf16_words=%zu "
+                    "max_abs=%.17g (informational; serial bitidentity not required)\n",
+                    partitioned_difference_cases, partitioned_difference_words,
+                    partitioned_difference_max_abs);
         bool passed = true;
         for (int profile = 0; profile < profile_count; ++profile) {
             std::printf("ORACLE %s: %s failures=%zu worst_criterion_ratio=%.12g\n", names[profile],
