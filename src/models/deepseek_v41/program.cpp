@@ -55,6 +55,8 @@ void add_expert_stats(ExpertCacheStats& target, const ExpertCacheStats& source) 
     target.upload_bytes += source.upload_bytes;
     target.device_capacity += source.device_capacity;
     target.host_capacity += source.host_capacity;
+    target.host_pinned_bytes += source.host_pinned_bytes;
+    target.host_pageable_bytes += source.host_pageable_bytes;
     target.landing_bytes += source.landing_bytes;
     target.source_seconds += source.source_seconds;
     target.upload_seconds += source.upload_seconds;

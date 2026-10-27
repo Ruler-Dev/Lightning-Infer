@@ -27,6 +27,7 @@ struct ExpertCacheStats {
     std::uint64_t requests = 0, device_hits = 0, host_hits = 0, source_loads = 0;
     std::uint64_t read_bytes = 0, upload_bytes = 0, device_capacity = 0, host_capacity = 0;
     std::uint64_t host_requests = 0, host_ready_hits = 0;
+    std::uint64_t host_pinned_bytes = 0, host_pageable_bytes = 0;
     std::uint64_t landing_bytes      = 0;
     std::uint64_t prefetch_submitted = 0, prefetch_deduplicated = 0, prefetch_dropped = 0;
     std::uint64_t prefetch_cancelled = 0, prefetch_hits = 0, prefetch_misses = 0;

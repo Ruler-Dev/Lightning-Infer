@@ -1657,6 +1657,11 @@ Original GGUF header-only inventory identifies dense query_a[1280,5120] and kv[5
 - Previously qualified grouped output_a is integrated only behind FAST_DENSE and exact geometry. Added boundary/borrowed/KV handoff counters without changing ordering or adding barriers. Prior 11.133 ms/token was ~75.33 borrowed-expert round trips plus one boundary, not one boundary alone.
 - Build below-normal /4 passed. First CTest run found a new test-isolation mistake (old original-resident assertion ran after deliberate discard); corrected with an independent cache fixture. Retry 25/25 CPU tests PASS (2.40 s); Python guard/report 16/16 PASS. Same-process six-record archive gate and ten-turn coding profile prepared for one 40-minute lease; performance/numerical claims pending GPU.
 
+### 2026-10-27 06:17 — pinned allocation capacity and pageable fallback
+
+- First 4 GiB-reserve run phase4-engine-profile-20261027-061148 failed before routing corpus/fill: cudaMallocHost memory-allocation error while allocating the second segment at the larger Host budget. The owned process exited and lock was released; no decode result exists.
+- Expert Host blocks now attempt pinned allocations <=8 GiB; only cudaErrorMemoryAllocation falls back to physically initialized pageable RAM, preserving the same shared Host ledger/reserve. Other CUDA errors still fail closed. Allocation ownership/move/free, fallback contents and bounds are tested without CUDA through injected allocators; pinned/pageable byte counters are explicit. Below-normal /4 build and all25 CPU tests PASS2.33s. GPU retry pending.
+
 
 
 

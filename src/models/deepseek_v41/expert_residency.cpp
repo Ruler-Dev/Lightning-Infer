@@ -4,6 +4,7 @@
 #include "core/read_only_file.h"
 #include "core/weight_view.h"
 #include "models/deepseek_v41/expert_prefetch.h"
+#include "models/deepseek_v41/expert_host_block.h"
 #include "models/deepseek_v41/promotion_budget.h"
 
 #include <algorithm>
@@ -35,7 +36,7 @@ struct ExpertResidency::Impl {
     DeviceContext& device;
     std::uint32_t begin, end, experts;
     std::vector<std::uint64_t> sizes;
-    std::vector<PinnedHostBuffer> host;
+    std::vector<ExpertHostBlock> host;
     DeviceBuffer resident, staging;
     std::unique_ptr<PinnedHostBuffer> landing;
     std::unique_ptr<ExpertClassCache> gpu_cache;
@@ -134,7 +135,23 @@ struct ExpertResidency::Impl {
                 bytes > available - options.host_reserve_bytes) {
                 throw std::runtime_error("DeepSeek residency: RAM changed during pinned planning");
             }
-            host.emplace_back(static_cast<std::size_t>(bytes));
+            host.emplace_back(static_cast<std::size_t>(bytes),
+                [](std::size_t size) -> void* {
+                    void* pointer = nullptr;
+                    const auto status = cudaMallocHost(&pointer, size);
+                    if (status == cudaErrorMemoryAllocation) {
+                        (void)cudaGetLastError();
+                        return nullptr;
+                    }
+                    CUDA_CHECK(status);
+                    return pointer;
+                }, [](std::byte* pointer) { (void)cudaFreeHost(pointer); });
+            const auto& allocated = host.back();
+            if (allocated.pinned()) { counters.host_pinned_bytes += bytes; }
+            else { counters.host_pageable_bytes += bytes; }
+            std::fprintf(stderr, "deepseek_host_block device=%d bytes=%llu pinned=%d free_host=%llu\n",
+                         device.device, static_cast<unsigned long long>(bytes), allocated.pinned(),
+                         static_cast<unsigned long long>(available_host_memory_bytes()));
         }
         std::vector<std::span<std::byte>> host_regions;
         for (auto& buffer : host) {
@@ -365,6 +382,8 @@ void ExpertResidency::reset_stats() {
     impl_->counters.device_capacity = old.device_capacity;
     impl_->counters.host_capacity   = old.host_capacity;
     impl_->counters.landing_bytes   = old.landing_bytes;
+    impl_->counters.host_pinned_bytes = old.host_pinned_bytes;
+    impl_->counters.host_pageable_bytes = old.host_pageable_bytes;
 }
 
 std::array<Weight, 3> ExpertResidency::load(std::uint32_t layer, std::uint32_t expert) {

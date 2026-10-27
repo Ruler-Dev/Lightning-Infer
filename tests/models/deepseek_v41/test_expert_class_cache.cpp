@@ -1,5 +1,6 @@
 #include "models/deepseek_v41/expert_class_cache.h"
 #include "models/deepseek_v41/expert_initial_state.h"
+#include "models/deepseek_v41/expert_host_block.h"
 
 #include <algorithm>
 #include <array>
@@ -36,6 +37,32 @@ ExpertClassCache::Lease fill(ExpertClassCache& cache, std::uint32_t key) {
     cache.publish(*lease);
     cache.release(*lease);
     return *lease;
+}
+
+int host_unpins = 0;
+
+void host_block_fallback() {
+    using infernix::models::deepseek_v41::ExpertHostBlock;
+    const auto pin = +[](std::size_t bytes) -> void* { return new std::byte[bytes]; };
+    const auto unpin = +[](std::byte* pointer) { ++host_unpins; delete[] pointer; };
+    const auto unavailable = +[](std::size_t) -> void* { return nullptr; };
+    {
+        ExpertHostBlock pinned(256, pin, unpin);
+        require(pinned.pinned() && pinned.size() == 256 && pinned.data(), "pinned host owner");
+        ExpertHostBlock moved(std::move(pinned));
+        require(moved.pinned() && moved.data(), "pinned host move lost bytes");
+        ExpertHostBlock pageable(512, unavailable, unpin);
+        require(!pageable.pinned() && pageable.size() == 512 && pageable.data(),
+                "pageable fallback was not allocated");
+        const auto* bytes = static_cast<const std::byte*>(pageable.data());
+        require(std::all_of(bytes, bytes + 512, [](auto value) { return value == std::byte{}; }),
+                "pageable reserve was not physically initialized");
+    }
+    require(host_unpins == 1, "pageable used CUDA free or pinned buffer leaked after move");
+    rejects([&] { ExpertHostBlock invalid(0, pin, unpin); });
+    rejects([&] { ExpertHostBlock invalid((8ULL << 30) + 1, pin, unpin); });
+    rejects([&] { ExpertHostBlock invalid(256, nullptr, unpin); });
+    rejects([&] { ExpertHostBlock invalid(256, pin, nullptr); });
 }
 
 void initial_tier_fill() {
@@ -240,6 +267,7 @@ void validation() {
 
 int main() {
     try {
+        host_block_fallback();
         initial_tier_fill();
         budgets_and_lifetimes();
         failed_admission_is_atomic();
