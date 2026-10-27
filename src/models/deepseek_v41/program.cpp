@@ -16,6 +16,7 @@
 #include "models/deepseek_v41/cpu/canonical_expert.h"
 #include "models/deepseek_v41/prefill_plan.h"
 #include "models/deepseek_v41/prefill_memory.h"
+#include "ops/gguf_decode_fast/projection.h"
 #include "infernix/ops/block_float_round.h"
 #include "infernix/ops/cast.h"
 #include "infernix/ops/embedding.h"
@@ -387,7 +388,26 @@ struct SegmentExecution {
     }
 
     void project(const Tensor& input, const std::string& name, Tensor& out) {
-        ops::projection_fp32(input, model.weight(name), out, stream());
+        const auto& weight = model.weight(name);
+        if (options.fast_dense && input.dtype == DType::BF16 && input.ne[1] == 1) {
+            const bool query_a = name.ends_with("/attention/query_a") &&
+                                 weight.qtype == QType::GGUF_Q8_0 && weight.n == 1280 &&
+                                 weight.k == 5120;
+            const bool kv = name.ends_with("/attention/kv") &&
+                            weight.qtype == QType::GGUF_Q8_0 && weight.n == 512 &&
+                            weight.k == 5120;
+            const bool query_b = name.ends_with("/attention/query_b") &&
+                                 weight.qtype == QType::GGUF_Q5_K && weight.n == 32768 &&
+                                 weight.k == 1280;
+            const bool output_b = name.ends_with("/attention/output_b") &&
+                                  weight.qtype == QType::GGUF_Q5_K && weight.n == 5120 &&
+                                  weight.k == 8192;
+            if ((query_a || kv || query_b || output_b) &&
+                ops::detail::try_gguf_projection_fp32(input, weight, out, stream())) {
+                return;
+            }
+        }
+        ops::projection_fp32(input, weight, out, stream());
     }
 
     std::vector<float> snapshot(const Tensor& value) {

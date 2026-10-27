@@ -1619,6 +1619,12 @@ Original GGUF header-only inventory identifies dense query_a[1280,5120] and kv[5
 - Candidate/baseline median ratios (PRO / 5080): Q8 query_a 0.214544 / 0.341785; Q8 KV 0.389509 / 0.354039; Q5 query_b 0.901832 / 0.883845; Q5 output_b 0.938568 / 0.927171. Q5 output_a-group 0.956793 / 1.001700 is not a reliable two-device win and is not selected. Seven paired alternating samples of 64 launches use warm reused weights; these are microseconds per projection, not end-to-end token rates.
 - Dense model dispatch is not promoted by this milestone; any integration stays DeepSeek-only, opt-in and limited to measured T=1 shapes.
 
+### 2026-10-27 05:28 — opt-in dense integration
+
+- ProgramOptions.fast_dense (default false), native --dense-fast and Engine INFERNIX_DEEPSEEK_FAST_DENSE=1 select only the four measured Q8 query_a/KV and Q5 query_b/output_b T=1 shapes and exact attention role names. Q5 output_a and every other role/type/shape retain the public dispatch; no Qwen path changes.
+- Build retry passes all 24 CPU tests in 2.37 s; the first build caught a Tensor accessor typo, fixed before GPU execution. Native split K24/70 SM with --dense-fast, --expert-fast and --cpu-fast-blocks passes all six archived full-vocabulary records bitwise plus reset/irregular-chunk replay. External evidence: phase4-resident-20261027-051728, elapsed 660.140 s including initialization.
+- Initial source reads 125180510208 B; post-fill prefill/replay 807022592 B. No computed decode interval in this correctness run, so decode B/token remains NOT_MEASURED here. CPU expert compute is 2.296854 s over 1412 exact calls; this is not a decode-throughput measurement. Lock released.
+
 
 
 

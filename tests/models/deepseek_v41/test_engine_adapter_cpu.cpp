@@ -205,6 +205,7 @@ void sampling_and_contract() {
                                                    {"INFERNIX_DEEPSEEK_CPU_FAST_BLOCKS", "1"},
                                                    {"INFERNIX_DEEPSEEK_CPU_FAST_BLOCKS_0", "0"},
                                                    {"INFERNIX_DEEPSEEK_FAST_EXPERTS", "1"},
+                                                   {"INFERNIX_DEEPSEEK_FAST_DENSE", "1"},
                                                    {"INFERNIX_DEEPSEEK_PROFILE_ATTENTION_OPS", "1"},
                                                    {"INFERNIX_DEEPSEEK_CPU_MISS_1", "upload"},
                                                    {"INFERNIX_DEEPSEEK_PROMOTION_BYTES", "64"}};
@@ -223,9 +224,14 @@ void sampling_and_contract() {
             "global and segment CPU options");
     require(native.profile && native.profile_attention_ops,
             "per-op GPU profiling enables the existing synchronization boundary");
-    require(native.fast_experts && native.cpu_miss.fast_blocks &&
+    require(native.fast_experts && native.fast_dense && native.cpu_miss.fast_blocks &&
                 !native.segment_cpu_miss[0].fast_blocks && native.segment_cpu_miss[1].fast_blocks,
             "measured exact fast paths are explicit and preserve segment overrides");
+    environment["INFERNIX_DEEPSEEK_FAST_DENSE"] = "2";
+    rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
+    environment.erase("INFERNIX_DEEPSEEK_FAST_DENSE");
+    require(!runtime::deepseek_v41_native_options(engine, read).fast_dense,
+            "dense candidate remains disabled by default");
     environment["INFERNIX_DEEPSEEK_CPU_FAST_BLOCKS"] = "2";
     rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
     environment["INFERNIX_DEEPSEEK_CPU_FAST_BLOCKS"] = "1";

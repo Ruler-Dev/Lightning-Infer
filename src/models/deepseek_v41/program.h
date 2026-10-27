@@ -36,6 +36,7 @@ struct ProgramOptions {
     bool profile                         = false;
     bool profile_attention_ops           = false;
     bool fast_experts                    = false;
+    bool fast_dense                      = false;
     bool layer_walk_prefill              = false;
     int prefill_moe_device               = -1;
     bool check_layer_finite              = true;
