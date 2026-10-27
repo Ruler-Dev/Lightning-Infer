@@ -23,6 +23,14 @@ inline void emit_deepseek_v41_profile(const models::deepseek_v41::Program& progr
                              static_cast<unsigned long long>(operation.calls), operation.seconds);
             }
             std::fprintf(stderr,
+                         "deepseek_cpu_policy cumulative=1 phase=%s segment=%zu "
+                         "budget_misses=%llu calibrations=%llu predicted_cpu_s=%.9f "
+                         "predicted_upload_s=%.9f observed_load=%.6f cpu_gflops=%.6f\n",
+                         phase, index, static_cast<unsigned long long>(state.cpu_budget_misses),
+                         static_cast<unsigned long long>(state.cpu_calibrations),
+                         state.predicted_cpu_seconds, state.predicted_upload_seconds,
+                         state.observed_cpu_load, state.calibrated_cpu_gflops);
+            std::fprintf(stderr,
                          "deepseek_engram segment=%zu hot_bytes=%llu hits=%llu misses=%llu "
                          "mapped_row_bytes=%llu physical_disk_bytes=unknown\n",
                          index, static_cast<unsigned long long>(state.engram_hot_bytes),
