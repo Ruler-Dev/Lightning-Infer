@@ -1,4 +1,5 @@
 #include "models/deepseek_v41/program.h"
+#include "models/deepseek_v41/gguf_relocation.h"
 #include "models/deepseek_v41/expert_initial_state.h"
 
 #include "core/read_only_file.h"
@@ -1369,8 +1370,9 @@ struct Program::Impl {
                     "DeepSeek prefill: borrowed shared expert must retain GGUF bytes");
             }
             auto* destination = static_cast<std::byte*>(shared_storage.p) + offset;
-            transfer(owner, worker, weight.qdata, destination, weight.payload_bytes);
-            weight.qdata = destination;
+            const auto relocated = relocate_gguf_payload(weight, destination, weight.payload_bytes);
+            transfer(owner, worker, weight.payload, destination, weight.payload_bytes);
+            weight = relocated;
             offset += (weight.payload_bytes + 255) / 256 * 256;
         }
         executor.execute_prompt_experts(layer, borrowed, shared, executor.residency.get());

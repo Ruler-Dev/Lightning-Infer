@@ -1572,6 +1572,13 @@ passes without CUDA. GPU correctness and throughput are still pending.
 - Across both six-position passes: 1,381 CPU misses (1,374 forced by promotion-budget exhaustion), CPU compute 22.955 s, CPU transfers 0.862 s, attention 3.379 s, shared experts 0.700 s, routed GPU compute 0.750 s, handoff 0.00842 s / 1,029,120 bytes. Source/upload totals include startup and are not steady-state costs. These host-wall scopes can overlap.
 - A single public Engine instance is queued for short repeated prompts followed by 4K repeated prompts, with initialized residency, prefix cache and phase deltas. Claude authorized a dedicated 40-minute lease for this run; other guard defaults remain 20 minutes. CPU-only sidecar work now targets exact canonical block dequantization, the measured dominant compute path; no approximate routing or deferred experts are introduced.
 
+### Public layer-walk blocker and relocation regression
+
+The first public profile initialized its resident Engine once (643.767 s), then rejected the first six-token prefill before decode: the borrowed PRO4000 shared expert copied its packed bytes to the 5080 but changed only `Weight::qdata`, leaving `Weight::payload` on the original device. The original-contiguous-GGUF validator correctly rejected that mixed-parent view. No throughput is inferred from the failed request.
+
+The borrow path now copies the parent payload and rebases both parent and packed pointer while preserving the packed offset. The new pure Host helper rejects undersized/null/misaligned destinations and invalid parent bounds; the existing prefill-memory CPU test covers preservation of metadata and nonzero packed offsets. The selected four-job BelowNormal build and all 23 CPU tests passed (1.45 s). GPU layer-walk qualification is still pending the next shared-lock window. No stored model bytes or quantized arithmetic change.
+
+
 
 
 

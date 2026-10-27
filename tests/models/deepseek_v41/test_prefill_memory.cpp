@@ -1,4 +1,5 @@
 #include "models/deepseek_v41/prefill_memory.h"
+#include "models/deepseek_v41/gguf_relocation.h"
 
 #include <algorithm>
 #include <array>
@@ -397,6 +398,35 @@ void test_rejections_and_overflow() {
 
 int main() {
     try {
+        alignas(16) std::array<std::byte, 256> parent{}, destination{};
+        infernix::Weight stored;
+        stored.qtype = infernix::QType::GGUF_Q5_K;
+        stored.layout = infernix::QuantLayout::GgufBlocks;
+        stored.payload = parent.data();
+        stored.payload_bytes = parent.size();
+        stored.qdata = parent.data() + 4;
+        stored.n = 1;
+        stored.k = 256;
+        const auto relocated = relocate_gguf_payload(stored, destination.data(), destination.size());
+        require(relocated.payload == destination.data() &&
+                    relocated.qdata == destination.data() + 4 &&
+                    relocated.payload_bytes == stored.payload_bytes && relocated.n == stored.n &&
+                    relocated.k == stored.k && stored.payload == parent.data(),
+                "borrowed GGUF must rebase parent and preserve packed offset and metadata");
+        rejects<std::invalid_argument>([&] {
+            relocate_gguf_payload(stored, destination.data(), destination.size() - 1);
+        });
+        rejects<std::invalid_argument>([&] {
+            relocate_gguf_payload(stored, destination.data() + 1, destination.size());
+        });
+        rejects<std::invalid_argument>([&] {
+            relocate_gguf_payload(stored, nullptr, destination.size());
+        });
+        auto invalid = stored;
+        invalid.qdata = parent.data() + parent.size();
+        rejects<std::invalid_argument>([&] {
+            relocate_gguf_payload(invalid, destination.data(), destination.size());
+        });
         test_geometry();
         test_budget_boundaries();
         test_lifetimes_and_resident_arena();
