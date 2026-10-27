@@ -141,3 +141,7 @@ infernix_add_test(infernix_deepseek_v41_engram_hash_test
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/gguf_storage.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/config.cpp"
   LIBRARIES infernix_artifact)
+
+infernix_add_test(infernix_deepseek_v41_attention_metrics_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_attention_metrics.cpp")
+set_tests_properties(infernix_deepseek_v41_attention_metrics_test PROPERTIES LABELS "cpu")
