@@ -1649,6 +1649,14 @@ Original GGUF header-only inventory identifies dense query_a[1280,5120] and kv[5
 - Guard now also samples physical active time (100 minus PDH idle) and stops at >=95% for >=180 s even at low bandwidth, in addition to the existing bandwidth guard. Four new active-time plus eleven spill CPU tests pass; one report test checks budget/calibration phase deltas without differencing load/GFLOP gauges. No Windows or antivirus settings changed; lock released.
 - Header-only total of all 120 original expert banks is 132073390080 B. Roughly 7 GB lie outside current initialized coverage. The current hard 16 GiB Host reserve is attributed to later user steering by external README lines472-473, while the branch contract still says 4-8 GB. Do not lower it silently: confirm the effective requirement first. An extra 8 GiB could cover that numeric byte gap, but class slack, prefix/Engram budgets and real residency still need verification.
 
+### 2026-10-27 06:11 — coding residency preparation, CPU verified
+
+- Direct user clarification supersedes the earlier 16 GiB DeepSeek clamp: default reserve is 4 GiB, adjustable through INFERNIX_DEEPSEEK_RAM_RESERVE_BYTES (4..64 GiB) or Engine RAM headroom. Qwen defaults and production are unchanged.
+- Optional INFERNIX_DEEPSEEK_CODING_PROFILE_IDS trains routing in one layer-walk prefill on owning segments before the fill, saves a separate artifact-identity-bound expert state, resets sequence state, and fills by actual frequency without reseeding live counts. Initial fill reuses RAM bytes and drops idle RAM duplicates already backed in VRAM; no model writes. This integrated path still requires GPU verification.
+- Opt-in INFERNIX_DEEPSEEK_REUSE_PROMOTIONS amortizes measured segment upload cost over repeated observed requests (bounded horizon 32), preserving automatic-mode calibration, byte/time admission and forced modes. It changes neither routing nor accumulation order. CPU helper has an independent total-cost oracle; integrated numerical gate remains pending.
+- Previously qualified grouped output_a is integrated only behind FAST_DENSE and exact geometry. Added boundary/borrowed/KV handoff counters without changing ordering or adding barriers. Prior 11.133 ms/token was ~75.33 borrowed-expert round trips plus one boundary, not one boundary alone.
+- Build below-normal /4 passed. First CTest run found a new test-isolation mistake (old original-resident assertion ran after deliberate discard); corrected with an independent cache fixture. Retry 25/25 CPU tests PASS (2.40 s); Python guard/report 16/16 PASS. Same-process six-record archive gate and ten-turn coding profile prepared for one 40-minute lease; performance/numerical claims pending GPU.
+
 
 
 

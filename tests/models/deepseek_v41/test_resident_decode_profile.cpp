@@ -100,6 +100,10 @@ Options parse_options(int argc, char** argv) {
             options.fixture = std::string(value);
         } else if (key == "--conversation") {
             options.conversation = std::string(value);
+        } else if (key == "--expert-state-file") {
+            options.engine.expert_state_path = std::string(value);
+        } else if (key == "--ram-reserve-mib") {
+            options.engine.ram_headroom_bytes = std::uint64_t(positive(value)) << 20;
         } else if (key == "--output") {
             options.output = std::string(value);
         } else if (key == "--max-tokens") {

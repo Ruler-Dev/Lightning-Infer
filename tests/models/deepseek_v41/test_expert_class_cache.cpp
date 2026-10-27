@@ -44,8 +44,8 @@ void initial_tier_fill() {
     profile.counts     = {1, 2, 3, 4, 5, 6};
     profile.ranked     = {5, 1, 5};
     const auto planned = expert_initial_state(profile, 2, 3);
-    require(planned.ranked == std::vector<std::uint32_t>({5, 1, 4, 3, 2, 0}),
-            "initial profile priority or layer fairness changed");
+    require(planned.ranked == std::vector<std::uint32_t>({5, 4, 3, 2, 1, 0}),
+            "initial fill did not prioritize measured routing frequency");
     require(planned.counts == profile.counts, "initial profile counts changed");
     require(expert_initial_state({}, 2, 3).ranked == std::vector<std::uint32_t>({0, 3, 1, 4, 2, 5}),
             "cold initial fill was not distributed across layers");
@@ -60,6 +60,18 @@ void initial_tier_fill() {
     const std::array<std::uint32_t, 1> hot{1};
     for (int round = 0; round < 8; ++round) { cache.touch(hot); }
     require(!cache.reserve(1, {}, false), "initial fill evicted resident bytes");
+    ExpertClassCache duplicate(sizes, capacity);
+    fill(duplicate, 0);
+    duplicate.touch(hot);
+    const auto borrowed = duplicate.acquire(0);
+    rejects([&] { duplicate.discard_ready(0); });
+    duplicate.release(*borrowed);
+    require(duplicate.discard_ready(0) && !duplicate.discard_ready(0) && duplicate.used_bytes() == 0,
+            "discard did not release the duplicate frame exactly once");
+    require(duplicate.saved_state().counts[1] == 1, "discard changed routing frequency");
+    const auto reused = fill(duplicate, 1);
+    require(reused.bytes == 8 && duplicate.used_bytes() == 8,
+            "discarded host capacity was not reusable across keys");
     const auto original = cache.acquire(0);
     require(original.has_value(), "initial fill lost original resident");
     cache.release(*original);

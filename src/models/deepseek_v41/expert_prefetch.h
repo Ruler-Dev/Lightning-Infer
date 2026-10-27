@@ -35,6 +35,7 @@ public:
                               bool allow_eviction = true);
     void read_into(std::uint32_t key, std::span<std::byte> destination);
     bool copy_resident(std::uint32_t key, std::span<std::byte> destination);
+    bool discard_ready(std::uint32_t key);
     std::span<std::byte> bytes(const Lease& lease) const;
     void release(const Lease& lease);
     void touch(std::span<const std::uint32_t> keys);

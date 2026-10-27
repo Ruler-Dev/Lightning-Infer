@@ -1,6 +1,7 @@
 #include "models/deepseek_v41/program.h"
 #include "models/deepseek_v41/gguf_relocation.h"
 #include "models/deepseek_v41/expert_initial_state.h"
+#include "models/deepseek_v41/expert_reuse_policy.h"
 
 #include "core/read_only_file.h"
 #include "core/handoff.h"
@@ -176,6 +177,7 @@ struct SegmentExecution {
     std::unique_ptr<ExpertResidency> residency;
     std::unique_ptr<CpuMissPolicy> cpu_policy;
     CpuLoadMeter cpu_load_meter;
+    std::vector<std::uint64_t> expert_observed_uses;
     std::function<bool(std::uint32_t, std::uint32_t, const Tensor&, Tensor&)> remote_expert;
     std::vector<LayerState> layers;
     DeviceArena workspace;
@@ -648,6 +650,15 @@ struct SegmentExecution {
         const auto& whole     = model.weight(attention + "output_a");
         const int group_width = c.num_attention_heads * c.head_dim / c.o_groups;
         attention_ops.measure("output_a", stream(), [&] {
+            if (options.fast_dense && c.o_groups == 8 && group_width == 4096 &&
+                c.o_lora_rank == 1024) {
+                auto grouped = output.reshape({4096, 8});
+                auto result  = latent.reshape({1024, 8});
+                if (ops::detail::try_gguf_grouped_projection_fp32(grouped, whole, result, 8,
+                                                                 stream())) {
+                    return;
+                }
+            }
             for (std::uint32_t group = 0; group < c.o_groups; ++group) {
                 auto part            = whole;
                 const auto row_bytes = whole.payload_bytes / whole.n;
@@ -750,9 +761,31 @@ struct SegmentExecution {
         if (!cpu_policy || !residency) { return false; }
         const auto stored = model.storage().expert(layer, id);
         const auto work = std::uint64_t(3) * c.hidden_size * c.moe_intermediate_size * input.ne[1];
-        const auto choice =
-            cpu_policy->choose(stored.bytes(), work, residency->device_resident(layer, id),
-                               residency->promotion_allowed(layer, id), counters.observed_cpu_load);
+        const auto resident = residency->device_resident(layer, id);
+        const auto admitted = residency->promotion_allowed(layer, id);
+        auto choice = cpu_policy->choose(stored.bytes(), work, resident, admitted,
+                                         counters.observed_cpu_load);
+        if (options.reuse_promotions) {
+            if (expert_observed_uses.empty()) {
+                expert_observed_uses.resize(std::size_t(c.num_hidden_layers) * c.num_experts);
+            }
+            auto& uses = expert_observed_uses.at(std::size_t(layer) * c.num_experts + id);
+            if (uses != UINT64_MAX) { ++uses; }
+            if (choice.cpu && options.cpu_miss.mode == CpuMissMode::automatic && admitted &&
+                !choice.calibration && !resident) {
+                const auto cache = residency->stats();
+                const auto gpu_seconds = 2.0 * work / (options.cpu_miss.gpu_gflops * 1e9);
+                const auto upload_seconds = cache.upload_bytes && cache.upload_seconds > 0
+                    ? stored.bytes() * cache.upload_seconds / cache.upload_bytes
+                    : std::max(0.0, choice.upload_seconds - gpu_seconds);
+                if (cache.device_capacity >= stored.bytes() &&
+                    expert_reuse_decision(std::min<std::uint64_t>(uses, 32),
+                        {choice.cpu_seconds, upload_seconds, gpu_seconds}).force_upload) {
+                    choice.cpu = false;
+                    ++counters.cpu_reuse_promotions;
+                }
+            }
+        }
         counters.predicted_cpu_seconds += choice.cpu_seconds;
         counters.predicted_upload_seconds += choice.upload_seconds;
         if (!choice.cpu) {
@@ -1146,6 +1179,7 @@ struct Program::Impl {
     const TextConfig& c;
     std::uint32_t capacity, next = 0;
     bool poisoned = false;
+    bool local_profile_prefill = false;
     ProgramOptions options;
     std::vector<std::unique_ptr<SegmentExecution>> segments;
     std::vector<std::unique_ptr<HandoffChannel>> handoffs;
@@ -1153,6 +1187,12 @@ struct Program::Impl {
 
     double handoff_seconds      = 0;
     std::uint64_t handoff_bytes = 0;
+    enum class HandoffKind { boundary, borrowed, kv };
+    struct HandoffCounters {
+        double seconds = 0;
+        std::uint64_t bytes = 0, calls = 0;
+    };
+    std::array<HandoffCounters, 3> handoff_counters{};
 
     Impl(const Model& source, std::span<DeviceContext* const> devices, std::uint32_t context,
          Trace trace, Audit audit, ProgramOptions execution_options)
@@ -1169,10 +1209,10 @@ struct Program::Impl {
         const bool inherited_host_budgets       = budgets.empty();
         if (budgets.empty()) { budgets.assign(devices.size(), options.experts); }
         auto host_reserve =
-            (std::max<std::uint64_t>)(options.experts.host_reserve_bytes, 16ULL << 30);
+            (std::max<std::uint64_t>)(options.experts.host_reserve_bytes, 4ULL << 30);
         for (auto& budget : budgets) {
             budget.host_reserve_bytes =
-                (std::max<std::uint64_t>)(budget.host_reserve_bytes, 16ULL << 30);
+                (std::max<std::uint64_t>)(budget.host_reserve_bytes, 4ULL << 30);
             host_reserve = std::max(host_reserve, budget.host_reserve_bytes);
         }
         const auto host_available = available_host_memory_bytes();
@@ -1338,7 +1378,8 @@ struct Program::Impl {
     }
 
     void transfer(std::size_t sender, std::size_t receiver, const void* source, void* target,
-                  std::size_t bytes) {
+                  std::size_t bytes, HandoffKind kind = HandoffKind::kv) {
+        auto& attributed = handoff_counters[static_cast<std::size_t>(kind)];
         if (options.profile) {
             const DeviceGuard guard(segments[sender]->device.device);
             segments[sender]->device.synchronize();
@@ -1351,9 +1392,13 @@ struct Program::Impl {
         if (options.profile) {
             const DeviceGuard guard(segments[receiver]->device.device);
             segments[receiver]->device.synchronize();
-            handoff_seconds +=
+            const auto seconds =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+            handoff_seconds += seconds;
+            attributed.seconds += seconds;
         }
+        attributed.bytes += bytes;
+        ++attributed.calls;
     }
 
     void import_sources(std::size_t receiver, std::uint32_t begin, std::uint32_t end) {
@@ -1398,14 +1443,14 @@ struct Program::Impl {
         auto gates            = target.alloc(DType::FP32, 2 * c.moe_intermediate_size);
         auto activated        = target.alloc(DType::BF16, c.moe_intermediate_size);
         auto result           = target.alloc(DType::FP32, c.hidden_size);
-        transfer(owner, worker, input.data, activation_input.data, input.bytes());
+        transfer(owner, worker, input.data, activation_input.data, input.bytes(), HandoffKind::borrowed);
         const std::array<std::int32_t, 1> used{static_cast<std::int32_t>(id)};
         target.residency->touch(layer, used);
         const auto block = target.expert(layer, id);
         target.timed(target.counters.routed_compute_seconds, [&] {
             block.execute(activation_input, gates, activated, result, target.stream());
         });
-        transfer(worker, owner, result.data, output.data, output.bytes());
+        transfer(worker, owner, result.data, output.data, output.bytes(), HandoffKind::borrowed);
         ++source.counters.borrowed_decode_hits;
         return true;
     }
@@ -1428,8 +1473,8 @@ struct Program::Impl {
         }
         SegmentExecution::PromptMoe borrowed(c, work.columns);
         borrowed.chosen = work.chosen;
-        transfer(owner, worker, work.input.p, borrowed.input.p, work.input.bytes);
-        transfer(owner, worker, work.weights.p, borrowed.weights.p, work.weights.bytes);
+        transfer(owner, worker, work.input.p, borrowed.input.p, work.input.bytes, HandoffKind::borrowed);
+        transfer(owner, worker, work.weights.p, borrowed.weights.p, work.weights.bytes, HandoffKind::borrowed);
         std::size_t bytes = 0;
         for (const auto& weight : shared) { bytes += (weight.payload_bytes + 255) / 256 * 256; }
         DeviceBuffer shared_storage(bytes);
@@ -1441,12 +1486,12 @@ struct Program::Impl {
             }
             auto* destination = static_cast<std::byte*>(shared_storage.p) + offset;
             const auto relocated = relocate_gguf_payload(weight, destination, weight.payload_bytes);
-            transfer(owner, worker, weight.payload, destination, weight.payload_bytes);
+            transfer(owner, worker, weight.payload, destination, weight.payload_bytes, HandoffKind::borrowed);
             weight = relocated;
             offset += (weight.payload_bytes + 255) / 256 * 256;
         }
         executor.execute_prompt_experts(layer, borrowed, shared, executor.residency.get());
-        transfer(worker, owner, borrowed.result.p, work.result.p, work.result.bytes);
+        transfer(worker, owner, borrowed.result.p, work.result.p, work.result.bytes, HandoffKind::borrowed);
         executor.device.synchronize();
         {
             const DeviceGuard guard(segments[owner]->device.device);
@@ -1473,10 +1518,10 @@ struct Program::Impl {
             frames.push_back(segment.prepare_prompt(tokens));
             if (index) {
                 transfer(index - 1, index, frames[index - 1]->columns.p, frames[index]->columns.p,
-                         frames[index]->columns.bytes);
+                         frames[index]->columns.bytes, HandoffKind::boundary);
                 import_sources(index, next, next + static_cast<std::uint32_t>(tokens.size()));
             }
-            segment.run_prompt(*frames[index], tokens, index == worker,
+            segment.run_prompt(*frames[index], tokens, local_profile_prefill || index == worker,
                                [&](std::uint32_t layer, SegmentExecution::PromptMoe& moe) {
                                    prompt_moe(index, worker, layer, moe);
                                });
@@ -1511,6 +1556,8 @@ struct Program::Impl {
             segment.begin_token(id);
             if (index) {
                 auto& sender = *segments[index - 1];
+                auto& attributed =
+                    handoff_counters[static_cast<std::size_t>(HandoffKind::boundary)];
                 if (options.profile) {
                     const DeviceGuard guard(sender.device.device);
                     sender.device.synchronize();
@@ -1526,10 +1573,14 @@ struct Program::Impl {
                 handoff_bytes += sender.carry.bytes;
                 if (options.profile) {
                     segment.device.synchronize();
-                    handoff_seconds +=
+                    const auto seconds =
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - started)
                             .count();
+                    handoff_seconds += seconds;
+                    attributed.seconds += seconds;
                 }
+                attributed.bytes += sender.carry.bytes;
+                ++attributed.calls;
                 import_sources(index, next, next + 1);
             }
             segment.run_layers();
@@ -1873,6 +1924,21 @@ ProgramStats Program::stats() const {
     ProgramStats result;
     result.handoff_seconds = impl_->handoff_seconds;
     result.handoff_bytes   = impl_->handoff_bytes;
+    const auto& boundary =
+        impl_->handoff_counters[static_cast<std::size_t>(Impl::HandoffKind::boundary)];
+    const auto& borrowed =
+        impl_->handoff_counters[static_cast<std::size_t>(Impl::HandoffKind::borrowed)];
+    const auto& kv = impl_->handoff_counters[static_cast<std::size_t>(Impl::HandoffKind::kv)];
+    result.handoff_boundary_seconds = boundary.seconds;
+    result.handoff_borrowed_seconds = borrowed.seconds;
+    result.handoff_kv_seconds = kv.seconds;
+    result.handoff_boundary_bytes = boundary.bytes;
+    result.handoff_borrowed_bytes = borrowed.bytes;
+    result.handoff_kv_bytes = kv.bytes;
+    result.handoff_boundary_calls = boundary.calls;
+    result.handoff_borrowed_calls = borrowed.calls;
+    result.handoff_kv_calls = kv.calls;
+    result.handoff_calls = boundary.calls + borrowed.calls + kv.calls;
     for (const auto& counters : segment_stats()) {
         result.engram_hot_bytes += counters.engram_hot_bytes;
         result.engram_hits += counters.engram_hits;
@@ -1895,6 +1961,7 @@ ProgramStats Program::stats() const {
         result.cpu_misses += counters.cpu_misses;
         result.cpu_budget_misses += counters.cpu_budget_misses;
         result.cpu_calibrations += counters.cpu_calibrations;
+        result.cpu_reuse_promotions += counters.cpu_reuse_promotions;
         result.cpu_transfer_bytes += counters.cpu_transfer_bytes;
         result.gpu_expert_choices += counters.gpu_expert_choices;
         result.borrowed_decode_hits += counters.borrowed_decode_hits;
@@ -1921,7 +1988,26 @@ ExpertClassCache::SavedState Program::expert_state() const {
     return merge_expert_device_states(states, impl_->c.num_hidden_layers, impl_->c.num_experts);
 }
 
-std::uint32_t Program::initialize_experts(const ExpertClassCache::SavedState& profile) {
+ExpertClassCache::SavedState
+Program::profile_expert_routes(std::span<const std::int32_t> tokens) {
+    if (impl_->next != 0 || impl_->poisoned || tokens.empty()) {
+        throw std::logic_error("DeepSeek routing profile requires an unused Program");
+    }
+    impl_->local_profile_prefill = true;
+    try {
+        (void)prefill(tokens);
+        auto result = expert_state();
+        reset();
+        impl_->local_profile_prefill = false;
+        return result;
+    } catch (...) {
+        impl_->local_profile_prefill = false;
+        throw;
+    }
+}
+
+std::uint32_t Program::initialize_experts(const ExpertClassCache::SavedState& profile,
+                                           bool preserve_live_counts) {
     if (impl_->next != 0 || impl_->poisoned) {
         throw std::logic_error("DeepSeek: initial expert fill requires an unused Program");
     }
@@ -1938,7 +2024,8 @@ std::uint32_t Program::initialize_experts(const ExpertClassCache::SavedState& pr
             return layer < segment->ownership.begin || layer >= segment->ownership.end;
         });
         loaded += segment->residency->warm_start(local, 64,
-                                                 static_cast<std::uint32_t>(local.ranked.size()));
+                                                 static_cast<std::uint32_t>(local.ranked.size()),
+                                                 !preserve_live_counts);
     }
     return loaded;
 }

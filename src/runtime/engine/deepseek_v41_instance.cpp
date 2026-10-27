@@ -8,12 +8,14 @@
 #include "runtime/engine/deepseek_v41_score.h"
 #include "runtime/engine/deepseek_v41_profile.h"
 #include "runtime/engine/deepseek_v41_native_options.h"
+#include "runtime/engine/deepseek_v41_archived_gate.h"
 #include "models/qwen4_exp/program/expert_cache/expert_state.h"
 #include "runtime/engine/device_set.h"
 
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
+#include <fstream>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -60,8 +62,52 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
             expert_state_path_, expert_identity_, keys);
         if (saved.state) { initial_profile = *saved.state; }
     }
+    bool trained_profile = false;
+    if (const auto* path = std::getenv("INFERNIX_DEEPSEEK_CODING_PROFILE_IDS");
+        path && *path && initial_profile.counts.empty()) {
+        if (expert_state_path_.empty() || std::filesystem::exists(expert_state_path_)) {
+            throw std::invalid_argument("coding routing profile requires a new expert-state path");
+        }
+        if (std::filesystem::file_size(path) > (1ULL << 20)) {
+            throw std::invalid_argument("coding profile token file exceeds 1 MiB");
+        }
+        std::ifstream input(path, std::ios::binary);
+        if (!input) { throw std::runtime_error("cannot open coding profile token file"); }
+        const auto json = artifact::Json::parse(input);
+        if (!json.is_array() || json.empty() || json.size() > capacity_) {
+            throw std::invalid_argument("coding profile token extent exceeds context");
+        }
+        std::vector<std::int32_t> tokens;
+        tokens.reserve(json.size());
+        for (const auto& token : json) {
+            if (!token.is_number_integer() || token < 0 || token >= vocab_size_) {
+                throw std::invalid_argument("coding profile token outside vocabulary");
+            }
+            tokens.push_back(token.get<std::int32_t>());
+        }
+        const auto started = std::chrono::steady_clock::now();
+        initial_profile = native_->profile_expert_routes(tokens);
+        const auto error = models::qwen4_exp::expert_cache::save_expert_state(
+            expert_state_path_, expert_identity_, initial_profile);
+        if (!error.empty()) { throw std::runtime_error(error); }
+        trained_profile = true;
+        std::fprintf(stderr, "deepseek_coding_profile tokens=%zu active_keys=%zu seconds=%.6f path=%s\n",
+                     tokens.size(), initial_profile.ranked.size(),
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(),
+                     expert_state_path_.string().c_str());
+    }
     const auto fill_started = std::chrono::steady_clock::now();
-    const auto initialized  = native_->initialize_experts(initial_profile);
+    const auto initialized  = native_->initialize_experts(initial_profile, trained_profile);
+    if (const auto* reference = std::getenv("INFERNIX_DEEPSEEK_ARCHIVED_LOGITS");
+        reference && *reference) {
+        const auto* ids_path = std::getenv("INFERNIX_DEEPSEEK_ARCHIVED_IDS");
+        if (!ids_path || std::filesystem::file_size(ids_path) > (1ULL << 20)) {
+            throw std::invalid_argument("archived logit gate requires bounded token IDs");
+        }
+        std::ifstream input(ids_path, std::ios::binary);
+        const auto ids = artifact::Json::parse(input).get<std::vector<std::int32_t>>();
+        check_deepseek_archived_logits(*native_, reference, ids, vocab_size_);
+    }
     if (profile_) {
         std::fprintf(
             stderr, "deepseek_initial_fill keys=%u read_bytes=%llu seconds=%.6f\n", initialized,

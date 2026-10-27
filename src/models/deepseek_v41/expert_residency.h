@@ -13,7 +13,7 @@ namespace infernix::models::deepseek_v41 {
 
 struct ExpertCacheOptions {
     std::uint64_t device_bytes = 0, host_bytes = 0;
-    std::uint64_t host_reserve_bytes        = 16ULL << 30;
+    std::uint64_t host_reserve_bytes        = 4ULL << 30;
     bool host_auto                          = false;
     bool host_planned_auto                  = false;
     bool device_auto                        = false;
@@ -68,7 +68,7 @@ public:
                  const std::function<void(const std::array<Weight, 3>&)>& execute);
     ExpertClassCache::SavedState saved_state() const;
     std::uint32_t warm_start(const ExpertClassCache::SavedState& state, std::uint32_t count_cap,
-                             std::uint32_t max_keys);
+                             std::uint32_t max_keys, bool seed_counts = true);
     ExpertCacheStats stats() const;
     ExpertTierUsage tier_usage() const;
 

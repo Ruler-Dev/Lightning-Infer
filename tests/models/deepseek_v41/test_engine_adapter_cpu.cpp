@@ -217,8 +217,14 @@ void sampling_and_contract() {
     require(native.experts.host_bytes == 1024 && !native.experts.host_auto &&
                 native.experts.device_bytes == 4096 && !native.experts.device_auto,
             "native receives total Host budget and per-device VRAM cap");
-    require(native.experts.host_reserve_bytes >= (16ULL << 30),
-            "DeepSeek always leaves the user-requested 16 GiB RAM reserve");
+    require(native.experts.host_reserve_bytes == (4ULL << 30),
+            "DeepSeek defaults to its separate 4 GiB RAM reserve");
+    environment["INFERNIX_DEEPSEEK_RAM_RESERVE_BYTES"] = std::to_string(8ULL << 30);
+    require(runtime::deepseek_v41_native_options(engine, read).experts.host_reserve_bytes ==
+                (8ULL << 30), "DeepSeek reserve is configurable without changing Qwen");
+    environment["INFERNIX_DEEPSEEK_RAM_RESERVE_BYTES"] = std::to_string(3ULL << 30);
+    rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
+    environment.erase("INFERNIX_DEEPSEEK_RAM_RESERVE_BYTES");
     require(native.cpu_miss.workers == 6 && native.segment_cpu_miss.size() == 2 &&
                 native.segment_cpu_miss[1].mode == models::deepseek_v41::CpuMissMode::upload,
             "global and segment CPU options");

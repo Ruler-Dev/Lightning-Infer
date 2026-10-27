@@ -24,10 +24,11 @@ inline void emit_deepseek_v41_profile(const models::deepseek_v41::Program& progr
             }
             std::fprintf(stderr,
                          "deepseek_cpu_policy cumulative=1 phase=%s segment=%zu "
-                         "budget_misses=%llu calibrations=%llu predicted_cpu_s=%.9f "
+                         "budget_misses=%llu calibrations=%llu reuse_promotions=%llu predicted_cpu_s=%.9f "
                          "predicted_upload_s=%.9f observed_load=%.6f cpu_gflops=%.6f\n",
                          phase, index, static_cast<unsigned long long>(state.cpu_budget_misses),
                          static_cast<unsigned long long>(state.cpu_calibrations),
+                         static_cast<unsigned long long>(state.cpu_reuse_promotions),
                          state.predicted_cpu_seconds, state.predicted_upload_seconds,
                          state.observed_cpu_load, state.calibrated_cpu_gflops);
             std::fprintf(stderr,
@@ -63,10 +64,23 @@ inline void emit_deepseek_v41_profile(const models::deepseek_v41::Program& progr
         const auto total = program.stats();
         std::fprintf(stderr,
                      "deepseek_profile cumulative=1 phase=%s handoff_s=%.6f handoff_bytes=%llu "
-                     "prefill_chunks=%llu max_chunk=%llu\n",
+                     "prefill_chunks=%llu max_chunk=%llu handoff_calls=%llu "
+                     "handoff_boundary_s=%.6f handoff_boundary_bytes=%llu handoff_boundary_calls=%llu "
+                     "handoff_borrowed_s=%.6f handoff_borrowed_bytes=%llu handoff_borrowed_calls=%llu "
+                     "handoff_kv_s=%.6f handoff_kv_bytes=%llu handoff_kv_calls=%llu\n",
                      phase, total.handoff_seconds, static_cast<unsigned long long>(total.handoff_bytes),
                      static_cast<unsigned long long>(total.prefill_chunks),
-                     static_cast<unsigned long long>(total.maximum_prefill_chunk));
+                     static_cast<unsigned long long>(total.maximum_prefill_chunk),
+                     static_cast<unsigned long long>(total.handoff_calls),
+                     total.handoff_boundary_seconds,
+                     static_cast<unsigned long long>(total.handoff_boundary_bytes),
+                     static_cast<unsigned long long>(total.handoff_boundary_calls),
+                     total.handoff_borrowed_seconds,
+                     static_cast<unsigned long long>(total.handoff_borrowed_bytes),
+                     static_cast<unsigned long long>(total.handoff_borrowed_calls),
+                     total.handoff_kv_seconds,
+                     static_cast<unsigned long long>(total.handoff_kv_bytes),
+                     static_cast<unsigned long long>(total.handoff_kv_calls));
     } catch (...) {}
 }
 

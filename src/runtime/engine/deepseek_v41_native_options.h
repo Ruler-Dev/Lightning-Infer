@@ -88,8 +88,13 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         return cpu;
     };
     native::ProgramOptions options;
-    options.experts.host_reserve_bytes =
-        (std::max<std::uint64_t>)(engine.ram_headroom_bytes, 16ULL << 30);
+    options.experts.host_reserve_bytes = unsigned_value(
+        "INFERNIX_DEEPSEEK_RAM_RESERVE_BYTES",
+        (std::max<std::uint64_t>)(engine.ram_headroom_bytes, 4ULL << 30));
+    if (options.experts.host_reserve_bytes < (4ULL << 30) ||
+        options.experts.host_reserve_bytes > (64ULL << 30)) {
+        throw std::invalid_argument("DeepSeek RAM reserve must be between 4 and 64 GiB");
+    }
     options.experts.host_auto    = !engine.expert_ram_bytes;
     options.experts.host_bytes   = engine.expert_ram_bytes.value_or(0);
     options.experts.device_bytes = unsigned_value("INFERNIX_DEEPSEEK_EXPERT_VRAM_BYTES", 0);
@@ -117,6 +122,7 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
     options.profile = flag("INFERNIX_DEEPSEEK_PROFILE", false) || options.profile_attention_ops;
     options.fast_experts           = flag("INFERNIX_DEEPSEEK_FAST_EXPERTS", false);
     options.fast_dense             = flag("INFERNIX_DEEPSEEK_FAST_DENSE", false);
+    options.reuse_promotions       = flag("INFERNIX_DEEPSEEK_REUSE_PROMOTIONS", false);
     if (const auto device = environment("INFERNIX_DEEPSEEK_PREFILL_MOE_DEVICE")) {
         int ordinal = -1;
         const auto result =

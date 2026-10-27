@@ -28,7 +28,6 @@ expert_initial_state(const ExpertClassCache::SavedState& profile, std::uint32_t 
             seen[key] = true;
         }
     }
-    const auto fallback_begin = result.ranked.size();
     for (std::uint32_t expert = 0; expert < experts; ++expert) {
         for (std::uint32_t layer = 0; layer < layers; ++layer) {
             const auto key = layer * experts + expert;
@@ -36,7 +35,7 @@ expert_initial_state(const ExpertClassCache::SavedState& profile, std::uint32_t 
         }
     }
     std::stable_sort(
-        result.ranked.begin() + fallback_begin, result.ranked.end(),
+        result.ranked.begin(), result.ranked.end(),
         [&](auto left, auto right) { return result.counts[left] > result.counts[right]; });
     return result;
 }

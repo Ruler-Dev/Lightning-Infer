@@ -37,6 +37,8 @@ infernix_add_test(infernix_deepseek_v41_prefill_memory_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_memory.cpp")
 infernix_add_test(infernix_deepseek_v41_cpu_miss_policy_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cpu_miss_policy.cpp")
+infernix_add_test(infernix_deepseek_v41_expert_reuse_policy_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_reuse_policy.cpp")
 infernix_add_test(infernix_deepseek_v41_prefill_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_plan.cpp")
 infernix_add_test(infernix_deepseek_v41_prefetch_test

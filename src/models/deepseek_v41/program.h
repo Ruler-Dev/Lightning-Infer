@@ -37,6 +37,7 @@ struct ProgramOptions {
     bool profile_attention_ops           = false;
     bool fast_experts                    = false;
     bool fast_dense                      = false;
+    bool reuse_promotions                = false;
     bool layer_walk_prefill              = false;
     int prefill_moe_device               = -1;
     bool check_layer_finite              = true;
@@ -57,7 +58,12 @@ struct ProgramStats {
     double attention_seconds = 0, shared_expert_seconds = 0, routed_compute_seconds = 0;
     double trace_seconds = 0, handoff_seconds = 0;
     std::uint64_t handoff_bytes = 0;
+    std::uint64_t handoff_calls = 0;
+    double handoff_boundary_seconds = 0, handoff_borrowed_seconds = 0, handoff_kv_seconds = 0;
+    std::uint64_t handoff_boundary_bytes = 0, handoff_borrowed_bytes = 0, handoff_kv_bytes = 0;
+    std::uint64_t handoff_boundary_calls = 0, handoff_borrowed_calls = 0, handoff_kv_calls = 0;
     std::uint64_t cpu_misses = 0, cpu_budget_misses = 0, cpu_calibrations = 0;
+    std::uint64_t cpu_reuse_promotions = 0;
     std::uint64_t cpu_transfer_bytes = 0, gpu_expert_choices = 0, borrowed_decode_hits = 0;
     double cpu_miss_seconds = 0, cpu_transfer_seconds = 0;
     double predicted_cpu_seconds = 0, predicted_upload_seconds = 0;
@@ -110,7 +116,9 @@ public:
     std::vector<ProgramStats> segment_stats() const;
     std::vector<ExpertTierUsage> expert_tiers() const;
     ExpertClassCache::SavedState expert_state() const;
-    std::uint32_t initialize_experts(const ExpertClassCache::SavedState& profile = {});
+    ExpertClassCache::SavedState profile_expert_routes(std::span<const std::int32_t> tokens);
+    std::uint32_t initialize_experts(const ExpertClassCache::SavedState& profile = {},
+                                     bool preserve_live_counts = false);
     std::uint32_t warm_start_experts(const ExpertClassCache::SavedState& state,
                                      std::uint32_t count_cap, std::uint32_t max_keys);
 

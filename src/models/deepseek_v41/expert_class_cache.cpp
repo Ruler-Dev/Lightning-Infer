@@ -206,6 +206,20 @@ void ExpertClassCache::release(const Lease& lease) {
     --entry.readers;
 }
 
+bool ExpertClassCache::discard_ready(std::uint32_t key) {
+    check_key(key);
+    auto& entry = entries_[key];
+    if (entry.state == State::absent) { return false; }
+    if (entry.state != State::ready || entry.readers) {
+        throw std::logic_error("DeepSeek class cache: discard requires an idle ready frame");
+    }
+    put(free_, {entry.region, entry.offset, sizes_[key]});
+    policy_.evict(key);
+    entry.state = State::absent;
+    used_bytes_ -= sizes_[key];
+    return true;
+}
+
 ExpertClassCache::SavedState ExpertClassCache::saved_state() const {
     SavedState state;
     state.counts.resize(sizes_.size());

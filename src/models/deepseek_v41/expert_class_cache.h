@@ -37,6 +37,7 @@ public:
     void publish(const Lease& lease);
     void cancel(const Lease& lease);
     void release(const Lease& lease);
+    bool discard_ready(std::uint32_t key);
     SavedState saved_state() const;
     void seed_counts(const SavedState& state, std::uint32_t count_cap);
     std::vector<ClassUsage> classes() const;

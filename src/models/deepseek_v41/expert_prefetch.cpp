@@ -372,6 +372,13 @@ bool ExpertPrefetch::copy_resident(std::uint32_t key, std::span<std::byte> desti
     return true;
 }
 
+bool ExpertPrefetch::discard_ready(std::uint32_t key) {
+    drain();
+    std::lock_guard lock(impl_->mutex);
+    impl_->rethrow();
+    return impl_->cache.discard_ready(key);
+}
+
 std::span<std::byte> ExpertPrefetch::bytes(const Lease& lease) const { return impl_->bytes(lease); }
 
 void ExpertPrefetch::release(const Lease& lease) {
