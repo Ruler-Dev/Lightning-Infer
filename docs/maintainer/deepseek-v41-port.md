@@ -1758,6 +1758,12 @@ Partitioned FP32 remained a definite failure: WikiText progress at 320 positions
 
 Pending harness changes release an obsolete snapshot before allocating its replacement, report allocation estimate/available/reserve bytes, and retain provisional PPL in progress events. Explicit diagnostic mode can report `stage_incomplete` on snapshot-capacity refusal and resume profiling after releasing diagnostic state; the normal gate remains fatal and no reserve or numerical threshold is relaxed. These changes require a new build and integrated execution. Private FP64 one-warp and FP64-partitioned candidates are also not promoted.
 
+### 2026-10-27 23:23 — chunk MQA and exact indexer bound qualified on both GPUs
+
+Evidence: external phase4-prefill-attention-ops-20261027-230704/{sparse_mqa_prefill,weighted_relu_scores}-gpu{0,1}.log, built 22:07 from the 5db55482 implementation. Each device passed 31 prefill precision/geometry profiles with an independent FP64 oracle (worst normalized criterion 0.993870878), strict batch-column comparison against the corresponding decode precision, graph replay, pitched/guarded inputs, old-ring wrap, T greater than W, causal selected counts and capped-grid traversal. Both devices also passed all 14 weighted-ReLU cases (worst criterion 0.99956971), including bitwise full-capacity versus proven visible-row bound and graph replay.
+
+These are primitive correctness results, not a complete-model prefill gate or TTFT measurement. Kernel tests took 13.343/8.907 seconds for MQA and 6.750/2.265 seconds for the indexer on devices 0/1, including their CPU oracle work; do not interpret these wall times as kernel latency. FP32 versus FP64 full-model failure is unaffected. The prefill flag remains off by default. The retained-Q/output buffers cost 132,220 bytes per column in the existing ledger; additional tiled frontend work must be accounted separately before execution.
+
 
 
 
