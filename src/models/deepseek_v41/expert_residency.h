@@ -38,6 +38,8 @@ struct ExpertCacheStats {
     std::uint64_t upload_budget_overrides = 0;
     std::uint64_t demotion_bytes = 0, demotions = 0, demotion_denials = 0;
     double demotion_seconds = 0;
+    std::uint64_t peer_device_read_bytes = 0;
+    double peer_device_read_seconds = 0;
     double prefetch_wait_seconds = 0, promotion_seconds = 0;
     double source_seconds = 0, upload_seconds = 0, wait_seconds = 0;
 };
@@ -51,6 +53,15 @@ struct ExpertTierUsage {
 
 class ExpertResidency {
 public:
+    using HostWriter = std::function<void(std::span<std::byte>)>;
+    using HostExecute = std::function<void(const std::array<Weight, 3>&)>;
+    struct PeerServices {
+        std::function<bool(std::uint32_t, std::uint32_t)> ready;
+        std::function<bool(std::uint32_t, std::uint32_t, std::span<std::byte>)> copy_device;
+        std::function<bool(std::uint32_t, std::uint32_t, const HostWriter&)> store_host;
+        std::function<void(std::uint32_t, std::uint32_t, bool)> retire;
+        std::function<bool(std::uint32_t, std::uint32_t, const HostExecute&)> execute_host;
+    };
     ExpertResidency(const GgufStorage& storage, std::uint32_t begin, std::uint32_t end,
                     std::uint32_t experts, DeviceContext& device,
                     const ExpertCacheOptions& options);
@@ -64,6 +75,14 @@ public:
     void begin_round();
     using HostReader = std::function<bool(std::uint32_t, std::uint32_t, std::span<std::byte>)>;
     void set_host_reader(HostReader reader);
+    void set_peer_services(PeerServices services);
+    bool host_resident(std::uint32_t layer, std::uint32_t expert) const;
+    bool store_host(std::uint32_t layer, std::uint32_t expert, const HostWriter& writer);
+    bool copy_device_resident(std::uint32_t layer, std::uint32_t expert,
+                              std::span<std::byte> destination);
+    void discard_copy(std::uint32_t layer, std::uint32_t expert, bool include_device);
+    bool execute_host_resident(std::uint32_t layer, std::uint32_t expert,
+                                const HostExecute& execute);
     bool copy_host_resident(std::uint32_t layer, std::uint32_t expert,
                             std::span<std::byte> destination);
     void reset_stats();

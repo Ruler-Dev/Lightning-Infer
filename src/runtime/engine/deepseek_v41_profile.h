@@ -68,7 +68,8 @@ inline void emit_deepseek_v41_profile(const models::deepseek_v41::Program& progr
                 "source_s=%.6f upload_s=%.6f wait_s=%.6f cpu_misses=%llu gpu_choices=%llu "
                 "requests=%llu source_loads=%llu read_bytes=%llu upload_bytes=%llu device_hits=%llu host_hits=%llu "
                 "host_requests=%llu host_ready_hits=%llu borrowed_hits=%llu upload_budget_overrides=%llu "
-                "demotion_s=%.9f demotion_bytes=%llu demotions=%llu demotion_denials=%llu\n",
+                "demotion_s=%.9f demotion_bytes=%llu demotions=%llu demotion_denials=%llu "
+                "peer_device_read_s=%.9f peer_device_read_bytes=%llu\n",
                 phase, index, state.attention_seconds, state.shared_expert_seconds,
                 state.routed_compute_seconds, state.cpu_miss_seconds, state.cpu_transfer_seconds,
                 state.experts.source_seconds, state.experts.upload_seconds,
@@ -87,7 +88,9 @@ inline void emit_deepseek_v41_profile(const models::deepseek_v41::Program& progr
                 state.experts.demotion_seconds,
                 static_cast<unsigned long long>(state.experts.demotion_bytes),
                 static_cast<unsigned long long>(state.experts.demotions),
-                static_cast<unsigned long long>(state.experts.demotion_denials));
+                static_cast<unsigned long long>(state.experts.demotion_denials),
+                state.experts.peer_device_read_seconds,
+                static_cast<unsigned long long>(state.experts.peer_device_read_bytes));
         }
         const auto total = program.stats();
         std::fprintf(stderr,

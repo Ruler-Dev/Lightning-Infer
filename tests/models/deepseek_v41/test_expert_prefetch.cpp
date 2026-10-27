@@ -862,6 +862,270 @@ void exclusive_writeback_exchange() {
     }
 }
 
+void ready_lookup_and_metrics() {
+    Reader reader;
+    reader.open();
+    const std::array<std::uint64_t, 2> sizes{8, 8};
+    std::array<std::byte, 8> memory{};
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch cache(sizes, buffers, reader.callback());
+    unsigned writes = 0;
+    require(cache.store(0, original_writer(0, 8, writes)), "ready lookup fill failed");
+    const auto& view = cache;
+    require(view.contains(0) && !view.contains(1), "contains changed ready visibility");
+    require(cache.stats().demand_requests == 0 && cache.stats().host_hits == 0 &&
+                cache.stats().ready_hits == 0, "contains changed demand metrics");
+    rejects([&] { cache.acquire_ready(2); });
+    rejects([&] { view.contains(2); });
+    const auto held = cache.acquire_ready(0);
+    require(held.has_value() && !cache.acquire_ready(1), "ready-only lookup admitted a miss");
+    verify(cache, *held);
+    const std::array incoming{1U};
+    for (int round = 0; round < 16; ++round) { cache.touch(incoming); }
+    require(!cache.store(1, original_writer(1, 8, writes), {}, true) && writes == 1,
+            "ready-only lease did not protect its frame");
+    rejects([&] { cache.discard_ready(0); });
+    cache.release(*held);
+    require(cache.store(1, original_writer(1, 8, writes), {}, true),
+            "released ready-only lease still protected its frame");
+    require(!view.contains(0) && view.contains(1), "contains did not observe replacement");
+    const auto replaced = cache.acquire_ready(1);
+    require(replaced.has_value(), "replacement ready-only lookup missed");
+    verify(cache, *replaced);
+    cache.release(*replaced);
+    const auto stats = cache.stats();
+    require(stats.demand_requests == 3 && stats.host_hits == 2 && stats.ready_hits == 2 &&
+                stats.waits == 0 && stats.reads == 0 && stats.source_loads == 0 &&
+                stats.read_bytes == 0 && reader.calls.empty(),
+            "ready-only lookup metrics or no-I/O contract changed");
+    require(cache.classes().front().readers == 0, "contains leaked a reader lease");
+}
+
+void ready_lookup_loading() {
+    {
+        Reader source, writer;
+        source.open();
+        const std::array<std::uint64_t, 2> sizes{8, 8};
+        std::array<std::byte, 16> memory{};
+        const std::array buffers{std::span<std::byte>(memory)};
+        ExpertPrefetch cache(sizes, buffers, source.callback());
+        OpenOnExit cleanup{writer};
+        auto stored = std::async(std::launch::async, [&] {
+            return cache.store(0, [&](std::span<std::byte> target) { writer.read(0, target); });
+        });
+        writer.entered(1);
+        const auto loading = cache.acquire_ready(0);
+        const auto missing = cache.acquire_ready(1);
+        const bool hidden = !cache.contains(0) && !cache.contains(1);
+        const auto stats = cache.stats();
+        writer.open();
+        const bool published = stored.get();
+        require(!loading && !missing && hidden && published && stats.demand_requests == 2 &&
+                    stats.host_hits == 0 && stats.ready_hits == 0 && stats.waits == 0 &&
+                    stats.reads == 0 && stats.source_loads == 0 && stats.read_bytes == 0 &&
+                    source.calls.empty(), "ready lookup waited for or read a demand writer");
+        const auto ready = cache.acquire_ready(0);
+        require(ready.has_value(), "writer publication was not ready-visible");
+        verify(cache, *ready);
+        cache.release(*ready);
+        require(cache.stats().demand_requests == 3 && cache.stats().host_hits == 1 &&
+                    cache.stats().ready_hits == 1, "writer-ready lookup metrics changed");
+    }
+    {
+        Reader reader;
+        const std::array<std::uint64_t, 2> sizes{8, 8};
+        std::array<std::byte, 16> memory{};
+        const std::array buffers{std::span<std::byte>(memory)};
+        ExpertPrefetch cache(sizes, buffers, reader.callback(), 2);
+        OpenOnExit cleanup{reader};
+        const std::array keys{0U, 1U};
+        cache.prefetch(keys);
+        reader.entered(1);
+        const auto active = cache.acquire_ready(0);
+        const auto queued = cache.acquire_ready(1);
+        const bool hidden = !cache.contains(0) && !cache.contains(1);
+        const auto stats = cache.stats();
+        bool unchanged = false;
+        {
+            std::lock_guard lock(reader.mutex);
+            unchanged = reader.calls == std::vector<std::uint32_t>{0};
+        }
+        reader.open();
+        cache.drain();
+        require(!active && !queued && hidden && unchanged && stats.demand_requests == 2 &&
+                    stats.host_hits == 0 && stats.ready_hits == 0 && stats.waits == 0,
+                "ready lookup waited for or restarted a pending prefetch");
+        require(cache.contains(0) && cache.contains(1), "prefetched keys not visible");
+        require(cache.stats().demand_requests == 2 && cache.stats().host_hits == 0 &&
+                    cache.stats().ready_hits == 0 && cache.stats().hits == 0,
+                "contains consumed prefetch hit accounting");
+        const auto predicted = cache.acquire_ready(0);
+        require(predicted.has_value(), "prefetch ready-only lookup missed");
+        verify(cache, *predicted);
+        cache.release(*predicted);
+        require(cache.stats().demand_requests == 3 && cache.stats().host_hits == 1 &&
+                    cache.stats().ready_hits == 1 && cache.stats().hits == 1 &&
+                    cache.stats().reads == 2 && cache.stats().read_bytes == 16,
+                "ready-only lookup did not preserve load-ready prediction metrics");
+    }
+}
+
+void peer_exclusive_writeback_exchange() {
+    using infernix::models::deepseek_v41::ExpertClassCache;
+    const std::array<std::uint64_t, 8> frame_sizes{8, 16, 24, 32, 40, 48, 56, 64};
+    for (const auto frame_bytes : frame_sizes) {
+        Reader reader;
+        reader.open();
+        std::array<std::uint64_t, 6> sizes{};
+        sizes.fill(frame_bytes);
+        std::vector<std::byte> gpu_memory(frame_bytes * 2);
+        std::vector<std::byte> local_memory(frame_bytes * 3);
+        std::vector<std::byte> peer_memory(frame_bytes);
+        const std::array gpu_regions{frame_bytes * 2};
+        const std::array local_regions{std::span<std::byte>(local_memory)};
+        const std::array peer_regions{std::span<std::byte>(peer_memory)};
+        ExpertClassCache gpu(sizes, gpu_regions);
+        ExpertPrefetch local(sizes, local_regions, reader.callback());
+        ExpertPrefetch peer(sizes, peer_regions, reader.callback());
+        const std::array hosts{&local, &peer};
+        const auto gpu_bytes = [&](const ExpertPrefetch::Lease& lease) {
+            require(lease.region == 0 && lease.bytes == frame_bytes &&
+                        lease.offset + lease.bytes <= gpu_memory.size(), "invalid peer GPU frame");
+            return std::span<std::byte>(gpu_memory).subspan(lease.offset, lease.bytes);
+        };
+        unsigned fills = 0;
+        for (std::uint32_t key = 0; key < 2; ++key) {
+            const auto lease = gpu.reserve(key);
+            require(lease.has_value(), "peer exchange GPU fill failed");
+            const auto target = gpu_bytes(*lease);
+            for (std::size_t offset = 0; offset < target.size(); ++offset) {
+                target[offset] = original(key, offset);
+            }
+            gpu.publish(*lease);
+            gpu.release(*lease);
+        }
+        for (std::uint32_t key = 2; key < 5; ++key) {
+            require(local.store(key, original_writer(key, frame_bytes, fills)),
+                    "peer exchange local RAM fill failed");
+        }
+        require(peer.store(5, original_writer(5, frame_bytes, fills)),
+                "peer exchange remote RAM fill failed");
+        const auto verify_union = [&] {
+            for (std::uint32_t key = 0; key < sizes.size(); ++key) {
+                const auto device = gpu.acquire(key);
+                unsigned copies = device ? 1U : 0U;
+                if (device) {
+                    const auto bytes = gpu_bytes(*device);
+                    for (std::size_t offset = 0; offset < bytes.size(); ++offset) {
+                        require(bytes[offset] == original(key, offset), "peer GPU bytes changed");
+                    }
+                    gpu.release(*device);
+                }
+                for (auto* host : hosts) {
+                    if (!host->contains(key)) { continue; }
+                    ++copies;
+                    const auto lease = host->acquire_ready(key);
+                    require(lease.has_value(), "peer RAM ready lookup lost ownership");
+                    verify(*host, *lease);
+                    host->release(*lease);
+                }
+                require(copies == 1, "peer exchange lost a key or duplicated it globally");
+            }
+            require(gpu.used_bytes() == frame_bytes * 2 &&
+                        local.stats().used_bytes == frame_bytes * 3 &&
+                        peer.stats().used_bytes == frame_bytes,
+                    "peer exchange stranded RAM or GPU capacity");
+            for (auto* host : hosts) {
+                for (const auto& usage : host->classes()) {
+                    require(usage.loading == 0 && usage.readers == 0,
+                            "peer exchange leaked RAM transaction or reader");
+                }
+            }
+        };
+        const auto store_ram = [&](std::uint32_t key, std::span<const std::byte> source) {
+            for (std::size_t index = 0; index < hosts.size(); ++index) {
+                if (hosts[index]->store(key, [&](std::span<std::byte> target) {
+                        require(target.size() == source.size(), "peer writeback size changed");
+                        std::memcpy(target.data(), source.data(), target.size());
+                    })) { return static_cast<int>(index); }
+            }
+            return -1;
+        };
+        unsigned swaps = 0, refusals = 0, local_writebacks = 0, peer_writebacks = 0;
+        unsigned local_donors = 0, peer_donors = 0;
+        const auto visit = [&](std::uint32_t key) {
+            const std::array routed{key};
+            gpu.touch(routed);
+            local.touch(routed);
+            peer.touch(routed);
+            if (const auto ready = gpu.acquire(key)) {
+                gpu.release(*ready);
+            } else {
+                std::vector<std::byte> stage(frame_bytes);
+                std::size_t donor = hosts.size();
+                for (std::size_t index = 0; index < hosts.size(); ++index) {
+                    const auto incoming = hosts[index]->acquire_ready(key);
+                    if (!incoming) { continue; }
+                    std::memcpy(stage.data(), hosts[index]->bytes(*incoming).data(), stage.size());
+                    hosts[index]->release(*incoming);
+                    require(hosts[index]->discard_ready(key), "peer incoming RAM frame not freed");
+                    donor = index;
+                    break;
+                }
+                require(donor < hosts.size(), "peer exchange attempted a CPU source read");
+                if (donor == 0) { ++local_donors; } else { ++peer_donors; }
+                const auto destination = gpu.reserve(key, {}, true,
+                    [&](const ExpertPrefetch::Lease& victim) {
+                        const auto stored = store_ram(victim.key, gpu_bytes(victim));
+                        if (stored == 0) { ++local_writebacks; }
+                        if (stored == 1) { ++peer_writebacks; }
+                        return stored >= 0;
+                    });
+                if (destination) {
+                    const auto target = gpu_bytes(*destination);
+                    std::memcpy(target.data(), stage.data(), stage.size());
+                    gpu.publish(*destination);
+                    gpu.release(*destination);
+                    ++swaps;
+                } else {
+                    require(store_ram(key, stage) >= 0, "peer refusal failed to restore incoming");
+                    ++refusals;
+                }
+            }
+            verify_union();
+        };
+        verify_union();
+        const std::array residents{0U, 1U};
+        const std::array peer_incoming{5U};
+        const std::array local_incoming{2U};
+        for (int round = 0; round < 8; ++round) { gpu.touch(residents); }
+        visit(5);
+        require(refusals == 1 && peer.contains(5), "peer refusal did not restore donor slot");
+        for (int round = 0; round < 16; ++round) { gpu.touch(peer_incoming); }
+        visit(5);
+        require(swaps == 1 && peer_writebacks == 1 && local_writebacks == 0 &&
+                    !peer.contains(5), "freed peer slot was not reused for GPU victim");
+        for (int round = 0; round < 32; ++round) { gpu.touch(local_incoming); }
+        visit(2);
+        require(swaps == 2 && local_writebacks == 1,
+                "freed local slot was not reused for GPU victim");
+        std::uint32_t random = 0x5eed1234U;
+        for (int round = 0; round < 2000; ++round) {
+            random = random * 1664525U + 1013904223U;
+            visit((random >> 16) % 6U);
+        }
+        require(local_donors && peer_donors && refusals &&
+                    local_writebacks + peer_writebacks == swaps,
+                "peer exchange did not exercise both donors, writebacks and refusal");
+        for (auto* host : hosts) {
+            const auto stats = host->stats();
+            require(stats.source_loads == 0 && stats.read_bytes == 0 && stats.reads == 0 &&
+                        stats.source_seconds == 0, "peer exchange counted CPU source traffic");
+        }
+        require(reader.calls.empty(), "peer exchange invoked CPU source reader");
+    }
+}
+
 void multiple_borrowed_regions() {
     Reader reader;
     reader.open();
@@ -916,8 +1180,11 @@ int main() {
         discard_ready_key_locality();
         discard_ready_demand_busy();
         exclusive_writeback_exchange();
+        ready_lookup_and_metrics();
+        ready_lookup_loading();
+        peer_exclusive_writeback_exchange();
         multiple_borrowed_regions();
-        std::puts("expert_prefetch=PASS groups=21 CUDA=none payload_IO=none");
+        std::puts("expert_prefetch=PASS groups=24 CUDA=none payload_IO=none");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "expert_prefetch=FAIL %s\n", error.what());

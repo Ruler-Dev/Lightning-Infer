@@ -278,6 +278,39 @@ void ExpertPrefetch::prefetch(std::span<const std::uint32_t> keys,
     state.changed.notify_all();
 }
 
+std::optional<ExpertPrefetch::Lease> ExpertPrefetch::acquire_ready(std::uint32_t key) {
+    auto& state = *impl_;
+    std::lock_guard lock(state.mutex);
+    state.rethrow();
+    state.check_key(key);
+    ++state.counters.demand_requests;
+    const auto lease = state.cache.acquire(key);
+    if (lease) {
+        ++state.counters.host_hits;
+        ++state.counters.ready_hits;
+        if (!state.predicted.empty() && state.predicted[key] == lease->serial) {
+            ++state.counters.hits;
+            state.predicted[key] = 0;
+        } else if (state.capacity) {
+            ++state.counters.misses;
+        }
+    } else if (state.capacity) {
+        ++state.counters.misses;
+    }
+    return lease;
+}
+
+bool ExpertPrefetch::contains(std::uint32_t key) const {
+    auto& state = *impl_;
+    std::lock_guard lock(state.mutex);
+    state.rethrow();
+    state.check_key(key);
+    const auto lease = state.cache.acquire(key);
+    if (!lease) { return false; }
+    state.cache.release(*lease);
+    return true;
+}
+
 std::optional<ExpertPrefetch::Lease> ExpertPrefetch::load(std::uint32_t key,
                                                           std::span<const std::uint32_t> protect,
                                                           bool allow_eviction) {

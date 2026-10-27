@@ -12,6 +12,7 @@
 #include "models/qwen4_exp/program/expert_cache/expert_state.h"
 #include "runtime/engine/device_set.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
@@ -107,6 +108,30 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
         std::ifstream input(ids_path, std::ios::binary);
         const auto ids = artifact::Json::parse(input).get<std::vector<std::int32_t>>();
         check_deepseek_archived_logits(*native_, reference, ids, vocab_size_);
+        if (const auto* warmup = std::getenv("INFERNIX_DEEPSEEK_ARCHIVED_AFTER_PREFILL_IDS");
+            warmup && *warmup) {
+            if (std::filesystem::file_size(warmup) > (1ULL << 20)) {
+                throw std::invalid_argument("post-prefill archived gate token file exceeds 1 MiB");
+            }
+            std::ifstream warm_input(warmup, std::ios::binary);
+            const auto warm_ids = artifact::Json::parse(warm_input).get<std::vector<std::int32_t>>();
+            if (warm_ids.empty() || warm_ids.size() > capacity_ ||
+                std::any_of(warm_ids.begin(), warm_ids.end(), [&](auto token) {
+                    return token < 0 || token >= static_cast<std::int32_t>(vocab_size_);
+                })) {
+                throw std::invalid_argument("post-prefill archived gate invalid token extent");
+            }
+            (void)native_->prefill(warm_ids);
+            native_->reset();
+            const auto before_borrowed = native_->stats().borrowed_decode_hits;
+            std::fprintf(stderr, "deepseek_archived_after_prefill tokens=%zu phase=begin\n",
+                         warm_ids.size());
+            check_deepseek_archived_logits(*native_, reference, ids, vocab_size_);
+            std::fprintf(stderr,
+                         "deepseek_archived_after_prefill phase=pass borrowed_experts=%llu\n",
+                         static_cast<unsigned long long>(native_->stats().borrowed_decode_hits -
+                                                          before_borrowed));
+        }
     }
     if (profile_) {
         std::fprintf(

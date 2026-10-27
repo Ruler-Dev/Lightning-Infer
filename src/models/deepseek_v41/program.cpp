@@ -81,6 +81,8 @@ void add_expert_stats(ExpertCacheStats& target, const ExpertCacheStats& source) 
     target.demotions += source.demotions;
     target.demotion_denials += source.demotion_denials;
     target.demotion_seconds += source.demotion_seconds;
+    target.peer_device_read_bytes += source.peer_device_read_bytes;
+    target.peer_device_read_seconds += source.peer_device_read_seconds;
 }
 
 Tensor matrix(void* pointer, DType dtype, int width) { return Tensor(pointer, dtype, {width, 1}); }
@@ -1364,6 +1366,58 @@ struct Program::Impl {
                 }
                 return false;
             });
+        }
+        for (std::size_t index = 0; index < segments.size(); ++index) {
+            if (!segments[index]->residency || !segments[index]->options.experts.exclusive_tiers) {
+                continue;
+            }
+            ExpertResidency::PeerServices peers;
+            peers.ready = [this, index](std::uint32_t layer, std::uint32_t expert) {
+                for (std::size_t peer = 0; peer < segments.size(); ++peer) {
+                    if (peer == index || !segments[peer]->residency) { continue; }
+                    auto& cache = *segments[peer]->residency;
+                    if (cache.device_resident(layer, expert) || cache.host_resident(layer, expert)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            peers.copy_device = [this, index](std::uint32_t layer, std::uint32_t expert,
+                                               std::span<std::byte> output) {
+                for (std::size_t peer = 0; peer < segments.size(); ++peer) {
+                    if (peer == index || !segments[peer]->residency) { continue; }
+                    if (segments[peer]->residency->copy_device_resident(layer, expert, output)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            peers.store_host = [this, index](std::uint32_t layer, std::uint32_t expert,
+                                              const ExpertResidency::HostWriter& writer) {
+                for (std::size_t peer = 0; peer < segments.size(); ++peer) {
+                    if (peer == index || !segments[peer]->residency) { continue; }
+                    if (segments[peer]->residency->store_host(layer, expert, writer)) { return true; }
+                }
+                return false;
+            };
+            peers.retire = [this, index](std::uint32_t layer, std::uint32_t expert,
+                                          bool include_device) {
+                for (std::size_t peer = 0; peer < segments.size(); ++peer) {
+                    if (peer == index || !segments[peer]->residency) { continue; }
+                    segments[peer]->residency->discard_copy(layer, expert, include_device);
+                }
+            };
+            peers.execute_host = [this, index](std::uint32_t layer, std::uint32_t expert,
+                                                const ExpertResidency::HostExecute& execute) {
+                for (std::size_t peer = 0; peer < segments.size(); ++peer) {
+                    if (peer == index || !segments[peer]->residency) { continue; }
+                    if (segments[peer]->residency->execute_host_resident(layer, expert, execute)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            segments[index]->residency->set_peer_services(std::move(peers));
         }
         std::size_t worker = segments.size() - 1;
         if (options.prefill_moe_device >= 0) {

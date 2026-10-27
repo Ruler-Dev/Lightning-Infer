@@ -32,6 +32,8 @@ public:
     ExpertPrefetch& operator=(const ExpertPrefetch&) = delete;
 
     void prefetch(std::span<const std::uint32_t> keys, std::span<const std::uint32_t> protect = {});
+    std::optional<Lease> acquire_ready(std::uint32_t key);
+    bool contains(std::uint32_t key) const;
     std::optional<Lease> load(std::uint32_t key, std::span<const std::uint32_t> protect = {},
                               bool allow_eviction = true);
     bool store(std::uint32_t key, Writer writer, std::span<const std::uint32_t> protect = {},
