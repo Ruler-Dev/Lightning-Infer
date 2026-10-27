@@ -335,6 +335,70 @@ void test_attention_scratch_budget() {
     rejects<std::overflow_error>([&] { plan_prefill_memory(geometry, devices, 1); });
 }
 
+void test_attention_tile_scratch_budget() {
+    auto geometry = release_geometry();
+    geometry.attention_scratch_bytes_per_column = prefill_attention_scratch_bytes(512, 64, 4);
+    const auto devices = split_devices();
+    const auto before = plan_prefill_memory(geometry, devices, 8192);
+    geometry.attention_tile_scratch_bytes = prefill_attention_tile_scratch_bytes(5120, 1280, 512, 64);
+    const std::array<std::uint64_t, 7> tile_buffers{
+        5120 * 128 * 2, 5120 * 128 * 4, 1280 * 128 * 4, 1280 * 128 * 2,
+        1280 * 128 * 4, 512 * 128 * 4, 512 * 64 * 128 * 4};
+    std::uint64_t tile_bytes = 0;
+    for (const auto buffer : tile_buffers) { tile_bytes += buffer; }
+    require(prefill_attention_tile_columns == 128 && tile_buffers.back() == 16 * 1024 * 1024 &&
+                tile_bytes == geometry.attention_tile_scratch_bytes,
+            "frontend ledger must cover seven buffers and cap raw Q at 16 MiB");
+    const auto after = plan_prefill_memory(geometry, devices, 8192);
+    for (std::size_t index = 0; index < devices.size(); ++index) {
+        require(after.devices[index].fixed_bytes == before.devices[index].fixed_bytes + tile_bytes &&
+                    after.devices[index].bytes_per_column == before.devices[index].bytes_per_column,
+                "frontend tile must be charged once, independently of full-chunk Q/KV/output");
+    }
+    for (const std::uint32_t columns : {1, 127, 128, 129, 257, 8192}) {
+        const std::array<std::uint64_t, 6> persistent_buffers{
+            512ULL * 64 * columns * 2, 512ULL * columns * 2,
+            512ULL * 64 * columns * 2, (2ULL * 4 + 4 * 4) * columns * 4,
+            4ULL * columns * 4, 3ULL * columns * sizeof(std::int32_t)};
+        std::uint64_t persistent_bytes = 0;
+        for (const auto buffer : persistent_buffers) { persistent_bytes += buffer; }
+        require(persistent_bytes == geometry.attention_scratch_bytes_per_column * columns,
+                "persistent attention ledger must match every allocation at chunk boundaries");
+        auto bounded = devices;
+        for (std::size_t index = 0; index < devices.size(); ++index) {
+            bounded[index].free_bytes = after.devices[index].fixed_bytes +
+                                        after.devices[index].bytes_per_column * columns;
+        }
+        const auto exact = plan_prefill_memory(geometry, bounded, 8192);
+        require(exact.chunk_columns == columns, "tile ledger must retain exact chunk capacity");
+        check_maximal(exact, 8192);
+        --bounded[0].free_bytes;
+        require(plan_prefill_memory(geometry, bounded, 8192).chunk_columns == columns - 1,
+                "one byte below a tile-inclusive chunk budget must reduce capacity");
+    }
+    for (std::size_t index = 0; index < 4; ++index) {
+        std::array<std::uint64_t, 4> dimensions{5120, 1280, 512, 64};
+        dimensions[index] = 0;
+        rejects<std::invalid_argument>([&] {
+            prefill_attention_tile_scratch_bytes(dimensions[0], dimensions[1],
+                                                 dimensions[2], dimensions[3]);
+        });
+        dimensions[index] = maximum_bytes;
+        rejects<std::overflow_error>([&] {
+            prefill_attention_tile_scratch_bytes(dimensions[0], dimensions[1],
+                                                 dimensions[2], dimensions[3]);
+        });
+    }
+    rejects<std::overflow_error>([&] {
+        prefill_attention_tile_scratch_bytes(maximum_bytes / 6, maximum_bytes / 10, 1, 1);
+    });
+    rejects<std::overflow_error>([&] {
+        prefill_attention_tile_scratch_bytes(maximum_bytes / 128 / 6, 1, 1, 1);
+    });
+    geometry.attention_tile_scratch_bytes = maximum_bytes;
+    rejects<std::overflow_error>([&] { plan_prefill_memory(geometry, devices, 1); });
+}
+
 void test_rejections_and_overflow() {
     const auto geometry = release_geometry();
     auto devices = split_devices();
@@ -461,6 +525,7 @@ int main() {
         test_monotonicity_and_exhaustive_capacity();
         test_chunk_sequence();
         test_attention_scratch_budget();
+        test_attention_tile_scratch_budget();
         test_rejections_and_overflow();
         std::puts("DeepSeek prefill memory: CPU planner checks passed");
         return 0;

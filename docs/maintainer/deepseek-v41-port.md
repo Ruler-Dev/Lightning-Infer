@@ -1772,6 +1772,16 @@ phase4-attention-candidates-20261028-002224: both GPUs passed111 profiles/cases 
 
 For D512/H64/T1/W128/K128/p255 with128 visible compressed rows, CUDA-event medians in microseconds were PRO baseline914.335966 /one-warp880.223989 /double-partition213.914673 /FP32-partition39.498667; 5080 baseline789.050659 /one-warp754.575968 /double-partition180.949330 /FP32-partition34.149334. Double-partition is4.27x/4.36x faster than serial here. These are isolated Op contexts, not integrated K24/70SM ms/token, coding throughput or TTFT. No model fill occurred. Build Idle/2 and28 CPU tests passed; shared GPU lock released after the primitive runs.
 
+### 2026-10-28 00:23 — exact prefill projection tiles, subpipeline qualification
+
+The existing opt-in batch-attention route now batches q_a/KV/q_b and grouped output_a/output_b through public original-GGUF projections, at most128 columns per projection tile. BF16 activation boundaries and widened-BF16 input32/qr32, norm eps, RoPE and block-float rounding are retained. output_a packs each4096-wide group with stream-ordered2D copies, projects its original1024 rows, scatters the FP32 latent, then rounds to BF16 before output_b. The output phase reuses frontend buffers and consumed MQA-Q storage on the same stream; no extra output arena. The causal compressor/indexer, Engram and HC work remain ordered per column. This is not a tensor-core/reassociated GEMM or a claim of linear-time indexer prefill.
+
+The fixed frontend arena is22,609,920 bytes (21.5625MiB); raw FP32Q is capped at16MiB independently of full chunk length. The ledger charges this once per live device arena alongside132,220 bytes per retained attention column and the existing carry/MoE buffers before deriving the chunk limit. CPU tests cover actual allocation sums, T1/127/128/129/257/8192, a budget one byte below the exact capacity and integer overflow. Additional output views are checked against existing arena extents.
+
+phase4-attention-tiles-build-20261028-001754: Idle/2 build and28 CPU tests passed. phase4-attention-candidates-20261028-002224/deepseek_attention_frontend-gpu{0,1}.log: both devices passed real5120/1280/512/H64 geometry, original-format synthetic Q8_0 and Q5_K blocks, T1/3/129 crossing tile boundaries, norm eps1e-20, HC mixing absent/present, twelve exact frontend stage comparisons, inverse output RoPE/rounding, eight-group packing/scattering and output_b. Finite checks, unused-column/outer guards and weight-byte digests passed. These are bitwise subpipeline tests against token-column execution, not the native full-logit composition gate. The previously qualified causal MQA primitive remains unchanged.
+
+Default batch remainsOFF until the prepared native whole/irregular-chunk full-vocabulary gate runs. No8K/32K TTFT or new coding curve was produced: curve-only run232331 stopped during initial fill after C:active>=95% for180s. Do not repeat an identical fill or relax the guard; coordinate a throttled initialization first. FP32 remainsOFF after its measured relative model-gate failure. No projection.*, MoE, timed() or record_layer edits were made.
+
 
 
 

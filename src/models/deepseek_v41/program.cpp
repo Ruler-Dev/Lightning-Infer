@@ -974,26 +974,226 @@ struct SegmentExecution {
 
     struct PromptAttention {
         DeviceBuffer query, kv, output, coefficients, pre, metadata;
+        DeviceBuffer input, input32, query_a, qr, qr32, kv_raw, query_raw;
+
+        static std::size_t bytes(std::uint64_t width, std::uint64_t columns,
+                                 std::uint64_t element_bytes) {
+            const auto result = prefill_memory_detail::multiply(
+                prefill_memory_detail::multiply(width, columns), element_bytes);
+            if (result > (std::numeric_limits<std::size_t>::max)()) {
+                throw std::overflow_error("DeepSeek prefill attention: allocation size overflow");
+            }
+            return static_cast<std::size_t>(result);
+        }
 
         PromptAttention(const TextConfig& config, std::uint32_t columns)
-            : query(std::size_t(config.head_dim) * config.num_attention_heads * columns * 2),
-              kv(std::size_t(config.head_dim) * columns * 2), output(query.bytes),
-              coefficients(std::size_t(2 * config.hc_mult + config.hc_mult * config.hc_mult) *
-                           columns * 4),
-              pre(std::size_t(config.hc_mult) * columns * 4),
-              metadata(std::size_t(columns) * 3 * sizeof(std::int32_t)) {}
+            : query(bytes(std::uint64_t(config.head_dim) * config.num_attention_heads, columns, 2)),
+              kv(bytes(config.head_dim, columns, 2)), output(query.bytes),
+              coefficients(bytes(2 * std::uint64_t(config.hc_mult) +
+                                     std::uint64_t(config.hc_mult) * config.hc_mult, columns, 4)),
+              pre(bytes(config.hc_mult, columns, 4)),
+              metadata(bytes(3, columns, sizeof(std::int32_t))),
+              input(bytes(config.hidden_size, prefill_attention_tile_columns, 2)),
+              input32(bytes(config.hidden_size, prefill_attention_tile_columns, 4)),
+              query_a(bytes(config.q_lora_rank, prefill_attention_tile_columns, 4)),
+              qr(bytes(config.q_lora_rank, prefill_attention_tile_columns, 2)),
+              qr32(bytes(config.q_lora_rank, prefill_attention_tile_columns, 4)),
+              kv_raw(bytes(config.head_dim, prefill_attention_tile_columns, 4)),
+              query_raw(bytes(std::uint64_t(config.head_dim) * config.num_attention_heads,
+                              prefill_attention_tile_columns, 4)) {}
     };
 
-    void attention_prompt(PromptFrame& frame, std::span<const std::int32_t> tokens,
-                          std::uint32_t layer, const std::string& prefix,
-                          PromptAttention& batch) {
-        const auto columns = frame.count;
+    void attention_prompt_front(PromptFrame& frame, std::span<const std::int32_t> tokens,
+                                std::uint32_t layer, const std::string& prefix,
+                                PromptAttention& batch, std::uint32_t first,
+                                std::uint32_t columns) {
+        const auto attention = prefix + "attention/";
+        const auto freq = frequencies_for(layer);
         const auto query_width = c.head_dim * c.num_attention_heads;
         const auto coefficient_width = 2 * c.hc_mult + c.hc_mult * c.hc_mult;
         const auto copy = [&](void* destination, const Tensor& source) {
             CUDA_CHECK(cudaMemcpyAsync(destination, source.data, source.bytes(),
                                        cudaMemcpyDeviceToDevice, stream()));
         };
+        auto input = Tensor(batch.input.p, DType::BF16,
+                            {static_cast<int>(c.hidden_size), static_cast<int>(columns)});
+        auto input32 = Tensor(batch.input32.p, DType::FP32,
+                              {static_cast<int>(c.hidden_size), static_cast<int>(columns)});
+        auto query_a = Tensor(batch.query_a.p, DType::FP32,
+                              {static_cast<int>(c.q_lora_rank), static_cast<int>(columns)});
+        auto qr = Tensor(batch.qr.p, DType::BF16,
+                         {static_cast<int>(c.q_lora_rank), static_cast<int>(columns)});
+        auto qr32 = Tensor(batch.qr32.p, DType::FP32,
+                           {static_cast<int>(c.q_lora_rank), static_cast<int>(columns)});
+        auto kv_raw = Tensor(batch.kv_raw.p, DType::FP32,
+                             {static_cast<int>(c.head_dim), static_cast<int>(columns)});
+        auto query_raw = Tensor(batch.query_raw.p, DType::FP32,
+                                {static_cast<int>(query_width), static_cast<int>(columns)});
+        auto kv = Tensor(static_cast<std::uint16_t*>(batch.kv.p) + std::size_t(first) * c.head_dim,
+                         DType::BF16, {static_cast<int>(c.head_dim), static_cast<int>(columns)});
+        auto query = Tensor(static_cast<std::uint16_t*>(batch.query.p) +
+                                std::size_t(first) * query_width,
+                            DType::BF16, {static_cast<int>(query_width), static_cast<int>(columns)});
+        Tensor positions(static_cast<std::int32_t*>(batch.metadata.p) + first, DType::I32,
+                         {static_cast<int>(columns)});
+        for (std::uint32_t local = 0; local < columns; ++local) {
+            const auto column = first + local;
+            workspace.reset();
+            next = frame.begin + column;
+            scalar(token, tokens[column]);
+            scalar(position, next);
+            hashes = frame.hashes[column];
+            prompt_column(frame, column, false);
+            engram(layer, residual, prefix + "engram/");
+            const auto coefficients = this->coefficients(residual, prefix + "hc_attention/");
+            auto input_column = input.slice(1, local, 1);
+            auto input32_column = input32.slice(1, local, 1);
+            attention_ops.measure("input_norm", stream(), [&] {
+                ops::manifold_hc_pre_norm(residual, layer ? &previous : nullptr,
+                    vector(prefix + "attention_norm"), c.hc_mult, c.rms_norm_eps,
+                    input_column, &input32_column, stream());
+            });
+            auto* saved = static_cast<float*>(batch.coefficients.p) +
+                          std::size_t(column) * coefficient_width;
+            copy(saved, coefficients.pre);
+            copy(saved + c.hc_mult, coefficients.post);
+            copy(saved + 2 * c.hc_mult, coefficients.comb);
+            copy(static_cast<float*>(batch.pre.p) + std::size_t(column) * c.hc_mult,
+                 coefficients.pre);
+            prompt_column(frame, column, true);
+        }
+        attention_ops.measure("query_a", stream(), [&] {
+            ops::projection_fp32(input, model.weight(attention + "query_a"), query_a, stream());
+        });
+        attention_ops.measure("kv_projection", stream(), [&] {
+            ops::projection_fp32(input, model.weight(attention + "kv"), kv_raw, stream());
+        });
+        attention_ops.measure("query_kv_norm", stream(), [&] {
+            ops::manifold_hc_pre_norm(query_a, nullptr, vector(attention + "query_a_norm"),
+                                      1, c.rms_norm_eps, qr, &qr32, stream());
+            ops::manifold_hc_pre_norm(kv_raw, nullptr, vector(attention + "kv_norm"),
+                                      1, c.rms_norm_eps, kv, nullptr, stream());
+        });
+        attention_ops.measure("kv_rope_round", stream(), [&] {
+            auto shaped = kv.reshape({static_cast<int>(c.head_dim), 1, static_cast<int>(columns)});
+            ops::rotary_tail(shaped, positions, freq, c.rope_dim, false, shaped, stream());
+            round(kv, ops::BlockFloatRounding::E4M3_E8M0);
+        });
+        attention_ops.measure("query_b", stream(), [&] {
+            ops::projection_fp32(qr, model.weight(attention + "query_b"), query_raw, stream());
+        });
+        attention_ops.measure("query_rope_cast", stream(), [&] {
+            ops::cast_fp32_to_bf16(query_raw, query, stream());
+            auto shaped = query.reshape({static_cast<int>(c.head_dim),
+                                         static_cast<int>(c.num_attention_heads),
+                                         static_cast<int>(columns)});
+            ops::rotary_tail(shaped, positions, freq, c.rope_dim, false, shaped, stream());
+        });
+        for (std::uint32_t local = 0; local < columns; ++local) {
+            const auto column = first + local;
+            workspace.reset();
+            next = frame.begin + column;
+            scalar(token, tokens[column]);
+            scalar(position, next);
+            hashes = frame.hashes[column];
+            prompt_column(frame, column, false);
+            const auto input_column = input.slice(1, local, 1);
+            if (c.kv_source[layer]) {
+                attention_ops.measure("compressor", stream(), [&] {
+                    compress(layer, input_column, attention, freq);
+                });
+            }
+            if (c.index_source[layer]) {
+                const auto qr32_column = qr32.slice(1, local, 1);
+                const auto input32_column = input32.slice(1, local, 1);
+                attention_ops.measure("indexer_total", stream(), [&] {
+                    index(layer, qr32_column, input32_column, attention, freq, topk, candidates);
+                });
+            }
+            prompt_column(frame, column, true);
+        }
+    }
+
+    void attention_prompt_output(PromptFrame& frame, std::uint32_t layer,
+                                 const std::string& prefix, PromptAttention& batch,
+                                 std::uint32_t first, std::uint32_t columns) {
+        const auto attention = prefix + "attention/";
+        const auto query_width = c.head_dim * c.num_attention_heads;
+        const auto group_width = query_width / c.o_groups;
+        const auto latent_width = c.o_groups * c.o_lora_rank;
+        const auto coefficient_width = 2 * c.hc_mult + c.hc_mult * c.hc_mult;
+        if (group_width > c.hidden_size || c.o_lora_rank > c.hidden_size ||
+            latent_width > query_width) {
+            throw std::logic_error("DeepSeek prefill attention: output tile exceeds arena");
+        }
+        Tensor output(static_cast<std::uint16_t*>(batch.output.p) +
+                          std::size_t(first) * query_width,
+                      DType::BF16, {static_cast<int>(query_width), static_cast<int>(columns)});
+        Tensor positions(static_cast<std::int32_t*>(batch.metadata.p) + first, DType::I32,
+                         {static_cast<int>(columns)});
+        attention_ops.measure("output_rope_round", stream(), [&] {
+            auto shaped = output.reshape({static_cast<int>(c.head_dim),
+                static_cast<int>(c.num_attention_heads), static_cast<int>(columns)});
+            ops::rotary_tail(shaped, positions, frequencies_for(layer), c.rope_dim,
+                             true, shaped, stream());
+            round(output, ops::BlockFloatRounding::E4M3_E8M0);
+        });
+        Tensor packed(batch.input.p, DType::BF16,
+                      {static_cast<int>(group_width), static_cast<int>(columns)});
+        Tensor group_result(batch.input32.p, DType::FP32,
+                            {static_cast<int>(c.o_lora_rank), static_cast<int>(columns)});
+        Tensor latent(batch.query_raw.p, DType::FP32,
+                      {static_cast<int>(latent_width), static_cast<int>(columns)});
+        attention_ops.measure("output_a", stream(), [&] {
+            const auto& whole = model.weight(attention + "output_a");
+            const auto row_bytes = whole.payload_bytes / whole.n;
+            for (std::uint32_t group = 0; group < c.o_groups; ++group) {
+                CUDA_CHECK(cudaMemcpy2DAsync(packed.data, std::size_t(group_width) * 2,
+                    static_cast<std::uint16_t*>(output.data) + std::size_t(group) * group_width,
+                    std::size_t(query_width) * 2, std::size_t(group_width) * 2, columns,
+                    cudaMemcpyDeviceToDevice, stream()));
+                auto part = whole;
+                part.qdata = static_cast<const std::byte*>(whole.qdata) +
+                             std::size_t(group) * c.o_lora_rank * row_bytes;
+                part.n = part.shape[0] = part.padded_shape[0] = c.o_lora_rank;
+                ops::projection_fp32(packed, part, group_result, stream());
+                CUDA_CHECK(cudaMemcpy2DAsync(
+                    static_cast<float*>(latent.data) + std::size_t(group) * c.o_lora_rank,
+                    std::size_t(latent_width) * 4, group_result.data,
+                    std::size_t(c.o_lora_rank) * 4, std::size_t(c.o_lora_rank) * 4, columns,
+                    cudaMemcpyDeviceToDevice, stream()));
+            }
+        });
+        Tensor latent16(batch.query.p, DType::BF16,
+                        {static_cast<int>(latent_width), static_cast<int>(columns)});
+        Tensor result(batch.input32.p, DType::FP32,
+                      {static_cast<int>(c.hidden_size), static_cast<int>(columns)});
+        attention_ops.measure("output_b", stream(), [&] {
+            ops::cast_fp32_to_bf16(latent, latent16, stream());
+            ops::projection_fp32(latent16, model.weight(attention + "output_b"), result, stream());
+        });
+        for (std::uint32_t local = 0; local < columns; ++local) {
+            const auto column = first + local;
+            workspace.reset();
+            next = frame.begin + column;
+            scalar(position, next);
+            prompt_column(frame, column, false);
+            auto* saved = static_cast<float*>(batch.coefficients.p) +
+                          std::size_t(column) * coefficient_width;
+            auto column_result = result.slice(1, local, 1);
+            auto post = matrix(saved + c.hc_mult, DType::FP32, c.hc_mult);
+            auto comb = matrix(saved + 2 * c.hc_mult, DType::FP32, c.hc_mult * c.hc_mult);
+            attention_ops.measure("hc_post", stream(), [&] {
+                ops::manifold_hc_post(column_result, post, comb, c.hc_mult, residual, stream());
+            });
+            prompt_column(frame, column, true);
+        }
+    }
+
+    void attention_prompt(PromptFrame& frame, std::span<const std::int32_t> tokens,
+                          std::uint32_t layer, const std::string& prefix,
+                          PromptAttention& batch) {
+        const auto columns = frame.count;
         std::vector<std::int32_t> host_metadata(std::size_t(columns) * 3);
         for (std::uint32_t column = 0; column < columns; ++column) {
             const auto at = frame.begin + column;
@@ -1003,29 +1203,10 @@ struct SegmentExecution {
                     (at + 1) / c.compress_ratios[layer])) : 0;
         }
         batch.metadata.copy_from_host(host_metadata.data(), batch.metadata.bytes);
-        for (std::uint32_t column = 0; column < columns; ++column) {
-            workspace.reset();
-            next = frame.begin + column;
-            scalar(token, tokens[column]);
-            scalar(position, next);
-            hashes = frame.hashes[column];
-            prompt_column(frame, column, false);
-            engram(layer, residual, prefix + "engram/");
-            const auto coefficients = this->coefficients(residual, prefix + "hc_attention/");
-            const auto prepared = attention_input(layer, residual, layer ? &previous : nullptr,
-                                                  topk, candidates, prefix, false);
-            copy(static_cast<std::uint16_t*>(batch.query.p) + std::size_t(column) * query_width,
-                 prepared.query);
-            copy(static_cast<std::uint16_t*>(batch.kv.p) + std::size_t(column) * c.head_dim,
-                 prepared.kv);
-            auto* saved = static_cast<float*>(batch.coefficients.p) +
-                          std::size_t(column) * coefficient_width;
-            copy(saved, coefficients.pre);
-            copy(saved + c.hc_mult, coefficients.post);
-            copy(saved + 2 * c.hc_mult, coefficients.comb);
-            copy(static_cast<float*>(batch.pre.p) + std::size_t(column) * c.hc_mult,
-                 coefficients.pre);
-            prompt_column(frame, column, true);
+        for (std::uint32_t first = 0; first < columns;) {
+            const auto tile_columns = std::min(prefill_attention_tile_columns, columns - first);
+            attention_prompt_front(frame, tokens, layer, prefix, batch, first, tile_columns);
+            first += tile_columns;
         }
         auto query = Tensor(batch.query.p, DType::BF16,
                             {static_cast<int>(c.head_dim), static_cast<int>(c.num_attention_heads),
@@ -1067,22 +1248,10 @@ struct SegmentExecution {
         attention_ops.measure("window_write", stream(), [&] {
             ops::mqa_ring_write(suffix, positions, sequences, window, stream());
         });
-        for (std::uint32_t column = 0; column < columns; ++column) {
-            workspace.reset();
-            next = frame.begin + column;
-            scalar(position, next);
-            prompt_column(frame, column, false);
-            auto* saved = static_cast<float*>(batch.coefficients.p) +
-                          std::size_t(column) * coefficient_width;
-            const Coefficients coefficients{
-                matrix(saved, DType::FP32, c.hc_mult),
-                matrix(saved + c.hc_mult, DType::FP32, c.hc_mult),
-                matrix(saved + 2 * c.hc_mult, DType::FP32, c.hc_mult * c.hc_mult)};
-            auto column_output = matrix(static_cast<std::uint16_t*>(batch.output.p) +
-                                            std::size_t(column) * query_width,
-                                        DType::BF16, query_width);
-            attention_output(layer, residual, coefficients, prefix, Tensor{}, column_output, {});
-            prompt_column(frame, column, true);
+        for (std::uint32_t first = 0; first < columns;) {
+            const auto tile_columns = std::min(prefill_attention_tile_columns, columns - first);
+            attention_prompt_output(frame, layer, prefix, batch, first, tile_columns);
+            first += tile_columns;
         }
         next = frame.begin;
         workspace.reset();
@@ -1969,6 +2138,8 @@ std::vector<float> Program::prefill(std::span<const std::int32_t> tokens) {
         if (impl_->options.attention_prefill_batch && !impl_->segments.front()->audit) {
             geometry.attention_scratch_bytes_per_column = prefill_attention_scratch_bytes(
                 config.head_dim, config.num_attention_heads, config.hc_mult);
+            geometry.attention_tile_scratch_bytes = prefill_attention_tile_scratch_bytes(
+                config.hidden_size, config.q_lora_rank, config.head_dim, config.num_attention_heads);
         }
         std::uint64_t shared_bytes = 0;
         for (std::size_t index = 0; index < impl_->segments.size(); ++index) {
@@ -2073,7 +2244,10 @@ ProgramState Program::save_state() const {
         reserve = std::max(reserve, options.host_reserve_bytes);
     }
     if (available < reserve || estimate > available - reserve) {
-        throw ProgramStateCapacityError("DeepSeek snapshot: host reserve would be consumed");
+        throw ProgramStateCapacityError(
+            "DeepSeek snapshot: host reserve would be consumed; available=" +
+            std::to_string(available) + " reserve=" + std::to_string(reserve) +
+            " requested=" + std::to_string(estimate));
     }
     const auto download = [&](const DeviceBuffer& source, std::vector<std::byte>& target,
                               std::size_t bytes) {

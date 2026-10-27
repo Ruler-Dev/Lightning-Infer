@@ -16,6 +16,7 @@ struct PrefillMemoryGeometry {
     std::uint64_t moe_intermediate_size = 0, index_topk = 0;
     std::uint64_t candidate_block_size = 0, context_capacity = 0;
     std::uint64_t attention_scratch_bytes_per_column = 0;
+    std::uint64_t attention_tile_scratch_bytes = 0;
 };
 
 struct PrefillMemoryDevice {
@@ -105,6 +106,24 @@ inline std::uint64_t prefill_attention_scratch_bytes(std::uint64_t head_dim,
     return add(add(attention, coefficients), 3 * sizeof(std::int32_t));
 }
 
+inline constexpr std::uint32_t prefill_attention_tile_columns = 128;
+
+inline std::uint64_t prefill_attention_tile_scratch_bytes(std::uint64_t hidden_size,
+                                                          std::uint64_t q_lora_rank,
+                                                          std::uint64_t head_dim,
+                                                          std::uint64_t heads) {
+    using namespace prefill_memory_detail;
+    if (!hidden_size || !q_lora_rank || !head_dim || !heads) {
+        throw std::invalid_argument("DeepSeek prefill attention tile: zero geometry");
+    }
+    const auto input = multiply(hidden_size, 6);
+    const auto query_a = multiply(q_lora_rank, 10);
+    const auto kv_raw = multiply(head_dim, 4);
+    const auto query_raw = multiply(multiply(head_dim, heads), 4);
+    return multiply(add(add(input, query_a), add(kv_raw, query_raw)),
+                    prefill_attention_tile_columns);
+}
+
 inline PrefillMemoryTerms prefill_memory_terms(const PrefillMemoryGeometry& geometry) {
     using namespace prefill_memory_detail;
     if (!geometry.hidden_size || !geometry.hc_mult || !geometry.top_k_experts ||
@@ -175,7 +194,8 @@ inline PrefillMemoryPlan plan_prefill_memory(const PrefillMemoryGeometry& geomet
         if (options.prefill_scratch_bytes) {
             plan.budget_bytes = (std::min)(plan.budget_bytes, options.prefill_scratch_bytes);
         }
-        plan.fixed_bytes = device.unallocated_persistent_bytes;
+        plan.fixed_bytes = add(device.unallocated_persistent_bytes,
+                               geometry.attention_tile_scratch_bytes);
         plan.retained_frames_bytes_per_column =
             multiply(result.terms.frame_bytes_per_column, device.segment_count);
         plan.peak_moe_bytes_per_column = result.terms.owner_moe_bytes_per_column;

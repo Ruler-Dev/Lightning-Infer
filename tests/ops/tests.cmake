@@ -303,3 +303,12 @@ set_tests_properties(infernix_sparse_mqa_prefill_test PROPERTIES LABELS "gpu" RU
 add_test(NAME infernix_sparse_mqa_prefill_geometry_test
   COMMAND infernix_sparse_mqa_prefill_test --geometry-only)
 set_tests_properties(infernix_sparse_mqa_prefill_geometry_test PROPERTIES LABELS "cpu")
+
+infernix_add_op_test(infernix_deepseek_attention_frontend_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_deepseek_attention_frontend.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_deepseek_attention_frontend_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE TIMEOUT 600)
+
+add_test(NAME infernix_deepseek_attention_frontend_geometry_test
+  COMMAND infernix_deepseek_attention_frontend_test --geometry-only)
+set_tests_properties(infernix_deepseek_attention_frontend_geometry_test PROPERTIES LABELS "cpu")
