@@ -26,7 +26,7 @@ struct Spec {
     int width = 512, heads = 64, tokens = 1, ring = 17, window_size = 9;
     int compressed_rows = 13, selected_count = 23, position = -1, valid = -1;
     int pattern = 0, mask = 0;
-    bool pitched = false, mixed_sinks = true;
+    bool pitched = false, mixed_sinks = true, prefix_selected = false;
     float sink = 0;
 };
 
@@ -71,7 +71,7 @@ struct Fixture {
                         "selected count exceeds capacity");
                 for (int index = 0; index < value.valid; ++index) {
                     selected[static_cast<std::size_t>(token) * value.selected_count +
-                             (index * 37 + 11) % value.selected_count] = index;
+                             (value.prefix_selected ? index : (index * 37 + 11) % value.selected_count)] = index;
                 }
             } else if (value.mask == 0) {
                 for (int index = 0; index < value.selected_count; ++index) {
@@ -397,6 +397,30 @@ void qualify(Spec spec) {
     qualify(device);
 }
 
+void qualify_visible_bound(int visible) {
+    Spec original;
+    original.selected_count = original.compressed_rows = 512;
+    original.valid = visible;
+    original.position = std::max(0, 2 * visible - 1);
+    original.prefix_selected = true;
+    Spec bounded = original;
+    bounded.selected_count = std::max(visible, 1);
+    if (visible == 0) { bounded.mask = 1; }
+    Fixture original_host(original), bounded_host(bounded);
+    Uploaded original_device(original_host), bounded_device(bounded_host);
+    Stream stream;
+    original_device.reset(0, stream.value);
+    bounded_device.reset(0, stream.value);
+    original_device.launch(0, stream.value);
+    bounded_device.launch(0, stream.value);
+    cuda_synchronize(stream.value);
+    check_bits(original_host, bounded_device.read(0), original_device.read(0),
+               "visible-bound/public-fp64");
+    original_device.verify_inputs();
+    bounded_device.verify_inputs();
+    std::printf("VISIBLE_BOUND valid=%d position=%d FP64 bitwise PASS\n", visible, original.position);
+}
+
 struct Events {
     cudaEvent_t begin = nullptr, end = nullptr;
     Events() {
@@ -526,6 +550,21 @@ int main(int argc, char** argv) {
             spec.position = 2048;
             spec.valid = valid;
             spec.mixed_sinks = false;
+            benchmark(spec, deadline);
+        }
+        for (const int visible : std::array<int, 4>{0, 16, 64, 128}) {
+            qualify_visible_bound(visible);
+            Spec spec;
+            spec.ring = 512;
+            spec.window_size = 128;
+            spec.selected_count = spec.compressed_rows = 512;
+            spec.position = std::max(0, 2 * visible - 1);
+            spec.valid = visible;
+            spec.prefix_selected = true;
+            spec.mixed_sinks = false;
+            benchmark(spec, deadline);
+            spec.selected_count = std::max(visible, 1);
+            if (visible == 0) { spec.mask = 1; }
             benchmark(spec, deadline);
         }
         bool passed = true;

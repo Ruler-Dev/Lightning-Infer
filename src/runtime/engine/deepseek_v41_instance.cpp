@@ -109,7 +109,17 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
         }
         std::ifstream input(ids_path, std::ios::binary);
         const auto ids = artifact::Json::parse(input).get<std::vector<std::int32_t>>();
-        check_deepseek_archived_logits(*native_, reference, ids, vocab_size_, attention_fp32);
+        const auto check_archive = [&] {
+            if (attention_fp32) {
+                native_->reset();
+                native_->set_attention_fp32(false);
+                check_deepseek_archived_logits(*native_, reference, ids, vocab_size_);
+                native_->reset();
+                native_->set_attention_fp32(true);
+            }
+            check_deepseek_archived_logits(*native_, reference, ids, vocab_size_, attention_fp32);
+        };
+        check_archive();
         if (const auto* warmup = std::getenv("INFERNIX_DEEPSEEK_ARCHIVED_AFTER_PREFILL_IDS");
             warmup && *warmup) {
             if (std::filesystem::file_size(warmup) > (1ULL << 20)) {
@@ -128,7 +138,7 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
             const auto before_borrowed = native_->stats().borrowed_decode_hits;
             std::fprintf(stderr, "deepseek_archived_after_prefill tokens=%zu phase=begin\n",
                          warm_ids.size());
-            check_deepseek_archived_logits(*native_, reference, ids, vocab_size_, attention_fp32);
+            check_archive();
             std::fprintf(stderr,
                          "deepseek_archived_after_prefill phase=pass borrowed_experts=%llu\n",
                          static_cast<unsigned long long>(native_->stats().borrowed_decode_hits -

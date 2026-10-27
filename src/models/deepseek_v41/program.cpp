@@ -642,6 +642,12 @@ struct SegmentExecution {
         if (c.compress_ratios[layer]) {
             latents = bank(layers[source].latents, c.head_dim, capacity);
         }
+        const auto selected_count = c.compress_ratios[layer]
+            ? std::min(c.index_topk, (next + 1) / c.compress_ratios[layer]) : 0U;
+        Tensor selected_rows;
+        if (selected_count) {
+            selected_rows = Tensor(topk.data, DType::I32, {static_cast<int>(selected_count), 1});
+        }
         auto output             = alloc(DType::BF16, c.num_attention_heads * c.head_dim);
         const auto shaped_query = query.reshape(
             {static_cast<int>(c.head_dim), static_cast<int>(c.num_attention_heads), 1});
@@ -649,8 +655,8 @@ struct SegmentExecution {
             {static_cast<int>(c.head_dim), static_cast<int>(c.num_attention_heads), 1});
         attention_ops.measure("sparse_mqa", stream(), [&] {
             ops::sparse_mqa(shaped_query, window, position, sequence, vector(attention + "sinks"),
-                            c.sliding_window, c.compress_ratios[layer] ? &latents : nullptr,
-                            c.compress_ratios[layer] ? &topk : nullptr,
+                            c.sliding_window, selected_count ? &latents : nullptr,
+                            selected_count ? &selected_rows : nullptr,
                             1 / std::sqrt(float(c.head_dim)), shaped_output, stream(),
                             options.attention_fp32 ? ops::SparseMqaPrecision::fp32
                                                    : ops::SparseMqaPrecision::fp64);
