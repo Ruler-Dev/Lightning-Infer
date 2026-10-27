@@ -115,7 +115,7 @@ __device__ __forceinline__ float decode_value(const unsigned char* source, int c
     }
 }
 
-template <QType Format, int BlockElements, int BlockBytes>
+template <QType Format, int BlockElements, int BlockBytes, bool Grouped = false>
 __global__ void projection_kernel(const unsigned char* encoded, const __nv_bfloat16* input,
                                    float* output, int rows, int columns, std::int64_t jobs) {
     __shared__ float upper_warp[kRowsPerCta];
@@ -132,7 +132,7 @@ __global__ void projection_kernel(const unsigned char* encoded, const __nv_bfloa
         const auto job = base + row_in_cta;
         float sum = 0.0F;
         if (job < jobs) {
-            const auto* source = encoded + std::size_t(job % rows) * row_bytes;
+            const auto* source = encoded + std::size_t(Grouped ? job : job % rows) * row_bytes;
             const auto* activation = input + std::size_t(job / rows) * columns;
             for (int start = 0; start < columns; start += block_elements, source += block_bytes) {
 #pragma unroll
@@ -256,6 +256,38 @@ void validate(const Tensor& input, const Weight& weight, const Tensor& output) {
                 disjoint(activations, result), "operands must be disjoint");
 }
 
+}
+
+bool try_gguf_grouped_projection_fp32(const Tensor& input, const Weight& weight, Tensor& output,
+                                      int groups, cudaStream_t stream) {
+    if (weight.qtype != QType::GGUF_Q5_K) { return false; }
+    require(groups == 8 && weight.n == 8 * 1024 && weight.k == 4096,
+            "grouped output_a requires groups=8, weight [8192,4096]");
+    require(input.ne[1] == groups && output.ne[0] == 1024 && output.ne[1] == groups,
+            "grouped output_a requires input [4096,8] and output [1024,8]");
+    auto group_weight = weight;
+    group_weight.n = 1024;
+    validate(input, group_weight, output);
+    constexpr auto block = gguf_block_shape(QType::GGUF_Q5_K);
+    constexpr std::uint64_t bytes = std::uint64_t(8 * 1024) * (4096 / block.elements) * block.bytes;
+    const auto parent = range(weight.payload, weight.payload_bytes);
+    const auto packed = range(weight.qdata, bytes);
+    require(packed.begin >= parent.begin && packed.end <= parent.end,
+            "entire grouped qdata must be contained in payload");
+    require(disjoint(packed, range(input.data, std::uint64_t(4096) * 8 * 2)) &&
+                disjoint(packed, range(output.data, std::uint64_t(1024) * 8 * 4)),
+            "entire grouped weight must be disjoint from activations and output");
+    projection_kernel<QType::GGUF_Q5_K, block.elements, block.bytes, true>
+        <<<8 * 1024 / kRowsPerCta, kRowsPerCta * kThreadsPerRow, 0, stream>>>(
+            static_cast<const unsigned char*>(weight.qdata),
+            static_cast<const __nv_bfloat16*>(input.data), static_cast<float*>(output.data),
+            1024, 4096, 8 * 1024);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) {
+        throw std::runtime_error(std::string("GGUF grouped FP32 projection launch: ") +
+                                 cudaGetErrorString(error));
+    }
+    return true;
 }
 
 bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight, Tensor& output,

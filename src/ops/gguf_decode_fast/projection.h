@@ -43,4 +43,20 @@ namespace infernix::ops::detail {
 [[nodiscard]] bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight,
                                            Tensor& output, cudaStream_t stream);
 
+/**
+ * Private, unqualified DeepSeek output_a T=1 candidate, never selected by public
+ * or Model dispatch. Only Q5_K is supported (other formats return false without
+ * tensor inspection). Exactly groups=8, N=1024, K=4096: weight.n=groups*N,
+ * contiguous original weight [groups*N,K], distinct BF16 input [K,groups],
+ * FP32 output [N,groups]. Invalid geometry/storage throws before CUDA launch.
+ * Uses one kernel with the existing T=1 lane association, RN separate FP32
+ * multiply/add and reduction; each group must match its independent baseline
+ * bitwise and satisfy the independent FP64 oracle bound described above.
+ * Same alignment, payload containment and active-range disjointness contract,
+ * applied to the entire grouped weight. No allocation, repacking, workspace,
+ * state or synchronization; explicit-stream graph capture/replay supported.
+ */
+[[nodiscard]] bool try_gguf_grouped_projection_fp32(const Tensor& input, const Weight& weight,
+                                                   Tensor& output, int groups, cudaStream_t stream);
+
 }

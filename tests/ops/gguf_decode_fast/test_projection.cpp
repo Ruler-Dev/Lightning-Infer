@@ -118,7 +118,8 @@ float timed(Callback callback, cudaStream_t stream) {
 }
 
 template <class Baseline, class Candidate>
-void benchmark(QType format, Shape shape, Baseline baseline, Candidate candidate, cudaStream_t stream) {
+void benchmark(QType format, Shape shape, Baseline baseline, Candidate candidate, cudaStream_t stream,
+               int groups = 1) {
     for (int iteration = 0; iteration < 8; ++iteration) {
         baseline();
         candidate();
@@ -139,10 +140,17 @@ void benchmark(QType format, Shape shape, Baseline baseline, Candidate candidate
     std::sort(new_times.begin(), new_times.end());
     const auto block = gguf_block_shape(format);
     const auto packed_bytes =
-        std::uint64_t(shape.rows) * (shape.columns / block.elements) * block.bytes;
+        std::uint64_t(shape.rows) * groups * (shape.columns / block.elements) * block.bytes;
     std::cout << "{\"kind\":\"benchmark\",\"format\":\"" << name(format)
               << "\",\"N\":" << shape.rows << ",\"K\":" << shape.columns
-              << ",\"T\":" << shape.tokens << ",\"baseline_median_us\":" << old_times[3]
+              << ",\"T\":" << (groups == 1 ? shape.tokens : 1);
+    if (groups != 1) {
+        std::cout << ",\"grouped\":true,\"groups\":" << groups
+                  << ",\"baseline\":\"public_projection_fp32\""
+                  << ",\"baseline_launches_per_iteration\":" << groups
+                  << ",\"candidate_launches_per_iteration\":1";
+    }
+    std::cout << ",\"baseline_median_us\":" << old_times[3]
               << ",\"packed_weight_bytes\":" << packed_bytes
               << ",\"warm_reused_weights\":true,\"samples\":7,\"launches_per_sample\":64"
               << ",\"columns_share_decode\":"
@@ -152,7 +160,8 @@ void benchmark(QType format, Shape shape, Baseline baseline, Candidate candidate
               << ",\"baseline_max_us\":" << old_times.back()
               << ",\"candidate_min_us\":" << new_times.front()
               << ",\"candidate_max_us\":" << new_times.back()
-              << ",\"candidate_over_baseline\":" << new_times[3] / old_times[3] << "}\n";
+              << ",\"candidate_over_baseline\":" << new_times[3] / old_times[3] << "}";
+    std::cout << '\n';
 }
 
 std::vector<std::byte> blocks(QType format, Shape shape) {
@@ -331,9 +340,12 @@ void rejects(Callback callback) {
     throw std::runtime_error("invalid view was accepted by the candidate");
 }
 
-void invalid_views(Tensor input, Weight weight, Tensor output, cudaStream_t stream) {
+void invalid_views(Tensor input, Weight weight, Tensor output, cudaStream_t stream, int groups = 1) {
     const auto invoke = [&](const Tensor& source, const Weight& packed, Tensor target) {
-        oracle::require(ops::detail::try_gguf_projection_fp32(source, packed, target, stream),
+        oracle::require(groups == 1
+                            ? ops::detail::try_gguf_projection_fp32(source, packed, target, stream)
+                            : ops::detail::try_gguf_grouped_projection_fp32(source, packed, target,
+                                                                           groups, stream),
                         "supported format was declined");
     };
     auto bad_weight = weight;
@@ -396,10 +408,34 @@ void invalid_views(Tensor input, Weight weight, Tensor output, cudaStream_t stre
     bad_output = output;
     bad_output.data = nullptr;
     rejects([&] { invoke(input, weight, bad_output); });
+    if (groups != 1) {
+        rejects([&] {
+            (void)ops::detail::try_gguf_grouped_projection_fp32(input, weight, output, 7, stream);
+        });
+        bad_weight = weight;
+        bad_weight.n /= groups;
+        rejects([&] { invoke(input, bad_weight, output); });
+        bad_weight = weight;
+        bad_weight.payload_bytes = std::numeric_limits<std::uint64_t>::max();
+        rejects([&] { invoke(input, bad_weight, output); });
+        bad_input = input;
+        bad_input.data = const_cast<std::byte*>(static_cast<const std::byte*>(weight.qdata)) +
+                         (weight.payload_bytes / 2 / 16) * 16;
+        rejects([&] { invoke(bad_input, weight, output); });
+        bad_output = output;
+        bad_output.data = bad_input.data;
+        rejects([&] { invoke(input, weight, bad_output); });
+        bad_output = output;
+        bad_output.nb[1] += 16;
+        rejects([&] { invoke(input, weight, bad_output); });
+        bad_input = input;
+        bad_input.ne[1] -= 1;
+        rejects([&] { invoke(bad_input, weight, output); });
+    }
 }
 
 std::vector<float> run_case(QType format, Shape shape, const std::vector<std::byte>& encoded,
-                             bool original, bool measure) {
+                             bool original, bool measure, int groups = 1) {
     const auto original_copy = encoded;
     const auto prefix = shape.pattern == Pattern::Sweep ? (format == QType::GGUF_Q5_K ? 20U : 18U) : 16U;
     std::vector<std::byte> packed(prefix + encoded.size() + 16, std::byte{0xA5});
@@ -415,6 +451,7 @@ std::vector<float> run_case(QType format, Shape shape, const std::vector<std::by
     auto device_baseline = to_device(initial_output);
     auto device_public = to_device(initial_output);
     auto weight = view(device_packed, prefix, format, shape);
+    weight.n *= groups;
     Tensor input(static_cast<std::uint16_t*>(device_input.p) + kInputGuard,
                  DType::BF16, {shape.columns, shape.tokens});
     Tensor fast(static_cast<float*>(device_fast.p) + kOutputGuard,
@@ -425,18 +462,56 @@ std::vector<float> run_case(QType format, Shape shape, const std::vector<std::by
                       DType::FP32, {shape.rows, shape.tokens});
     Stream stream;
     const auto candidate = [&] {
-        oracle::require(ops::detail::try_gguf_projection_fp32(input, weight, fast, stream.value),
+        oracle::require(groups == 1
+                            ? ops::detail::try_gguf_projection_fp32(input, weight, fast, stream.value)
+                            : ops::detail::try_gguf_grouped_projection_fp32(input, weight, fast,
+                                                                           groups, stream.value),
                         "supported format was declined");
     };
-    const auto old_route = [&] { ops::gguf::linear_dispatch(input, weight, baseline, stream.value); };
-    const auto public_route = [&] { ops::projection_fp32(input, weight, public_out, stream.value); };
+    const auto group_bytes = encoded.size() / groups;
+    const auto independent_route = [&](bool public_api) {
+        for (int group = 0; group < groups; ++group) {
+            auto selected_weight = weight;
+            selected_weight.n = shape.rows;
+            selected_weight.qdata = static_cast<const std::byte*>(weight.qdata) + group * group_bytes;
+            Tensor column(static_cast<std::uint16_t*>(input.data) + std::size_t(group) * shape.columns,
+                          DType::BF16, {shape.columns, 1});
+            Tensor target(static_cast<float*>(public_api ? public_out.data : baseline.data) +
+                              std::size_t(group) * shape.rows,
+                          DType::FP32, {shape.rows, 1});
+            if (public_api) { ops::projection_fp32(column, selected_weight, target, stream.value); }
+            else { ops::gguf::linear_dispatch(column, selected_weight, target, stream.value); }
+        }
+    };
+    const auto old_route = [&] {
+        if (groups != 1) { independent_route(false); }
+        else { ops::gguf::linear_dispatch(input, weight, baseline, stream.value); }
+    };
+    const auto public_route = [&] {
+        if (groups != 1) { independent_route(true); }
+        else { ops::projection_fp32(input, weight, public_out, stream.value); }
+    };
+    const auto reference = [&] {
+        if (groups == 1) {
+            return oracle::projection_oracle(format, encoded, shape.rows, shape.columns,
+                                               represented, shape.tokens);
+        }
+        std::vector<oracle::Dot> result;
+        for (int group = 0; group < groups; ++group) {
+            const auto dots = oracle::projection_oracle(
+                format, std::span(encoded).subspan(group * group_bytes, group_bytes),
+                shape.rows, shape.columns,
+                std::span(represented).subspan(std::size_t(group) * shape.columns, shape.columns), 1);
+            result.insert(result.end(), dots.begin(), dots.end());
+        }
+        return result;
+    };
     candidate();
     old_route();
     public_route();
     cuda_synchronize(stream.value);
     const bool underflow = shape.pattern == Pattern::Underflow || format == QType::GGUF_MXFP4;
-    auto expected = oracle::projection_oracle(format, encoded, shape.rows, shape.columns,
-                                               represented, shape.tokens);
+    auto expected = reference();
     const auto actual = read_output(device_fast, count);
     double worst = oracle::verify_fp64(actual, expected, shape.columns, underflow);
     const auto old_actual = read_output(device_baseline, count);
@@ -445,7 +520,7 @@ std::vector<float> run_case(QType format, Shape shape, const std::vector<std::by
     worst = std::max(worst, oracle::verify_fp64(public_actual, expected, shape.columns, underflow));
     oracle::verify_bits(actual, old_actual);
     oracle::verify_bits(actual, public_actual);
-    if (shape.tokens > 1) {
+    if (shape.tokens > 1 && groups == 1) {
         const std::vector<float> single_initial(shape.rows + 2 * kOutputGuard,
                                                 std::bit_cast<float>(kSentinel));
         auto device_single = to_device(single_initial);
@@ -469,8 +544,18 @@ std::vector<float> run_case(QType format, Shape shape, const std::vector<std::by
         Graph capture;
         cuda_check(cudaStreamBeginCapture(stream.value, cudaStreamCaptureModeThreadLocal), "begin capture");
         candidate();
-        public_route();
+        if (groups == 1) { public_route(); }
         cuda_check(cudaStreamEndCapture(stream.value, &capture.graph), "end capture");
+        if (groups != 1) {
+            std::size_t nodes = 0;
+            cuda_check(cudaGraphGetNodes(capture.graph, nullptr, &nodes), "count grouped graph nodes");
+            oracle::require(nodes == 1, "grouped candidate must capture exactly one kernel");
+            cudaGraphNode_t node = nullptr;
+            cuda_check(cudaGraphGetNodes(capture.graph, &node, &nodes), "get grouped graph node");
+            cudaGraphNodeType type;
+            cuda_check(cudaGraphNodeGetType(node, &type), "get grouped graph node type");
+            oracle::require(type == cudaGraphNodeTypeKernel, "grouped graph node must be a kernel");
+        }
         cuda_check(cudaGraphInstantiate(&capture.executable, capture.graph, nullptr, nullptr, 0),
                    "instantiate graph");
         for (int replay = 0; replay < 3; ++replay) {
@@ -480,10 +565,10 @@ std::vector<float> run_case(QType format, Shape shape, const std::vector<std::by
                 cuda_check(cudaMemcpyAsync(device_input.p, guarded_input.data(),
                                            guarded_input.size() * sizeof(std::uint16_t),
                                            cudaMemcpyHostToDevice, stream.value), "update graph input");
-                expected = oracle::projection_oracle(format, encoded, shape.rows, shape.columns,
-                                                      represented, shape.tokens);
+                expected = reference();
             }
             cuda_check(cudaGraphLaunch(capture.executable, stream.value), "replay graph");
+            if (groups != 1) { public_route(); }
             old_route();
             cuda_synchronize(stream.value);
             const auto replayed = read_output(device_fast, count);
@@ -496,11 +581,18 @@ std::vector<float> run_case(QType format, Shape shape, const std::vector<std::by
             oracle::verify_bits(replayed, replay_public);
         }
     }
-    if (shape.rows == 5 && shape.columns == 768) {
-        invalid_views(input, weight, fast, stream.value);
+    if ((shape.rows == 5 && shape.columns == 768) || groups != 1) {
+        invalid_views(input, weight, fast, stream.value, groups);
     }
-    if (measure) { benchmark(format, shape, old_route, candidate, stream.value); }
+    if (measure) {
+        if (groups != 1) { benchmark(format, shape, public_route, candidate, stream.value, groups); }
+        else { benchmark(format, shape, old_route, candidate, stream.value); }
+    }
     cuda_synchronize(stream.value);
+    if (groups != 1) {
+        oracle::verify_bits(read_output(device_fast, count), read_output(device_baseline, count));
+        oracle::verify_bits(read_output(device_fast, count), read_output(device_public, count));
+    }
     oracle::require(from_device<std::byte>(device_packed, packed.size()) == packed,
                     "original bytes or weight guards changed");
     oracle::require(from_device<std::uint16_t>(device_input, guarded_input.size()) == guarded_input,
@@ -508,9 +600,12 @@ std::vector<float> run_case(QType format, Shape shape, const std::vector<std::by
     oracle::require(encoded == original_copy, "host original bytes changed");
     std::cout << "{\"kind\":\"conformance\",\"source\":\"" << (original ? "originalbytes" : "synthetic")
               << "\",\"format\":\"" << name(format) << "\",\"N\":" << shape.rows
-              << ",\"K\":" << shape.columns << ",\"T\":" << shape.tokens
+              << ",\"K\":" << shape.columns << ",\"T\":" << (groups == 1 ? shape.tokens : 1);
+    if (groups != 1) { std::cout << ",\"grouped\":true,\"groups\":" << groups; }
+    std::cout
               << ",\"pattern\":" << int(shape.pattern) << ",\"graph\":" << shape.graph
-              << ",\"worst_fp64_bound_ratio\":" << worst << ",\"bitwise_baseline\":true}\n";
+              << ",\"worst_fp64_bound_ratio\":" << worst << ",\"bitwise_baseline\":true}";
+    std::cout << '\n';
     return actual;
 }
 
@@ -523,6 +618,17 @@ std::uint64_t number(std::string_view text) {
 }
 
 void host_checks(std::span<const QType> formats) {
+    Weight grouped_weight;
+    grouped_weight.qtype = QType::GGUF_Q5_K;
+    grouped_weight.layout = QuantLayout::GgufBlocks;
+    grouped_weight.n = 8192;
+    grouped_weight.k = 4096;
+    grouped_weight.payload = reinterpret_cast<void*>(std::uintptr_t(0x100000));
+    grouped_weight.qdata = grouped_weight.payload;
+    grouped_weight.payload_bytes = std::uint64_t(8192) * 16 * gguf_block_shape(QType::GGUF_Q5_K).bytes;
+    Tensor grouped_input(reinterpret_cast<void*>(std::uintptr_t(0x10000000)), DType::BF16, {4096, 8});
+    Tensor grouped_output(reinterpret_cast<void*>(std::uintptr_t(0x20000000)), DType::FP32, {1024, 8});
+    invalid_views(grouped_input, grouped_weight, grouped_output, nullptr, 8);
     for (unsigned sign_index = 0; sign_index < 128; ++sign_index) {
         const unsigned signs = sign_index | ((std::popcount(sign_index) & 1U) << 7);
         oracle::require(signs == ksigns_iq2xs[sign_index], "IQ sign parity table mismatch");
@@ -688,6 +794,7 @@ int main(int argc, char** argv) {
     try {
         bool measure = false;
         bool original = false;
+        int original_groups = 1;
         bool host_only = false;
         bool list_only = false;
         bool help      = false;
@@ -735,7 +842,7 @@ int main(int argc, char** argv) {
             } else if (option == "--dump") {
                 oracle::require(argument + 1 < argc, "--dump requires a path");
                 dump_path = argv[++argument];
-            } else if (option == "--original") {
+            } else if (option == "--original" || option == "--original-grouped") {
                 oracle::require(!original && argument + 6 < argc,
                                 "--original FORMAT FILE BYTE_OFFSET N K T");
                 original = true;
@@ -749,6 +856,13 @@ int main(int argc, char** argv) {
                 original_shape.rows = extent(argv[++argument]);
                 original_shape.columns = extent(argv[++argument]);
                 original_shape.tokens = extent(argv[++argument]);
+                if (option == "--original-grouped") {
+                    original_groups = original_shape.tokens;
+                    oracle::require(original_format == QType::GGUF_Q5_K &&
+                                        original_shape.rows == 1024 && original_shape.columns == 4096 &&
+                                        original_groups == 8,
+                                    "--original-grouped Q5_K FILE BYTE_OFFSET 1024 4096 8 required");
+                }
             } else {
                 throw std::invalid_argument("unknown option");
             }
@@ -761,6 +875,7 @@ int main(int argc, char** argv) {
                    "--host-only [--format FORMAT] checks independent wire/FP64 CPU oracles\n"
                    "--benchmark measures paired warm GPU launches after conformance\n"
                    "--original FORMAT FILE BYTE_OFFSET N K T checks bounded original bytes\n"
+                   "--original-grouped Q5_K FILE BYTE_OFFSET 1024 4096 8 checks entire output_a\n"
                    "--dump NEW_FILE writes selected FP32 results for cross-device comparison\n";
             return 0;
         }
@@ -808,6 +923,9 @@ int main(int argc, char** argv) {
             Tensor absent;
             oracle::require(!ops::detail::try_gguf_projection_fp32(absent, unsupported, absent, nullptr),
                             "unsupported format was not declined without tensor inspection");
+            oracle::require(!ops::detail::try_gguf_grouped_projection_fp32(
+                                absent, unsupported, absent, 8, nullptr),
+                            "unsupported grouped format inspected tensors");
         }
         if (cuda_unavailable()) {
             std::cout << "SKIP: CUDA device unavailable; candidate NOT qualified\n";
@@ -829,9 +947,12 @@ int main(int argc, char** argv) {
                                 std::filesystem::weakly_canonical(dump_path) !=
                                     std::filesystem::weakly_canonical(original_path),
                             "dump must not overwrite the original source");
+            auto stored_shape = original_shape;
+            stored_shape.rows *= original_groups;
+            if (original_groups != 1) { stored_shape.tokens = 1; }
             const auto encoded = read_original(original_path, original_offset, original_format,
-                                               original_shape);
-            retain(run_case(original_format, original_shape, encoded, true, measure));
+                                               stored_shape);
+            retain(run_case(original_format, original_shape, encoded, true, measure, original_groups));
         } else {
             for (const auto& [format, entry] : selected) {
                 const auto shape = entry.shape;

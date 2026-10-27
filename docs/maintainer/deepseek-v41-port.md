@@ -1625,6 +1625,12 @@ Original GGUF header-only inventory identifies dense query_a[1280,5120] and kv[5
 - Build retry passes all 24 CPU tests in 2.37 s; the first build caught a Tensor accessor typo, fixed before GPU execution. Native split K24/70 SM with --dense-fast, --expert-fast and --cpu-fast-blocks passes all six archived full-vocabulary records bitwise plus reset/irregular-chunk replay. External evidence: phase4-resident-20261027-051728, elapsed 660.140 s including initialization.
 - Initial source reads 125180510208 B; post-fill prefill/replay 807022592 B. No computed decode interval in this correctness run, so decode B/token remains NOT_MEASURED here. CPU expert compute is 2.296854 s over 1412 exact calls; this is not a decode-throughput measurement. Lock released.
 
+### 2026-10-27 05:33 — private grouped output_a candidate
+
+- The next measured attention target is eight independent Q5_K output_a projections per layer. A private grouped kernel preserves each row's exact lane association/RN non-FMA FP32 arithmetic while selecting the corresponding one of eight input columns in one launch. Only [8*1024,4096] Q5_K is accepted; full payload/overlap/bounds checks include every group. Public and Model dispatch remain unchanged.
+- Both devices pass original-byte FP64/public/baseline, all-group graph replay, guard/validation and immutable weight tests; 32768 output bytes are cross-GPU bit-identical. CPU suite 24/24 passes in 2.73 s. Warm medians for eight public launches versus one candidate: PRO 156.092499 -> 91.155502 us, 5080 114.880005 -> 61.585503 us (1.71x/1.87x). Evidence: phase4-dense-20261027-053155 / -053211.
+- This candidate is intentionally NOT wired into the current resident Engine run. Integration and a new full-vocabulary gate remain subsequent work; these microbenchmarks do not establish tok/s.
+
 
 
 
