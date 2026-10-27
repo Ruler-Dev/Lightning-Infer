@@ -641,7 +641,7 @@ struct SegmentExecution {
     ExpertBlock expert(std::uint32_t layer, std::uint32_t id) {
         if (residency) {
             const auto weights = residency->load(layer, id);
-            return ExpertBlock(weights[0], weights[1], weights[2], c.swiglu_limit);
+            return ExpertBlock(weights[0], weights[1], weights[2], c.swiglu_limit, options.fast_experts);
         }
         const auto stored = model.storage().expert(layer, id);
         std::array<Weight, 3> weights;
@@ -673,7 +673,7 @@ struct SegmentExecution {
             host_offset += part->bytes;
             device_offset = (device_offset + part->bytes + 255) / 256 * 256;
         }
-        return ExpertBlock(weights[0], weights[1], weights[2], c.swiglu_limit);
+        return ExpertBlock(weights[0], weights[1], weights[2], c.swiglu_limit, options.fast_experts);
     }
 
     bool execute_cpu_expert(std::uint32_t layer, std::uint32_t id, const Tensor& input,
@@ -740,7 +740,7 @@ struct SegmentExecution {
              activation = alloc(DType::BF16, c.moe_intermediate_size),
              result = alloc(DType::FP32, c.hidden_size), routed = alloc(DType::FP32, c.hidden_size);
         const ExpertBlock shared(model.weight(moe + "shared_gate"), model.weight(moe + "shared_up"),
-                                 model.weight(moe + "shared_down"), c.swiglu_limit);
+                                 model.weight(moe + "shared_down"), c.swiglu_limit, options.fast_experts);
         timed(counters.shared_expert_seconds,
               [&] { shared.execute(input, gate_up, activation, result, stream()); });
         device.synchronize();
@@ -840,7 +840,7 @@ struct SegmentExecution {
         auto activation = workspace.alloc(DType::BF16, {int(c.moe_intermediate_size), int(tile)});
         auto output     = workspace.alloc(DType::FP32, {int(c.hidden_size), int(tile)});
         const ExpertBlock shared(shared_weights[0], shared_weights[1], shared_weights[2],
-                                 c.swiglu_limit);
+                                 c.swiglu_limit, options.fast_experts);
         for (std::uint32_t begin = 0; begin < moe.columns; begin += tile) {
             const auto count = std::min(tile, moe.columns - begin);
             Tensor batch(static_cast<std::byte*>(moe.input.p) +
@@ -867,7 +867,7 @@ struct SegmentExecution {
             if (jobs.empty()) { continue; }
             const auto block = borrowed ? [&] {
                 const auto weights = borrowed->load(layer, id);
-                return ExpertBlock(weights[0], weights[1], weights[2], c.swiglu_limit);
+                return ExpertBlock(weights[0], weights[1], weights[2], c.swiglu_limit, options.fast_experts);
             }()
                                         : expert(layer, id);
             for (std::size_t begin = 0; begin < jobs.size(); begin += tile) {

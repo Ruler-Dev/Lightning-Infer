@@ -33,6 +33,7 @@ struct ProgramOptions {
     std::uint64_t prefill_scratch_bytes  = 0;
     std::uint64_t prefill_headroom_bytes = 1ULL << 30;
     bool profile                         = false;
+    bool fast_experts                    = false;
     bool layer_walk_prefill              = false;
     int prefill_moe_device               = -1;
     bool check_layer_finite              = true;

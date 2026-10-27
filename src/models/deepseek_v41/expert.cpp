@@ -2,6 +2,7 @@
 
 #include "infernix/ops/moe_gates.h"
 #include "infernix/ops/projection_fp32.h"
+#include "ops/gguf_decode_fast/projection.h"
 
 #include <cmath>
 #include <limits>
@@ -27,8 +28,8 @@ void stored(const Weight& weight) {
 
 } // namespace
 
-ExpertBlock::ExpertBlock(Weight gate, Weight up, Weight down, float limit)
-    : gate_(gate), up_(up), down_(down), limit_(limit) {
+ExpertBlock::ExpertBlock(Weight gate, Weight up, Weight down, float limit, bool fast_projection)
+    : gate_(gate), up_(up), down_(down), limit_(limit), fast_projection_(fast_projection) {
     stored(gate_);
     stored(up_);
     stored(down_);
@@ -46,17 +47,33 @@ void ExpertBlock::execute(const Tensor& input, Tensor& gate_up, Tensor& activati
     matrix(gate_up, DType::FP32, 2 * width, tokens);
     matrix(activation, DType::BF16, width, tokens);
     matrix(output, DType::FP32, hidden, tokens);
+    const auto project = [&](const Tensor& source, const Weight& weight, Tensor& target) {
+        const bool shape = (weight.n == 2304 && weight.k == 5120) ||
+                           (weight.n == 5120 && weight.k == 2304);
+        const bool format = weight.qtype == QType::GGUF_IQ1_M ||
+                            weight.qtype == QType::GGUF_IQ2_XXS ||
+                            weight.qtype == QType::GGUF_IQ2_XS ||
+                            weight.qtype == QType::GGUF_Q5_K;
+        const bool measured = source.ne[1] > 1 || weight.qtype == QType::GGUF_IQ1_M ||
+                              weight.qtype == QType::GGUF_IQ2_XS ||
+                              (weight.qtype == QType::GGUF_Q5_K && weight.n == 5120);
+        if (fast_projection_ && shape && format && measured && source.ne[1] <= 6 &&
+            ops::detail::try_gguf_projection_fp32(source, weight, target, stream)) {
+            return;
+        }
+        ops::projection_fp32(source, weight, target, stream);
+    };
     for (int token = 0; token < tokens; ++token) {
         Tensor row(static_cast<std::byte*>(input.data) + std::int64_t(token) * hidden * 2,
                    DType::BF16, {hidden, 1});
         auto* projected = static_cast<float*>(gate_up.data) + std::int64_t(token) * 2 * width;
         Tensor gate(projected, DType::FP32, {width, 1}),
             up(projected + width, DType::FP32, {width, 1});
-        ops::projection_fp32(row, gate_, gate, stream);
-        ops::projection_fp32(row, up_, up, stream);
+        project(row, gate_, gate);
+        project(row, up_, up);
     }
     ops::clamped_swiglu(gate_up, limit_, nullptr, 1, activation, stream);
-    ops::projection_fp32(activation, down_, output, stream);
+    project(activation, down_, output);
 }
 
 } // namespace infernix::models::deepseek_v41

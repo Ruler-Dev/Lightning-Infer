@@ -113,6 +113,7 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
     options.prefill_scratch_bytes  = unsigned_value("INFERNIX_DEEPSEEK_PREFILL_SCRATCH_BYTES", 0);
     options.layer_walk_prefill     = flag("INFERNIX_DEEPSEEK_LAYER_WALK_PREFILL", true);
     options.profile                = flag("INFERNIX_DEEPSEEK_PROFILE", false);
+    options.fast_experts           = flag("INFERNIX_DEEPSEEK_FAST_EXPERTS", false);
     if (const auto device = environment("INFERNIX_DEEPSEEK_PREFILL_MOE_DEVICE")) {
         int ordinal = -1;
         const auto result =

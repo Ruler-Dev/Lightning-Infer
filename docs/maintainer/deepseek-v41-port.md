@@ -1554,6 +1554,17 @@ Server/native/profile rebuild passes; all 23 selected CPU suites pass in 1.80 s
 (phase4-speed-hit-build-20261027.log). Synthetic report/checkpoint parser gate
 passes without CUDA. GPU correctness and throughput are still pending.
 
+## 2026-10-27: bounded resident retry and measured exact GEMV promotion
+
+- Initial K24/70-SM fill completed: 14,559 experts; 125,180,510,208 original-file bytes; 534.211 s. Automatic tiers retained the 16-GiB Host reserve. This is startup I/O, not decode throughput.
+- The first interrupted run exposed a measurement bug: native per-position spill included prompt scoring but the external guard treated it as decode. Native telemetry now labels prefill/decode explicitly; the guard still requires initialized residency, rejects missing phases, enforces the unchanged steady-decode limit and retains the physical-disk watchdog. A first-token-only test reports decode as unmeasured, never zero bytes/token. Completed logit records are flushed before spill telemetry.
+- GPU qualification used original GGUF gate/down bytes for IQ1_M, IQ2_XXS, IQ2_XS and shared Q5_K, T=1..6, on both GPUs: 96 original-byte cases plus 48 smoke cases passed independent FP64 bounds, public/baseline bitwise checks, graph replay, guards and column seams. All 49 output groups were cross-device bit-identical.
+- Warm reused-weight T=1 candidate/baseline ratios: IQ1_M 0.800..0.936; IQ2_XS 0.734..0.836; Q5_K down 0.920..0.927. IQ2_XXS T=1 and Q5_K gate are not promoted. T=2..6 measured ratios were 0.261..0.718 across the four actual formats and both devices. These microbenchmarks are not end-to-end speed claims.
+- Exact promotion is opt-in and DeepSeek-only: native test flag `--expert-fast`, Engine environment `INFERNIX_DEEPSEEK_FAST_EXPERTS=1`. Selection is restricted to the measured 2304x5120/5120x2304 shapes, formats and widths; all other cases retain public projection dispatch. Qwen dispatch remains unchanged. Expert gate/up still use single-column projections; multi-column reuse currently benefits the down projection only.
+- Optional native `--expert-state-checkpoint-per-step` requires `--expert-state-file` and initialized residency; checkpoints retain exact routing-frequency state before a resource stop. This is recovery, not cache-biased routing.
+- Evidence: external `phase4-fast-20261027-030834` through `phase4-fast-20261027-031155`; resident attempt `phase4-resident-20261027-025739`. Full six-record integrated parity and public-Engine decode profiling remain required after the integration build.
+
+
 
 
 

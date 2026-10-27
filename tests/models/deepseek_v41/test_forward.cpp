@@ -83,6 +83,7 @@ int main(int argc, char** argv) {
         std::vector<double> segment_upload_seconds;
         std::filesystem::path expert_state_path;
         bool expert_initialize           = false;
+        bool expert_checkpoint_per_step  = false;
         std::uint64_t initial_read_bytes = 0;
         const bool replay_enabled        = argc >= 5 && std::string_view(argv[4]) == "--replay";
         if (replay_enabled && audit_enabled) {
@@ -107,6 +108,7 @@ int main(int argc, char** argv) {
             }
             if (argument == "--expert-host-auto") { execution_options.experts.host_auto = true; }
             if (argument == "--expert-initialize") { expert_initialize = true; }
+            if (argument == "--expert-fast") { execution_options.fast_experts = true; }
             if (argument == "--expert-device-auto") {
                 execution_options.experts.device_auto = true;
             }
@@ -207,6 +209,9 @@ int main(int argc, char** argv) {
                     throw std::invalid_argument("empty expert state path");
                 }
             }
+            if (argument == "--expert-state-checkpoint-per-step") {
+                expert_checkpoint_per_step = true;
+            }
             if (argument.starts_with("--trace-file=")) {
                 if (replay_enabled || trace_output.is_open()) {
                     throw std::invalid_argument("one trace file without chunk replay is required");
@@ -225,6 +230,10 @@ int main(int argc, char** argv) {
                 trace_output.write(reinterpret_cast<const char*>(dimensions.data()),
                                    sizeof(dimensions));
             }
+        }
+        if (expert_checkpoint_per_step && (expert_state_path.empty() || !expert_initialize)) {
+            throw std::invalid_argument(
+                "per-step expert checkpoint requires --expert-state-file and --expert-initialize");
         }
         if ((!segment_upload_bytes.empty() && segment_upload_bytes.size() != devices.size()) ||
             (!segment_upload_seconds.empty() && segment_upload_seconds.size() != devices.size())) {
@@ -340,35 +349,46 @@ int main(int argc, char** argv) {
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
             std::fflush(stdout);
         }
+        const auto checkpoint_experts = [&] {
+            if (!expert_checkpoint_per_step) { return; }
+            const auto error = expert_state_io::save_expert_state(
+                expert_state_path, expert_identity, program.expert_state());
+            if (!error.empty()) { throw std::runtime_error(error); }
+        };
         const auto write_logits = [&](std::uint32_t position, const std::vector<float>& values) {
             emit(2, position, std::numeric_limits<std::uint32_t>::max(), values);
+            if (trace_output.is_open()) {
+                trace_output.flush();
+                if (!trace_output) { throw std::runtime_error("cannot flush native trace"); }
+            }
             if (logits_output.is_open()) {
                 const std::array<std::uint32_t, 2> header{
                     position, static_cast<std::uint32_t>(values.size())};
                 logits_output.write(reinterpret_cast<const char*>(header.data()), sizeof(header));
                 logits_output.write(reinterpret_cast<const char*>(values.data()),
                                     values.size() * sizeof(float));
+                logits_output.flush();
                 if (!logits_output) { throw std::runtime_error("cannot write logit output"); }
             }
         };
-        const auto forward = [&](std::int32_t token) {
+        const auto forward = [&](std::int32_t token, const char* phase) {
             const auto position     = program.position();
             const auto started      = std::chrono::steady_clock::now();
             const auto bytes_before = program.expert_read_bytes();
             auto result             = program.step(token);
+            const auto seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+            write_logits(position, result);
+            checkpoint_experts();
             if (expert_initialize) {
                 std::printf(
-                    "expert_step_spill position=%u bytes=%llu\n", position,
+                    "expert_step_spill position=%u phase=%s bytes=%llu\n", position, phase,
                     static_cast<unsigned long long>(program.expert_read_bytes() - bytes_before));
                 std::fflush(stdout);
             }
             if (execution_options.profile) {
-                std::printf(
-                    "forward_wall position=%u seconds=%.6f\n", position,
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - started)
-                        .count());
+                std::printf("forward_wall position=%u seconds=%.6f\n", position, seconds);
             }
-            write_logits(position, result);
             return result;
         };
         std::vector<float> logits;
@@ -377,6 +397,7 @@ int main(int argc, char** argv) {
         if (execution_options.layer_walk_prefill && !replay_enabled) {
             logits = program.prefill(prompt);
             write_logits(static_cast<std::uint32_t>(prompt.size() - 1), logits);
+            checkpoint_experts();
             std::puts("prompt_scoring=last_logits_only_layer_walk");
         } else {
             for (std::size_t index = 0; index < prompt.size(); ++index) {
@@ -391,7 +412,7 @@ int main(int argc, char** argv) {
                     std::printf("prompt_target position=%zu id=%d nll=%.9g probability=%.9g\n",
                                 index, prompt[index], loss, std::exp(-loss));
                 }
-                logits = forward(prompt[index]);
+                logits = forward(prompt[index], "prefill");
             }
             if (prompt.size() > 1) {
                 std::printf("prompt_perplexity=%.9g scored_tokens=%zu nll=%.9g\n",
@@ -430,7 +451,7 @@ int main(int argc, char** argv) {
             greedy_ids.push_back(order[0]);
             std::fflush(stdout);
             if (order[0] == 1 || index + 1 == generated) { break; }
-            logits = forward(order[0]);
+            logits = forward(order[0], "decode");
         }
         std::printf("greedy_ids=%s\n", artifact::Json(greedy_ids).dump().c_str());
         if (prefix_replay) {
@@ -442,9 +463,11 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("prefix restore readout differs");
             }
             const auto continuation = program.step(next_token);
+            checkpoint_experts();
             program.reset();
             program.restore_state(prefix_state);
             const auto repeated = program.step(next_token);
+            checkpoint_experts();
             if (continuation.size() != repeated.size() ||
                 std::memcmp(continuation.data(), repeated.data(), repeated.size() * 4) != 0) {
                 throw std::runtime_error("prefix restore continuation differs");
@@ -463,6 +486,7 @@ int main(int argc, char** argv) {
                 const auto chunk = std::min<std::size_t>(first % 3 + 1, prompt.size() - first);
                 repeated =
                     program.prefill(std::span<const std::int32_t>(prompt).subspan(first, chunk));
+                checkpoint_experts();
                 first += chunk;
             }
             if (std::memcmp(repeated.data(), prompt_logits.data(), repeated.size() * 4) != 0 ||
