@@ -39,6 +39,11 @@ namespace infernix::ops::detail {
  * acceptance bound is abs(error) <= sum(abs(w*x))*K*2^-24. Gradual-underflow probes
  * additionally allow (K+1)*2^-150, independently of baseline bitwise comparisons.
  * This is an unqualified candidate until both GPU conformance and measurements.
+ *
+ * With INFERNIX_DEEPSEEK_GEMV_V2 != 0 (see gemv_v2.h), T=1 problems of IQ2_XXS, IQ2_XS,
+ * IQ1_M, Q5_K and Q8_0 that GEMV v2 serves are launched there instead (bitwise identical
+ * results); everything else keeps the kernels of this file. The grouped output_a entry below
+ * routes its 8 groups to one v2 launch in that case.
  */
 [[nodiscard]] bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight,
                                            Tensor& output, cudaStream_t stream);

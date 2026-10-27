@@ -1,5 +1,107 @@
 # Original-GGUF FP32 projection candidate (phase 4)
 
+## GEMV v2 (WP4, October 27): bandwidth-oriented exact T=1 path
+
+Files: `src/ops/gguf_decode_fast/gemv_v2_kernel.cuh` (kernel + host planner),
+`gemv_v2.h/.cu` (Tensor/Weight API, validation, toggle), hook in `projection.cu`,
+test `test_gemv_v2.cpp` (`infernix_gguf_gemv_v2_test`, `..._host_test`).
+
+Toggle: `INFERNIX_DEEPSEEK_GEMV_V2` = `0` off (default, nothing changes), `1` on with the
+exact single-rounding decode ("fused"), `2` on with the plain decode (RN FMUL/FADD only, no
+FFMA anywhere in the kernel). `ops::detail::set_gguf_gemv_v2_mode()` overrides the
+environment (tests, ProgramOptions wiring). Formats: IQ2_XXS, IQ2_XS, IQ1_M, Q5_K, Q8_0;
+T=1 only; qdata 16-byte aligned and N*row_bytes a multiple of 16 (true for every DeepSeek
+matrix); K <= ~23000. Anything else returns false and the caller keeps its path.
+
+Exactness: each output equals `ops::projection_fp32` (canonical `linear_dispatch`) bit for
+bit: same decoded FP32 weight values, lane v of 64 accumulates columns v+64j of each block in
+block order with separate RN multiply and add, shfl tree 16..1 per half then half0+half1
+(the 8 lanes 8q..8q+7 of a row live in thread q; offsets 16 and 8 are shuffles to threads
+q+2 and q+1, offsets 4/2/1 are register adds). The fused decode replaces canonical *single*
+products RN(s*k) by FFMA(M+k, s, -M*s) with exactly representable operands (proof in the
+kernel header); products with x and accumulation are always FMUL + FADD. Results do not
+depend on the GPU, SM count or grouping (checked: two different SM budgets, both GPUs).
+
+API: `try_gguf_gemv_v2(x, w, out, stream[, mode])` and
+`try_gguf_gemv_v2_grouped(problems, stream[, mode])` (<= 16 problems with the same format
+and K, each with its own weight/input/output; one launch; each output bitwise the
+single-problem result). `try_gguf_projection_fp32` and `try_gguf_grouped_projection_fp32`
+route T=1 through v2 when the toggle is on.
+
+Run (GPU, PCI_BUS_ID order; `--originals` adds original GGUF bytes, ~25 MB read):
+
+    set CUDA_DEVICE_ORDER=PCI_BUS_ID
+    infernix_gguf_gemv_v2_test.exe --device 0 --originals
+    infernix_gguf_gemv_v2_test.exe --device 1 --originals
+    infernix_gguf_gemv_v2_test.exe --device 0 --benchmark   (rotating 512 MB pool: DRAM, not L2)
+
+Wiring the callers (not done here; WP3/lead):
+* `src/models/deepseek_v41/expert.cpp`, `ExpertBlock::execute`, T=1: replace the two
+  `project` calls by one grouped launch, then the down projection, independent of
+  `fast_projection_` and of the `measured` predicate (v2 is bitwise canonical):
+
+      if (tokens == 1 && ops::detail::gguf_gemv_v2_mode() != ops::detail::GemvV2Mode::Off) {
+          auto* projected = static_cast<float*>(gate_up.data);
+          Tensor gate(projected, DType::FP32, {width, 1}), up(projected + width, DType::FP32, {width, 1});
+          const ops::detail::GgufGemvProblem both[2] = {{&gate_, &input, &gate}, {&up_, &input, &up}};
+          if (!ops::detail::try_gguf_gemv_v2_grouped(both, stream)) {
+              project(input, gate_, gate);
+              project(input, up_, up);
+          }
+          ops::clamped_swiglu(gate_up, limit_, nullptr, 1, activation, stream);
+          if (!ops::detail::try_gguf_gemv_v2(activation, down_, output, stream)) {
+              project(activation, down_, output);
+          }
+          return;
+      }
+
+  This serves the routed experts (IQ1_M / IQ2_XXS / IQ2_XS) and the shared expert (Q5_K).
+* `src/models/deepseek_v41/program.cpp`, `SegmentExecution::project`: first line
+  `if (input.dtype == DType::BF16 && input.ne[1] == 1 && ops::detail::try_gguf_gemv_v2(input, weight, out, stream())) return;`
+  (covers query_a, kv (Q8_0), query_b, output_b and the Q5_K output head, independent of
+  `fast_dense`); output_a: call `try_gguf_grouped_projection_fp32` also when `fast_dense`
+  is off if the toggle is on (it routes the 8 groups to one v2 launch).
+* Larger wins need grouping across experts (P2): all GPU-resident routes of a layer as one
+  `try_gguf_gemv_v2_grouped` for gate+up (2 problems per expert, <= 8 experts) and one for
+  down (own inputs), when the routes share the format (true per layer in this model).
+  query_a and kv (both Q8_0, K=5120, same input) can also share one launch.
+
+Qualification, October 27 (build-windows, sm_120a, CUDA 13.3, CUDA_DEVICE_ORDER=PCI_BUS_ID):
+`--originals` on device 0 (RTX PRO 4000, 70 SMs) and device 1 (RTX 5080, 84 SMs): 104
+cases each, 0 mismatches; every case compares canonical `projection_fp32` against the
+previous fast kernel and v2 fused/plain, grouped/single/dispatch; synthetic (finite,
+edge, raw-random FP16 scales incl. Inf/NaN/-0, raw BF16 inputs, signed zeros,
+cancellation), all DeepSeek T=1 shapes, original bytes of 16 tensors (IQ1_M/IQ2_XXS/
+IQ2_XS experts L0/L10/L17/L23, shared Q5_K L0, query_a/kv/query_b/output_a/output_b L0).
+A scratch harness additionally ran 268 cases per GPU with a second CTA plan (13-SM budget).
+
+`--benchmark` (fused / canonical, us per launch, rotating 512 MB pool so weights come
+from DRAM, back-to-back launches incl. launch gaps):
+
+| case | PRO 4000 v2 | GB/s | canonical | 5080 v2 | GB/s | canonical |
+|---|---:|---:|---:|---:|---:|---:|
+| IQ2_XXS gate+up (2 x 2304x5120) | 24.3 | 250 | 94.7 | 16.3 | 374 | 75.5 |
+| IQ2_XXS down 5120x2304 | 16.9 | 180 | 47.7 | 12.1 | 251 | 34.0 |
+| IQ2_XXS 8 experts gate+up (16) | 132 | 368 | 761 | 72.0 | 676 | 610 |
+| IQ1_M gate+up | 24.8 | 208 | 96.6 | 17.3 | 298 | 76.3 |
+| IQ1_M 8 experts gate+up | 133 | 310 | 775 | 76.0 | 543 | 617 |
+| IQ2_XS gate+up | 24.8 | 275 | 94.7 | 16.3 | 418 | 78.1 |
+| IQ2_XS 8 experts gate+up | 135 | 405 | 763 | 75.4 | 724 | 622 |
+| Q5_K shared gate+up | 39.2 | 414 | 97.3 | 26.4 | 614 | 81.9 |
+| Q5_K shared down | 22.8 | 356 | 52.2 | 14.4 | 564 | 37.0 |
+| Q5_K query_b 32768x1280 | 58.4 | 494 | 162 | 39.6 | 729 | 113 |
+| Q5_K output_b 5120x8192 | 62.4 | 462 | 167 | 42.8 | 673 | 121 |
+| Q5_K output_a 8 groups | 50.7 | 455 | 185 | 32.8 | 703 | 151 |
+| Q5_K head 129280x5120 | 900 | 506 | 2381 | 614 | 742 | 1571 |
+| Q8_0 query_a 1280x5120 | 27.0 | 258 | 199 | 20.5 | 340 | 95.4 |
+| Q8_0 kv 512x5120 | 25.1 | 111 | 104 | 19.9 | 140 | 92.0 |
+
+The plain decode equals the fused one on Q5_K/Q8_0/IQ1_M and is ~15-25% slower on IQ2_XXS
+and IQ2_XS. Large launches reach 69-77% of DRAM peak for Q5_K and 55-75% for the IQ formats
+(PRO lower: its kernels are instruction-bound at 2.49 GHz). Single-matrix launches of 3-8
+MB stay at 20-40%: ~12-18 us per launch is latency/launch-bound (few rows per SM, 20
+sequential blocks per row), hence the value of grouping.
+
 ## October 27 sidecar: bounded qualification and exact column reuse
 
 This revision is source-only: no build, linked CPU gate, CUDA run or performance

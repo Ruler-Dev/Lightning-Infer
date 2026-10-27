@@ -1,4 +1,5 @@
 #include "ops/gguf_decode_fast/projection.h"
+#include "ops/gguf_decode_fast/gemv_v2.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -277,6 +278,23 @@ bool try_gguf_grouped_projection_fp32(const Tensor& input, const Weight& weight,
     require(disjoint(packed, range(input.data, std::uint64_t(4096) * 8 * 2)) &&
                 disjoint(packed, range(output.data, std::uint64_t(1024) * 8 * 4)),
             "entire grouped weight must be disjoint from activations and output");
+    if (gguf_gemv_v2_mode() != GemvV2Mode::Off) {
+        // GEMV v2: the 8 groups as 8 problems of one launch (bitwise the per-group results).
+        const std::size_t group_bytes = std::size_t(1024) * (4096 / block.elements) * block.bytes;
+        Weight parts[8];
+        Tensor inputs[8], outputs[8];
+        GgufGemvProblem problems[8];
+        for (int group = 0; group < 8; ++group) {
+            parts[group]       = group_weight;
+            parts[group].qdata = static_cast<const unsigned char*>(weight.qdata) + group * group_bytes;
+            inputs[group]  = Tensor(static_cast<std::uint16_t*>(input.data) + group * 4096,
+                                    DType::BF16, {4096, 1});
+            outputs[group] = Tensor(static_cast<float*>(output.data) + group * 1024, DType::FP32,
+                                    {1024, 1});
+            problems[group] = {&parts[group], &inputs[group], &outputs[group]};
+        }
+        if (try_gguf_gemv_v2_grouped(problems, stream)) { return true; }
+    }
     projection_kernel<QType::GGUF_Q5_K, block.elements, block.bytes, true>
         <<<8 * 1024 / kRowsPerCta, kRowsPerCta * kThreadsPerRow, 0, stream>>>(
             static_cast<const unsigned char*>(weight.qdata),
@@ -304,6 +322,12 @@ bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight, Tensor&
     default: return false;
     }
     validate(input, weight, output);
+    // GEMV v2 (INFERNIX_DEEPSEEK_GEMV_V2): bitwise-identical T=1 path for IQ2_XXS, IQ2_XS,
+    // IQ1_M, Q5_K and Q8_0; anything it does not serve keeps the kernels below.
+    if (input.ne[1] == 1 && gguf_gemv_v2_mode() != GemvV2Mode::Off &&
+        try_gguf_gemv_v2(input, weight, output, stream)) {
+        return true;
+    }
     const auto jobs = std::int64_t(weight.n) * input.ne[1];
     const auto grid = static_cast<unsigned>(std::min<std::int64_t>(
         (jobs + kRowsPerCta - 1) / kRowsPerCta, 65535));
