@@ -102,6 +102,47 @@ void admission_is_external() {
     require(recommendation.force_upload, "external denial must not mutate economic advice");
 }
 
+// Per-round promotion count (WP2): independent of bytes and seconds, reset by begin_round;
+// transfers charged without a promotion do not count; charge() records an overrun.
+void promotion_count_budget() {
+    ExpertPromotionBudget count_only(0, 0, 2);
+    require(count_only.admits(1ULL << 40), "count budget must not limit bytes");
+    count_only.complete(1ULL << 30, 5.0); // a streamed upload: no promotion charged
+    require(count_only.admits(1) && count_only.used_count() == 0, "transfers consumed the count");
+    count_only.complete(8, 0.001, 1);
+    count_only.charge(8, 0.001, 1);
+    require(!count_only.admits(1) && count_only.used_count() == 2, "count limit not enforced");
+    rejects([&] { count_only.complete(1, 0, 1); });
+    count_only.begin_round();
+    require(count_only.admits(1) && count_only.used_count() == 0, "round did not reset count");
+    rejects([&] { count_only.complete(1, 0, 2); });
+    ExpertPromotionBudget unlimited(0, 0);
+    for (int promotion = 0; promotion < 1000; ++promotion) { unlimited.charge(1 << 20, 0.0004, 1); }
+    require(unlimited.admits(1ULL << 40), "zero count limit must stay unlimited");
+    // Link-speed awareness: one time budget admits about seven times fewer promotions on a link
+    // that is seven times slower (PRO 4000 Gen3 x4 vs RTX 5080 Gen4 x16, measured 2.80 / 0.31 ms
+    // per 8.6 MB frame).
+    const auto admitted = [](double seconds_per_promotion) {
+        ExpertPromotionBudget budget(0, 0.003);
+        unsigned promotions = 0;
+        while (budget.admits(8663040) && promotions < 100) {
+            budget.charge(8663040, seconds_per_promotion, 1);
+            ++promotions;
+        }
+        return promotions;
+    };
+    require(admitted(0.0028) == 2 && admitted(0.00031) == 10,
+            "time budget did not scale with the link speed");
+    // charge() never wraps.
+    ExpertPromotionBudget huge(0, 0, 0);
+    huge.charge(std::numeric_limits<std::uint64_t>::max(), 0, 0);
+    huge.charge(std::numeric_limits<std::uint64_t>::max(), 0, 0);
+    ExpertPromotionBudget capped(1, 0, 0);
+    capped.charge(std::numeric_limits<std::uint64_t>::max(), 0, 0);
+    capped.charge(std::numeric_limits<std::uint64_t>::max(), 0, 0);
+    require(!capped.admits(0) || !capped.admits(1), "saturated byte charge was admitted");
+}
+
 void invalid_and_missing_costs() {
     const std::array invalid_values{-1.0, -std::numeric_limits<double>::infinity(),
                                     std::numeric_limits<double>::infinity(),
@@ -141,6 +182,7 @@ int main() {
         segment_and_expert_isolation();
         independent_cost_oracle();
         admission_is_external();
+        promotion_count_budget();
         invalid_and_missing_costs();
         large_costs_and_counts();
         std::puts("PASS expert reuse costs, observed segment inputs, opt-in and external budgets");

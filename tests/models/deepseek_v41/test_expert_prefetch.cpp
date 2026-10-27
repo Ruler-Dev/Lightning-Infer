@@ -1126,6 +1126,652 @@ void peer_exclusive_writeback_exchange() {
     }
 }
 
+void host_exchange_in_place() {
+    Reader reader;
+    reader.open();
+    const std::array<std::uint64_t, 4> sizes{8, 8, 16, 8};
+    std::array<std::byte, 24> memory{};
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch cache(sizes, buffers, reader.callback());
+    unsigned writes = 0;
+    require(cache.store(0, original_writer(0, 8, writes)) &&
+                cache.store(2, original_writer(2, 16, writes)), "in-place fixture fill");
+    const auto frame0 = cache.acquire_ready(0);
+    require(frame0.has_value(), "fixture lookup");
+    const auto* frame0_bytes = cache.bytes(*frame0).data();
+    cache.release(*frame0);
+    std::uint32_t calls = 0;
+    const auto writer_for = [&](std::uint32_t key) {
+        return [&, key](std::span<std::byte> target) {
+            ++calls;
+            require(target.data() == frame0_bytes, "exchange did not reuse the outgoing frame");
+            for (std::size_t offset = 0; offset < target.size(); ++offset) {
+                target[offset] = original(key, offset);
+            }
+        };
+    };
+    require(cache.exchange(0, 1, writer_for(1)) && calls == 1, "in-place exchange refused");
+    require(!cache.contains(0) && cache.contains(1) && cache.stats().used_bytes == 24,
+            "in-place exchange changed tier occupancy");
+    const auto moved = cache.acquire_ready(1);
+    require(moved && cache.bytes(*moved).data() == frame0_bytes, "incoming key not in old frame");
+    verify(cache, *moved);
+    // Refusals change nothing and never call the writer.
+    require(!cache.exchange(1, 3, writer_for(3)), "leased outgoing frame was exchanged");
+    cache.release(*moved);
+    require(!cache.exchange(0, 3, writer_for(3)), "absent outgoing key was exchanged");
+    require(!cache.exchange(1, 2, writer_for(2)), "present incoming key was exchanged");
+    require(!cache.exchange(2, 3, writer_for(3)), "frame sizes differ but exchange ran");
+    require(!cache.exchange(1, 1, writer_for(1)), "self exchange ran");
+    require(calls == 1 && cache.contains(1) && cache.contains(2), "refusal changed the tier");
+    rejects([&] { cache.exchange(1, 3, {}); });
+    rejects([&] { cache.exchange(1, 9, writer_for(3)); });
+    // A failing writer frees the frame; the caller restores the outgoing key into it.
+    rejects([&] {
+        cache.exchange(1, 3, [](std::span<std::byte> target) {
+            target.front() = std::byte{0xee};
+            throw std::runtime_error("synthetic writeback failure");
+        });
+    });
+    require(!cache.contains(1) && !cache.contains(3) && cache.stats().used_bytes == 16,
+            "failed exchange leaked its frame or published partial bytes");
+    require(cache.store(1, original_writer(1, 8, writes)), "rollback store found no frame");
+    const auto restored = cache.acquire_ready(1);
+    require(restored && cache.bytes(*restored).data() == frame0_bytes, "rollback frame changed");
+    verify(cache, *restored);
+    cache.release(*restored);
+    for (const auto& usage : cache.classes()) {
+        require(usage.loading == 0 && usage.readers == 0, "exchange leaked a lease");
+    }
+    require(reader.calls.empty() && cache.stats().source_loads == 0,
+            "in-place exchange read the source");
+}
+
+void settled_lookup_waits_for_pending() {
+    Reader reader;
+    const std::array<std::uint64_t, 2> sizes{8, 8};
+    std::array<std::byte, 16> memory{};
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch cache(sizes, buffers, reader.callback(), 2);
+    OpenOnExit cleanup{reader};
+    const std::array key{0U};
+    cache.prefetch(key);
+    reader.entered(1);
+    auto settled = std::async(std::launch::async, [&] { return cache.acquire_settled(0); });
+    require(settled.wait_for(50ms) == std::future_status::timeout,
+            "settled lookup did not wait for the pending read");
+    reader.open();
+    const auto lease = settled.get();
+    require(lease.has_value(), "settled lookup missed the completed read");
+    verify(cache, *lease);
+    cache.release(*lease);
+    require(!cache.acquire_settled(1) && reader.calls.size() == 1,
+            "settled miss reserved or read the source");
+}
+
+// Simulated VRAM + local RAM + peer RAM with byte payloads, driven by exchange_expert under
+// randomized routes over eight frame classes, full tiers, budgets, margins, protection,
+// moves, exchanges from both RAM sources, denials, rollbacks and injected copy failures.
+void transactional_exchange_simulation() {
+    using infernix::models::deepseek_v41::ExpertClassCache;
+    using infernix::models::deepseek_v41::ExpertExchangeIo;
+    using infernix::models::deepseek_v41::ExpertExchangePeers;
+    using infernix::models::deepseek_v41::ExpertExchangeRequest;
+    using infernix::models::deepseek_v41::ExpertExchangeResult;
+    using Outcome = ExpertExchangeResult::Outcome;
+    using Source  = ExpertExchangeResult::Source;
+    constexpr std::uint32_t keys = 40;
+    std::vector<std::uint64_t> sizes(keys);
+    for (std::uint32_t key = 0; key < keys; ++key) { sizes[key] = 8 * (1 + key % 8); }
+    std::uint32_t random_state = 0x2545f491U;
+    const auto random = [&] {
+        random_state = random_state * 1664525U + 1013904223U;
+        return random_state >> 8;
+    };
+    // Initial placement: a random permutation, 12 keys in VRAM, 18 local, 10 peer; every tier
+    // is sized to its keys exactly, so all three are full.
+    std::vector<std::uint32_t> order(keys);
+    for (std::uint32_t key = 0; key < keys; ++key) { order[key] = key; }
+    for (std::uint32_t index = keys - 1; index > 0; --index) {
+        std::swap(order[index], order[random() % (index + 1)]);
+    }
+    std::uint64_t gpu_bytes = 0, local_bytes = 0, peer_bytes = 0, total_bytes = 0;
+    for (std::uint32_t index = 0; index < keys; ++index) {
+        auto& tier = index < 12 ? gpu_bytes : index < 30 ? local_bytes : peer_bytes;
+        tier += sizes[order[index]];
+        total_bytes += sizes[order[index]];
+    }
+    std::vector<std::byte> gpu_memory(gpu_bytes), local_memory(local_bytes),
+        peer_memory(peer_bytes), staging(64);
+    const std::array gpu_regions{gpu_bytes};
+    const std::array local_regions{std::span<std::byte>(local_memory)};
+    const std::array peer_regions{std::span<std::byte>(peer_memory)};
+    Reader reader;
+    reader.open();
+    ExpertClassCache gpu(sizes, gpu_regions);
+    ExpertPrefetch local(sizes, local_regions, reader.callback());
+    ExpertPrefetch peer(sizes, peer_regions, reader.callback());
+    unsigned fills = 0;
+    for (std::uint32_t index = 0; index < keys; ++index) {
+        const auto key = order[index];
+        if (index < 12) {
+            const auto lease = gpu.reserve(key, {}, false);
+            require(lease.has_value(), "simulation VRAM fill");
+            for (std::uint64_t offset = 0; offset < lease->bytes; ++offset) {
+                gpu_memory[lease->offset + offset] = original(key, offset);
+            }
+            gpu.publish(*lease);
+            gpu.release(*lease);
+        } else {
+            auto& host = index < 30 ? local : peer;
+            require(host.store(key, original_writer(key, sizes[key], fills)), "simulation RAM fill");
+        }
+    }
+    enum class Fail { none, upload, write_back, commit, peer_victim_store };
+    Fail fail = Fail::none;
+    std::uint64_t uploads = 0, writebacks = 0, commits = 0, restores = 0;
+    std::optional<std::uint32_t> refused_victim;
+    ExpertExchangeIo io;
+    io.upload = [&](std::span<const std::byte> source,
+                    const std::optional<ExpertClassCache::Lease>& frame) {
+        if (fail == Fail::upload) { throw std::runtime_error("injected upload failure"); }
+        ++uploads;
+        auto* target = frame ? gpu_memory.data() + frame->offset : staging.data();
+        require(!frame || frame->bytes == source.size(), "upload frame size");
+        std::memcpy(target, source.data(), source.size());
+    };
+    io.write_back = [&](const ExpertClassCache::Lease& victim, std::span<std::byte> target) {
+        require(victim.bytes == target.size(), "writeback size");
+        if (fail == Fail::write_back) {
+            target.front() = std::byte{0xee};
+            throw std::runtime_error("injected writeback failure");
+        }
+        ++writebacks;
+        std::memcpy(target.data(), gpu_memory.data() + victim.offset, target.size());
+    };
+    io.commit = [&](const ExpertClassCache::Lease& frame) {
+        if (fail == Fail::commit) {
+            gpu_memory[frame.offset] = std::byte{0xee};
+            throw std::runtime_error("injected commit failure");
+        }
+        ++commits;
+        std::memcpy(gpu_memory.data() + frame.offset, staging.data(), frame.bytes);
+    };
+    io.restore = [&](std::span<std::byte> target) {
+        ++restores;
+        std::memcpy(target.data(), staging.data(), target.size());
+    };
+    ExpertExchangePeers peers;
+    peers.read = [&](std::uint32_t key, const std::function<void(std::span<const std::byte>)>& use) {
+        const auto lease = peer.acquire_settled(key);
+        if (!lease) { return false; }
+        try {
+            use(peer.bytes(*lease));
+        } catch (...) {
+            peer.release(*lease);
+            throw;
+        }
+        peer.release(*lease);
+        return true;
+    };
+    peers.retire = [&](std::uint32_t key) { (void)peer.discard_ready(key); };
+    peers.store  = [&](std::uint32_t key, const ExpertPrefetch::Writer& writer) {
+        if (refused_victim && *refused_victim == key) { return false; }
+        return peer.store(key, writer, {}, false);
+    };
+    std::vector<bool> unbacked(keys, false);
+    const auto check_bytes = [&](std::span<const std::byte> bytes, std::uint32_t key) {
+        for (std::size_t offset = 0; offset < bytes.size(); ++offset) {
+            require(bytes[offset] == original(key, offset), "simulated payload changed");
+        }
+    };
+    const auto invariants = [&] {
+        std::uint64_t resident = 0;
+        for (std::uint32_t key = 0; key < keys; ++key) {
+            unsigned copies = 0;
+            if (const auto lease = gpu.acquire(key)) {
+                ++copies;
+                check_bytes(std::span<const std::byte>(gpu_memory).subspan(lease->offset, lease->bytes),
+                            key);
+                gpu.release(*lease);
+            }
+            for (auto* host : {&local, &peer}) {
+                if (const auto lease = host->acquire_ready(key)) {
+                    ++copies;
+                    verify(*host, *lease);
+                    host->release(*lease);
+                }
+            }
+            require(copies == (unbacked[key] ? 0U : 1U), "a key is duplicated or lost");
+            resident += copies * sizes[key];
+        }
+        require(resident == gpu.used_bytes() + local.stats().used_bytes + peer.stats().used_bytes,
+                "tier byte accounting");
+        for (const auto& usage : gpu.classes()) {
+            require(usage.loading == 0 && usage.readers == 0, "VRAM lease leaked");
+        }
+        for (auto* host : {&local, &peer}) {
+            for (const auto& usage : host->classes()) {
+                require(usage.loading == 0 && usage.readers == 0, "RAM lease leaked");
+            }
+        }
+    };
+    invariants();
+    std::uint64_t hits = 0, moves = 0, swaps_local = 0, swaps_peer = 0, streams = 0, denials = 0,
+                  rollbacks = 0, injected = 0, heals = 0, unavailable = 0, commit_failures = 0;
+    for (int round = 0; round < 30000; ++round) {
+        const auto key = static_cast<std::uint32_t>(random() % keys);
+        std::vector<std::uint32_t> group{key};
+        while (group.size() < 1 + random() % 4) {
+            const auto other = static_cast<std::uint32_t>(random() % keys);
+            if (std::find(group.begin(), group.end(), other) == group.end()) { group.push_back(other); }
+        }
+        const auto touches = 1 + random() % 3;
+        for (std::uint32_t count = 0; count < touches; ++count) {
+            gpu.touch(group);
+            local.touch(group);
+            peer.touch(group);
+        }
+        if (const auto hit = gpu.acquire(key)) {
+            gpu.release(*hit);
+            ++hits;
+            continue;
+        }
+        std::vector<std::uint32_t> protect;
+        for (std::size_t index = 1; index < group.size(); ++index) {
+            if (random() % 2) { protect.push_back(group[index]); }
+        }
+        ExpertExchangeRequest request;
+        request.key     = key;
+        request.protect = protect;
+        request.promote = random() % 5 != 0;
+        request.margin  = random() % 4 == 0 ? 3.0 : 1.0;
+        const auto roll = random() % 64;
+        fail = roll == 0 ? Fail::upload : roll == 1 ? Fail::write_back
+             : roll == 2 ? Fail::commit : roll == 3 ? Fail::peer_victim_store : Fail::none;
+        const auto local_before = local.stats().used_bytes, peer_before = peer.stats().used_bytes;
+        const bool was_local = local.contains(key), was_peer = peer.contains(key);
+        const auto before = std::array{uploads, writebacks, commits, restores};
+        if (fail == Fail::peer_victim_store) {
+            const auto planned = gpu.plan_victim(key, protect, request.margin);
+            if (planned) { refused_victim = planned->key; }
+        }
+        ExpertExchangeResult result;
+        bool threw = false;
+        try {
+            result = exchange_expert(gpu, local, peers, request, io);
+        } catch (const std::runtime_error&) { threw = true; }
+        const auto injected_failure = fail;
+        fail           = Fail::none;
+        refused_victim.reset();
+        if (threw) {
+            require(injected_failure == Fail::upload || injected_failure == Fail::write_back ||
+                        injected_failure == Fail::commit,
+                    "exchange failed without an injected failure");
+            ++injected;
+            if (injected_failure == Fail::commit) { commit_failures += writebacks - before[1]; }
+            const auto in_vram = gpu.acquire(key);
+            if (in_vram) { gpu.release(*in_vram); }
+            if (!in_vram && !local.contains(key) && !peer.contains(key)) {
+                require(injected_failure == Fail::commit, "a key was lost outside a commit failure");
+                unbacked[key] = true;
+            }
+            if (injected_failure == Fail::upload) {
+                require(local.contains(key) == was_local && peer.contains(key) == was_peer &&
+                            local.stats().used_bytes == local_before &&
+                            peer.stats().used_bytes == peer_before,
+                        "a failed upload changed a RAM tier");
+            }
+            invariants();
+            continue;
+        }
+        const auto delta = [&](std::size_t index) {
+            return std::array{uploads, writebacks, commits, restores}[index] - before[index];
+        };
+        switch (result.outcome) {
+        case Outcome::unavailable: {
+            require(unbacked[key] && delta(0) == 0 && delta(1) == 0 && !result.frame,
+                    "unavailable outcome for a backed key");
+            ++unavailable;
+            // The residency reads the original bytes for an unbacked key; heal it here.
+            unbacked[key] = false;
+            ++heals;
+            if (gpu.fits_free(key)) {
+                const auto lease = gpu.reserve(key, {}, false);
+                for (std::uint64_t offset = 0; offset < lease->bytes; ++offset) {
+                    gpu_memory[lease->offset + offset] = original(key, offset);
+                }
+                gpu.publish(*lease);
+                gpu.release(*lease);
+            } else if (!local.store(key, original_writer(key, sizes[key], fills), {}, false) &&
+                       !peer.store(key, original_writer(key, sizes[key], fills), {}, false)) {
+                unbacked[key] = true;
+            }
+            break;
+        }
+        case Outcome::streamed:
+            require(delta(0) == 1 && delta(1) == 0 && delta(2) == 0 && !result.frame,
+                    "a streamed miss copied more than its upload");
+            check_bytes(std::span<const std::byte>(staging).first(sizes[key]), key);
+            if (result.rolled_back) {
+                require(delta(3) == 1 && was_peer && !result.victim, "rollback accounting");
+                ++rollbacks;
+            } else {
+                require(delta(3) == 0 && local.contains(key) == was_local &&
+                            peer.contains(key) == was_peer &&
+                            local.stats().used_bytes == local_before &&
+                            peer.stats().used_bytes == peer_before,
+                        "a denied or unbudgeted promotion changed a RAM tier");
+            }
+            if (result.denied) {
+                require(request.promote && !gpu.fits_free(key), "denial with a free frame");
+                ++denials;
+            }
+            ++streams;
+            break;
+        case Outcome::moved:
+            require(request.promote && delta(0) == 1 && delta(1) == 0 && delta(2) == 0 &&
+                        result.frame && !result.victim,
+                    "move accounting");
+            ++moves;
+            break;
+        case Outcome::exchanged:
+            require(request.promote && delta(0) == 1 && delta(1) == 1 && delta(2) == 1 &&
+                        delta(3) == 0 && result.frame && result.victim &&
+                        sizes[*result.victim] == sizes[key] &&
+                        std::find(protect.begin(), protect.end(), *result.victim) == protect.end(),
+                    "exchange accounting");
+            require((local.contains(*result.victim) ? 1 : 0) + (peer.contains(*result.victim) ? 1 : 0) ==
+                        1,
+                    "victim not written back exactly once");
+            ++(result.source == Source::local ? swaps_local : swaps_peer);
+            break;
+        }
+        if (result.frame) {
+            check_bytes(std::span<const std::byte>(gpu_memory).subspan(result.frame->offset,
+                                                                       result.frame->bytes),
+                        key);
+            gpu.release(*result.frame);
+        }
+        invariants();
+    }
+    std::printf("transactional_exchange hits=%llu moves=%llu swaps_local=%llu swaps_peer=%llu "
+                "streams=%llu denials=%llu rollbacks=%llu injected=%llu heals=%llu\n",
+                static_cast<unsigned long long>(hits), static_cast<unsigned long long>(moves),
+                static_cast<unsigned long long>(swaps_local),
+                static_cast<unsigned long long>(swaps_peer),
+                static_cast<unsigned long long>(streams), static_cast<unsigned long long>(denials),
+                static_cast<unsigned long long>(rollbacks),
+                static_cast<unsigned long long>(injected), static_cast<unsigned long long>(heals));
+    require(moves && swaps_local > 100 && swaps_peer > 20 && denials > 100 && rollbacks &&
+                injected > 50 && commit_failures &&
+                writebacks == swaps_local + swaps_peer + commit_failures,
+            "simulation did not exercise every exchange path");
+    require(reader.calls.empty() && local.stats().source_loads == 0 &&
+                peer.stats().source_loads == 0,
+            "transactional exchange read the source");
+    (void)total_bytes;
+    (void)unavailable;
+}
+
+// Background moves on a simulated asynchronous copy engine whose copies execute only when a
+// later poll observes completion (so a source changed in flight would corrupt the published
+// bytes), interleaved with demand exchanges, CPU readers on RAM frames, GPU readers on VRAM
+// frames, aborts, finishes and pageable frames that must never move asynchronously.
+void background_mover_simulation() {
+    using infernix::models::deepseek_v41::ExpertBackgroundIo;
+    using infernix::models::deepseek_v41::ExpertBackgroundMover;
+    using infernix::models::deepseek_v41::ExpertClassCache;
+    using infernix::models::deepseek_v41::ExpertExchangeIo;
+    using infernix::models::deepseek_v41::ExpertExchangePeers;
+    using infernix::models::deepseek_v41::ExpertExchangeRequest;
+    using infernix::models::deepseek_v41::ExpertExchangeResult;
+    constexpr std::uint32_t keys = 40;
+    std::vector<std::uint64_t> sizes(keys);
+    for (std::uint32_t key = 0; key < keys; ++key) { sizes[key] = 8 * (1 + key % 8); }
+    std::uint32_t random_state = 0x9e3779b9U;
+    const auto random = [&] {
+        random_state = random_state * 1664525U + 1013904223U;
+        return random_state >> 8;
+    };
+    std::vector<std::uint32_t> order(keys);
+    for (std::uint32_t key = 0; key < keys; ++key) { order[key] = key; }
+    for (std::uint32_t index = keys - 1; index > 0; --index) {
+        std::swap(order[index], order[random() % (index + 1)]);
+    }
+    // VRAM holds 12 keys exactly; RAM region 0 (pinned) holds 20 keys plus 128 bytes of slack,
+    // region 1 (pageable: never moved asynchronously) holds the last 8 keys exactly.
+    std::uint64_t gpu_bytes = 0, pinned_bytes = 128, pageable_bytes = 0;
+    for (std::uint32_t index = 0; index < keys; ++index) {
+        (index < 12 ? gpu_bytes : index < 32 ? pinned_bytes : pageable_bytes) += sizes[order[index]];
+    }
+    std::vector<std::byte> gpu_memory(gpu_bytes), pinned(pinned_bytes), pageable(pageable_bytes),
+        staging(64);
+    const std::array gpu_regions{gpu_bytes};
+    Reader reader;
+    reader.open();
+    ExpertClassCache gpu(sizes, gpu_regions);
+    // RAM region 0 is the pageable block, region 1 the pinned one.
+    const std::array both{std::span<std::byte>(pageable), std::span<std::byte>(pinned)};
+    ExpertPrefetch ram(sizes, both, reader.callback());
+    unsigned fills = 0;
+    for (std::uint32_t index = 0; index < keys; ++index) {
+        const auto key = order[index];
+        if (index < 12) {
+            const auto lease = gpu.reserve(key, {}, false);
+            require(lease.has_value(), "mover VRAM fill");
+            for (std::uint64_t offset = 0; offset < lease->bytes; ++offset) {
+                gpu_memory[lease->offset + offset] = original(key, offset);
+            }
+            gpu.publish(*lease);
+            gpu.release(*lease);
+        }
+    }
+    // Pageable keys first, largest first: best fit then keeps choosing the exactly sized (and
+    // smaller) region 0 until it is full, before region 1 receives anything.
+    std::vector<std::uint32_t> pageable_fill(order.begin() + 32, order.end());
+    std::sort(pageable_fill.begin(), pageable_fill.end(),
+              [&](auto left, auto right) { return sizes[left] > sizes[right]; });
+    for (const auto key : pageable_fill) {
+        require(ram.store(key, original_writer(key, sizes[key], fills)), "mover pageable fill");
+    }
+    for (std::uint32_t index = 12; index < 32; ++index) {
+        require(ram.store(order[index], original_writer(order[index], sizes[order[index]], fills)),
+                "mover pinned fill");
+    }
+    std::uint64_t pageable_resident = 0;
+    for (std::uint32_t key = 0; key < keys; ++key) {
+        if (const auto lease = ram.lease_ready(key)) {
+            pageable_resident += lease->region == 0 ? lease->bytes : 0;
+            ram.release(*lease);
+        }
+    }
+    require(pageable_resident == pageable_bytes, "fixture did not fill the pageable block exactly");
+    struct Pending {
+        bool up;
+        ExpertClassCache::Lease vram;
+        std::span<std::byte> host;
+        std::uint64_t offset, bytes;
+    };
+    std::vector<Pending> pending;
+    std::uint32_t ticks = 0, latency = 2, fences = 0;
+    std::uint64_t pageable_moves = 0;
+    const auto execute = [&] {
+        for (const auto& copy : pending) {
+            auto* device = gpu_memory.data() + copy.vram.offset + copy.offset;
+            auto* host   = copy.host.data() + copy.offset;
+            if (copy.up) {
+                std::memcpy(device, host, copy.bytes);
+            } else {
+                std::memcpy(host, device, copy.bytes);
+            }
+        }
+        pending.clear();
+        ticks = 0;
+    };
+    ExpertBackgroundIo io;
+    io.copy = [&](bool up, const ExpertClassCache::Lease& vram, std::span<std::byte> host,
+                  std::uint64_t offset, std::uint64_t bytes) {
+        require(offset + bytes <= vram.bytes && host.size() == vram.bytes, "mover copy bounds");
+        if (host.data() >= pageable.data() && host.data() < pageable.data() + pageable.size()) {
+            ++pageable_moves;
+        }
+        pending.push_back({up, vram, host, offset, bytes});
+    };
+    io.done = [&] {
+        if (pending.empty()) { return true; }
+        if (++ticks < latency) { return false; }
+        execute();
+        return true;
+    };
+    io.wait      = [&] { execute(); };
+    io.fence     = [&] { ++fences; };
+    io.async_ram = [&](const ExpertClassCache::Lease& lease) { return lease.region == 1; };
+    ExpertBackgroundMover::Options options;
+    options.chunk_bytes = 16;
+    options.margin      = 1;
+    options.min_count   = 1;
+    ExpertBackgroundMover mover(gpu, ram, options, io);
+    ExpertExchangeIo demand;
+    demand.upload = [&](std::span<const std::byte> source,
+                        const std::optional<ExpertClassCache::Lease>& frame) {
+        std::memcpy(frame ? gpu_memory.data() + frame->offset : staging.data(), source.data(),
+                    source.size());
+    };
+    demand.write_back = [&](const ExpertClassCache::Lease& victim, std::span<std::byte> target) {
+        std::memcpy(target.data(), gpu_memory.data() + victim.offset, target.size());
+    };
+    demand.commit = [&](const ExpertClassCache::Lease& frame) {
+        std::memcpy(gpu_memory.data() + frame.offset, staging.data(), frame.bytes);
+    };
+    demand.restore = [&](std::span<std::byte> target) {
+        std::memcpy(target.data(), staging.data(), target.size());
+    };
+    const ExpertExchangePeers no_peers;
+    const auto check_bytes = [&](std::span<const std::byte> bytes, std::uint32_t key) {
+        for (std::size_t offset = 0; offset < bytes.size(); ++offset) {
+            require(bytes[offset] == original(key, offset), "background move changed bytes");
+        }
+    };
+    const auto invariants = [&] {
+        std::uint64_t vram_loading = 0, ram_loading = 0;
+        for (std::uint32_t key = 0; key < keys; ++key) {
+            unsigned copies = 0;
+            if (const auto lease = gpu.acquire(key)) {
+                ++copies;
+                check_bytes(std::span<const std::byte>(gpu_memory).subspan(lease->offset, lease->bytes),
+                            key);
+                gpu.release(*lease);
+            }
+            if (const auto lease = ram.lease_ready(key)) {
+                ++copies;
+                verify(ram, *lease);
+                ram.release(*lease);
+            }
+            require(copies == 1, "background move duplicated or lost a key");
+        }
+        for (const auto& usage : gpu.classes()) { vram_loading += usage.loading; }
+        for (const auto& usage : ram.classes()) { ram_loading += usage.loading; }
+        require(vram_loading + ram_loading == (mover.busy() ? 1U : 0U),
+                "a loading frame exists outside the move in flight");
+    };
+    invariants();
+    std::uint64_t demand_exchanges = 0, demand_moves = 0, cpu_holds = 0, gpu_holds = 0,
+                  finishes = 0, aborts = 0;
+    for (int round = 0; round < 40000; ++round) {
+        if (round % 50 == 0) { mover.begin_round(); }
+        latency = 1 + random() % 4;
+        const auto key = static_cast<std::uint32_t>(random() % keys);
+        std::vector<std::uint32_t> group{key};
+        while (group.size() < 1 + random() % 4) {
+            const auto other = static_cast<std::uint32_t>(random() % keys);
+            if (std::find(group.begin(), group.end(), other) == group.end()) { group.push_back(other); }
+        }
+        gpu.touch(group);
+        ram.touch(group);
+        std::optional<ExpertClassCache::Lease> gpu_reader;
+        std::optional<ExpertPrefetch::Lease> cpu_reader;
+        if (const auto hit = gpu.acquire(key)) {
+            if (random() % 2) {
+                gpu_reader = hit; // an enqueued kernel still reads it during the step
+                ++gpu_holds;
+            } else {
+                gpu.release(*hit);
+            }
+        } else if (random() % 2) {
+            cpu_reader = ram.lease_ready(key); // the CPU computes it during the step
+            if (cpu_reader) { ++cpu_holds; }
+            mover.note(key);
+        } else {
+            ExpertExchangeRequest request;
+            request.key          = key;
+            request.protect      = std::span<const std::uint32_t>(group).subspan(1);
+            request.promote      = random() % 3 != 0;
+            request.allow_victim = random() % 2 == 0;
+            const auto result    = exchange_expert(gpu, ram, no_peers, request, demand);
+            if (result.frame) {
+                gpu.release(*result.frame);
+                ++(result.outcome == ExpertExchangeResult::Outcome::moved ? demand_moves
+                                                                          : demand_exchanges);
+            } else {
+                mover.note(key);
+            }
+        }
+        const std::uint64_t allowances[] = {0, 8, 16, 48, 1U << 20};
+        mover.step(allowances[random() % 5], group);
+        invariants();
+        if (cpu_reader) { ram.release(*cpu_reader); }
+        if (gpu_reader) { gpu.release(*gpu_reader); }
+        switch (random() % 200) {
+        case 0:
+            mover.finish();
+            ++finishes;
+            break;
+        case 1: aborts += mover.abort(static_cast<std::uint32_t>(random() % keys)); break;
+        case 2:
+            mover.abort_all();
+            ++aborts;
+            break;
+        default: break;
+        }
+        invariants();
+    }
+    mover.finish();
+    invariants();
+    const auto stats = mover.stats();
+    std::printf("background_mover started_up=%llu started_down=%llu dropped=%llu noted=%llu "
+                "vram_free=%llu ram_free=%llu\n",
+                static_cast<unsigned long long>(stats.started_up),
+                static_cast<unsigned long long>(stats.started_down),
+                static_cast<unsigned long long>(stats.dropped),
+                static_cast<unsigned long long>(stats.noted),
+                static_cast<unsigned long long>(gpu.capacity_bytes() - gpu.used_bytes()),
+                static_cast<unsigned long long>(ram.stats().capacity_bytes - ram.stats().used_bytes));
+    std::printf("background_mover up=%llu down=%llu deferred=%llu aborted=%llu chunks=%llu "
+                "demand_exchanges=%llu demand_moves=%llu cpu_holds=%llu gpu_holds=%llu\n",
+                static_cast<unsigned long long>(stats.committed_up),
+                static_cast<unsigned long long>(stats.committed_down),
+                static_cast<unsigned long long>(stats.deferred_commits),
+                static_cast<unsigned long long>(stats.aborted),
+                static_cast<unsigned long long>(stats.chunks),
+                static_cast<unsigned long long>(demand_exchanges),
+                static_cast<unsigned long long>(demand_moves),
+                static_cast<unsigned long long>(cpu_holds),
+                static_cast<unsigned long long>(gpu_holds));
+    require(stats.committed_up > 100 && stats.committed_down > 100 && stats.deferred_commits &&
+                stats.aborted && demand_exchanges && demand_moves && fences && finishes,
+            "background simulation did not exercise every path");
+    require(pageable_moves == 0, "a pageable RAM frame was copied asynchronously");
+    require(reader.calls.empty() && ram.stats().source_loads == 0,
+            "background moves read the source");
+    // Validation.
+    rejects([&] { ExpertBackgroundMover invalid(gpu, ram, options, ExpertBackgroundIo{}); });
+    auto zero_chunk        = options;
+    zero_chunk.chunk_bytes = 0;
+    rejects([&] { ExpertBackgroundMover invalid(gpu, ram, zero_chunk, io); });
+    rejects([&] { mover.note(keys); });
+}
+
 void multiple_borrowed_regions() {
     Reader reader;
     reader.open();
@@ -1184,7 +1830,11 @@ int main() {
         ready_lookup_loading();
         peer_exclusive_writeback_exchange();
         multiple_borrowed_regions();
-        std::puts("expert_prefetch=PASS groups=24 CUDA=none payload_IO=none");
+        host_exchange_in_place();
+        settled_lookup_waits_for_pending();
+        transactional_exchange_simulation();
+        background_mover_simulation();
+        std::puts("expert_prefetch=PASS groups=28 CUDA=none payload_IO=none");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "expert_prefetch=FAIL %s\n", error.what());

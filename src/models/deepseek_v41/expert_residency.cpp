@@ -9,11 +9,15 @@
 #include "models/deepseek_v41/promotion_budget.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 
 namespace infernix::models::deepseek_v41 {
@@ -30,6 +34,74 @@ std::array<std::uint64_t, 4> offsets(const StoredExpert& record) {
     return {0, align(record.gate.bytes), align(record.gate.bytes) + align(record.up.bytes),
             align(record.gate.bytes) + align(record.up.bytes) + align(record.down.bytes)};
 }
+
+// The prompt-phase flag shared by the residencies over one GGUF storage (one Program's segments).
+std::shared_ptr<std::atomic<bool>> shared_prompt_flag(const GgufStorage* storage) {
+    static std::mutex mutex;
+    static std::map<const GgufStorage*, std::weak_ptr<std::atomic<bool>>> flags;
+    std::lock_guard lock(mutex);
+    auto& slot = flags[storage];
+    auto flag  = slot.lock();
+    if (!flag) {
+        flag = std::make_shared<std::atomic<bool>>(false);
+        slot = flag;
+    }
+    return flag;
+}
+
+// The copy stream and events of background promotions; destroyed (after its copies completed)
+// before the VRAM and RAM frames it copies between.
+struct BackgroundEngine {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t done = nullptr, compute = nullptr;
+    bool pending = false;
+
+    BackgroundEngine() {
+        int least = 0, greatest = 0;
+        CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+        try {
+            CUDA_CHECK(cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, least));
+            CUDA_CHECK(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&compute, cudaEventDisableTiming));
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+
+    ~BackgroundEngine() { release(); }
+
+    BackgroundEngine(const BackgroundEngine&)            = delete;
+    BackgroundEngine& operator=(const BackgroundEngine&) = delete;
+
+    void release() noexcept {
+        if (stream) { (void)cudaStreamSynchronize(stream); }
+        if (done) { (void)cudaEventDestroy(done); }
+        if (compute) { (void)cudaEventDestroy(compute); }
+        if (stream) { (void)cudaStreamDestroy(stream); }
+        stream  = nullptr;
+        done    = nullptr;
+        compute = nullptr;
+    }
+
+    bool finished() {
+        if (!pending) { return true; }
+        const auto status = cudaEventQuery(done);
+        if (status == cudaErrorNotReady) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        CUDA_CHECK(status);
+        pending = false;
+        return true;
+    }
+
+    void wait() {
+        if (!pending) { return; }
+        CUDA_CHECK(cudaEventSynchronize(done));
+        pending = false;
+    }
+};
 } // namespace
 
 struct ExpertResidency::Impl {
@@ -50,19 +122,136 @@ struct ExpertResidency::Impl {
     std::unique_ptr<ExpertPrefetch> host_cache;
     ExpertResidency::HostReader host_reader;
     ExpertResidency::PeerServices peers;
+    // freeze_prompt: one flag shared by every residency over the same GGUF storage (the segments
+    // of one Program), set by cancel_prefetch()/set_prompt_phase(true) of any of them and cleared
+    // by begin_round() of any of them. A layer-walk prefill runs the first segment's MoE on the
+    // worker's residency before the worker prepares its own prompt, so a per-residency flag would
+    // leave the worker unfrozen exactly where it would move the first segment's experts.
+    std::shared_ptr<std::atomic<bool>> prompt_flag;
+
+    bool prompt_phase() const noexcept { return options.freeze_prompt && prompt_flag->load(); }
+    // The keys of the latest touch() (one layer's routed group in decode), kept out of victim
+    // plans so a promotion never evicts an expert that a later route of the same layer reads.
+    std::vector<std::uint32_t> routed_group;
+    // Host memcpy of expert bytes; atomic because the prefetch worker's reader also copies.
+    std::atomic<std::uint64_t> host_copy_bytes{0}, host_copy_count{0}, host_copy_nanoseconds{0};
+
+    void count_host_copy(std::uint64_t bytes, double seconds) noexcept {
+        host_copy_bytes += bytes;
+        ++host_copy_count;
+        host_copy_nanoseconds += static_cast<std::uint64_t>(std::max(0.0, seconds) * 1e9);
+    }
+    // Background promotions (declared last: destroyed first, after their copies completed).
+    std::unique_ptr<BackgroundEngine> engine;
+    std::unique_ptr<ExpertBackgroundMover> mover;
+    double cpu_seconds_estimate = 0; // CPU expert runs measured by on_host
+    double link_estimate        = 0; // bytes per second of synchronous expert uploads
+
+    void observe_link(std::uint64_t bytes, double seconds) noexcept {
+        if (bytes < (1ULL << 20) || !(seconds > 0)) { return; }
+        const double rate = static_cast<double>(bytes) / seconds;
+        link_estimate     = link_estimate > 0 ? 0.8 * link_estimate + 0.2 * rate : rate;
+    }
+
+    void observe_cpu(double seconds) noexcept {
+        if (!(seconds > 0)) { return; }
+        cpu_seconds_estimate =
+            cpu_seconds_estimate > 0 ? 0.8 * cpu_seconds_estimate + 0.2 * seconds : seconds;
+    }
+
+    double link_rate() const noexcept {
+        if (options.background_link_bytes_per_second > 0) {
+            return options.background_link_bytes_per_second;
+        }
+        return link_estimate > 0 ? link_estimate : 3e9;
+    }
+
+    // Commits finished background moves and, given link time `seconds` of an idle window ahead,
+    // issues the next copies. No-op without background promotions or during a prompt.
+    void background_step(double seconds) {
+        if (!mover || prompt_phase()) { return; }
+        if (!(seconds > 0) && !mover->busy()) { return; }
+        const DeviceGuard restore(device.device);
+        const auto before    = mover->stats().chunks;
+        const auto allowance = seconds > 0 ? static_cast<std::uint64_t>(link_rate() * seconds) : 0;
+        mover->step(allowance, routed_group);
+        if (mover->stats().chunks != before) {
+            // Submit now: WDDM may otherwise hold the copies in its command buffer.
+            const auto status = cudaStreamQuery(engine->stream);
+            if (status == cudaErrorNotReady) {
+                (void)cudaGetLastError();
+            } else {
+                CUDA_CHECK(status);
+            }
+        }
+    }
+
+    void background_finish() {
+        if (!mover) { return; }
+        const DeviceGuard restore(device.device);
+        mover->finish();
+    }
+
+    void create_background() {
+        if (!options.background_promotions) { return; }
+        if (!options.exclusive_tiers || !options.background_chunk_bytes ||
+            !std::isfinite(options.background_link_seconds) ||
+            options.background_link_seconds < 0 ||
+            !std::isfinite(options.background_cpu_fraction) ||
+            options.background_cpu_fraction < 0 || options.background_cpu_fraction > 1 ||
+            !std::isfinite(options.background_link_bytes_per_second) ||
+            options.background_link_bytes_per_second < 0 ||
+            !std::isfinite(options.background_margin) || options.background_margin < 1) {
+            throw std::invalid_argument(
+                "DeepSeek residency: background promotions need exclusive tiers and valid pacing");
+        }
+        engine = std::make_unique<BackgroundEngine>();
+        ExpertBackgroundIo io;
+        io.copy = [this](bool up, const ExpertClassCache::Lease& vram, std::span<std::byte> ram,
+                         std::uint64_t offset, std::uint64_t bytes) {
+            auto* device_bytes = static_cast<std::byte*>(resident.p) + vram.offset + offset;
+            auto* host_bytes   = ram.data() + offset;
+            CUDA_CHECK(cudaMemcpyAsync(up ? static_cast<void*>(device_bytes) : host_bytes,
+                                       up ? static_cast<const void*>(host_bytes) : device_bytes,
+                                       static_cast<std::size_t>(bytes),
+                                       up ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost,
+                                       engine->stream));
+            CUDA_CHECK(cudaEventRecord(engine->done, engine->stream));
+            engine->pending = true;
+        };
+        io.done  = [this] { return engine->finished(); };
+        io.wait  = [this] { engine->wait(); };
+        io.fence = [this] {
+            CUDA_CHECK(cudaEventRecord(engine->compute, device.stream));
+            CUDA_CHECK(cudaStreamWaitEvent(engine->stream, engine->compute, 0));
+        };
+        io.async_ram = [this](const ExpertClassCache::Lease& frame) {
+            return frame.region < host.size() && host[frame.region].pinned();
+        };
+        ExpertBackgroundMover::Options mover_options;
+        mover_options.chunk_bytes     = options.background_chunk_bytes;
+        mover_options.margin          = options.background_margin;
+        mover_options.min_count       = options.background_min_count;
+        mover_options.bytes_per_round = options.background_bytes_per_round;
+        mover = std::make_unique<ExpertBackgroundMover>(*gpu_cache, *host_cache, mover_options,
+                                                        std::move(io));
+    }
 
     Impl(const GgufStorage& source, std::uint32_t first, std::uint32_t last,
          std::uint32_t expert_count, DeviceContext& execution_device,
          const ExpertCacheOptions& options)
         : storage(source), device(execution_device), begin(first), end(last), experts(expert_count),
           options(options),
-          promotion_budget(options.promotion_bytes_per_round, options.promotion_seconds_per_round) {
+          promotion_budget(options.promotion_bytes_per_round, options.promotion_seconds_per_round,
+                           options.promotion_count_per_round),
+          prompt_flag(shared_prompt_flag(&source)) {
         if (begin >= end || !experts ||
             std::uint64_t(end - begin) * experts > std::numeric_limits<std::uint32_t>::max() ||
             options.host_reserve_bytes < (4ULL << 30) ||
             options.host_reserve_bytes > (64ULL << 30) ||
             !std::isfinite(options.promotion_seconds_per_round) ||
-            options.promotion_seconds_per_round < 0 ||
+            options.promotion_seconds_per_round < 0 || !std::isfinite(options.promotion_margin) ||
+            options.promotion_margin < 1 ||
             (options.prefetch &&
              (!options.prefetch_queue_capacity || options.prefetch_queue_capacity > 1024))) {
             throw std::invalid_argument("DeepSeek residency: invalid segment or RAM reserve");
@@ -162,8 +351,10 @@ struct ExpertResidency::Impl {
         host_cache = std::make_unique<ExpertPrefetch>(
             sizes, host_regions,
             [this](std::uint32_t selected, std::span<std::byte> target) {
+                const auto copy_started = Clock::now();
                 if (host_reader &&
                     host_reader(begin + selected / experts, selected % experts, target)) {
+                    count_host_copy(target.size(), elapsed(copy_started));
                     return std::uint64_t(0);
                 }
                 const auto record = storage.expert(begin + selected / experts, selected % experts);
@@ -181,6 +372,7 @@ struct ExpertResidency::Impl {
         counters.host_capacity   = host_cache->stats().capacity_bytes;
         counters.device_capacity = gpu_cache->capacity_bytes();
         counters.landing_bytes   = largest;
+        create_background();
     }
 
     ~Impl() { host_cache.reset(); }
@@ -291,6 +483,7 @@ struct ExpertResidency::Impl {
             const auto upload_seconds = elapsed(started);
             counters.upload_seconds += upload_seconds;
             counters.upload_bytes += bytes;
+            observe_link(bytes, upload_seconds);
             if (promotion_budget.admits(bytes)) {
                 promotion_budget.complete(bytes, upload_seconds);
             } else {
@@ -298,7 +491,11 @@ struct ExpertResidency::Impl {
             }
             const bool local_backing = host_lease.has_value();
             if (host_lease) {
-                if (promotion_allowed && !destination) { std::memcpy(landing_bytes, source, bytes); }
+                if (promotion_allowed && !destination) {
+                    const auto copy_started = Clock::now();
+                    std::memcpy(landing_bytes, source, bytes);
+                    count_host_copy(bytes, elapsed(copy_started));
+                }
                 host_cache->release(*host_lease);
                 host_lease.reset();
             }
@@ -337,10 +534,16 @@ struct ExpertResidency::Impl {
                         device.synchronize();
                     } else {
                         ++counters.demotion_denials;
-                        for (auto victim : copied_victims) { retire_host_copies(victim); }
+                        counters.wasted_writebacks += copied_victims.size();
+                        for (auto victim : copied_victims) {
+                            counters.wasted_writeback_bytes += sizes[victim];
+                            retire_host_copies(victim);
+                        }
                         if (!peers.ready || !peers.ready(layer, expert)) {
                             store_anywhere(selected, [&](std::span<std::byte> output) {
+                                const auto copy_started = Clock::now();
                                 std::memcpy(output.data(), landing_bytes, bytes);
+                                count_host_copy(bytes, elapsed(copy_started));
                             }, protect, true);
                         }
                     }
@@ -352,6 +555,8 @@ struct ExpertResidency::Impl {
             if (destination) {
                 counters.promotion_bytes += bytes;
                 counters.promotion_seconds += upload_seconds;
+                ++counters.promotion_count;
+                promotion_budget.charge(0, 0, 1);
                 gpu_cache->publish(*destination);
                 active = destination;
                 if (peers.retire) { peers.retire(layer, expert, true); }
@@ -361,6 +566,197 @@ struct ExpertResidency::Impl {
             cudaStreamSynchronize(device.stream);
             if (host_lease) { host_cache->release(*host_lease); }
             if (destination && !active) { gpu_cache->cancel(*destination); }
+            throw;
+        }
+    }
+
+    std::pair<std::uint32_t, std::uint32_t> coordinates(std::uint32_t selected) const {
+        return {begin + selected / experts, selected % experts};
+    }
+
+    // Transactional same-class exchange (ExpertCacheOptions::transactional_exchange), and the
+    // side-effect-free streaming used for every exclusive miss during a frozen prompt.
+    std::array<Weight, 3> load_transactional(std::uint32_t selected, const StoredExpert& record,
+                                             std::span<const std::uint32_t> protect) {
+        const auto bytes          = static_cast<std::size_t>(sizes[selected]);
+        const auto [layer, expert] = coordinates(selected);
+        std::vector<std::uint32_t> guarded(protect.begin(), protect.end());
+        for (auto key : routed_group) {
+            if (key != selected && std::find(guarded.begin(), guarded.end(), key) == guarded.end()) {
+                guarded.push_back(key);
+            }
+        }
+        const bool may_promote = !prompt_phase() && promotion_budget.admits(bytes);
+        if (prompt_phase()) {
+            ++counters.prompt_frozen;
+        } else if (!may_promote) {
+            ++counters.promotion_skipped;
+        }
+        auto* staging_bytes = static_cast<std::byte*>(staging.p);
+        auto* vram          = static_cast<std::byte*>(resident.p);
+        double copy_seconds = 0;
+        std::uint64_t copy_bytes = 0;
+        const auto upload = [&](const std::byte* source,
+                                const std::optional<ExpertClassCache::Lease>& frame) {
+            auto* target          = frame ? vram + frame->offset : staging_bytes;
+            const auto started    = Clock::now();
+            CUDA_CHECK(cudaMemcpyAsync(target, source, bytes, cudaMemcpyHostToDevice, device.stream));
+            device.synchronize();
+            const auto seconds = elapsed(started);
+            counters.upload_seconds += seconds;
+            counters.upload_bytes += bytes;
+            observe_link(bytes, seconds);
+            if (frame) {
+                copy_seconds += seconds;
+                copy_bytes += bytes;
+            }
+        };
+        ExpertExchangeIo io;
+        io.upload = [&](std::span<const std::byte> source,
+                        const std::optional<ExpertClassCache::Lease>& frame) {
+            if (source.size() != bytes) {
+                throw std::runtime_error("DeepSeek exchange: RAM frame size changed");
+            }
+            upload(source.data(), frame);
+        };
+        io.write_back = [&](const ExpertClassCache::Lease& victim, std::span<std::byte> target) {
+            if (victim.bytes != target.size()) {
+                throw std::runtime_error("DeepSeek exchange: writeback frame size changed");
+            }
+            const auto started = Clock::now();
+            CUDA_CHECK(cudaMemcpyAsync(target.data(), vram + victim.offset, target.size(),
+                                       cudaMemcpyDeviceToHost, device.stream));
+            device.synchronize();
+            const auto seconds = elapsed(started);
+            counters.demotion_seconds += seconds;
+            counters.demotion_bytes += target.size();
+            ++counters.demotions;
+            copy_seconds += seconds;
+            copy_bytes += target.size();
+        };
+        io.commit = [&](const ExpertClassCache::Lease& frame) {
+            // Stream-ordered: the kernels that read the frame and the next staging upload are
+            // enqueued on the same stream after this copy.
+            CUDA_CHECK(cudaMemcpyAsync(vram + frame.offset, staging_bytes, bytes,
+                                       cudaMemcpyDeviceToDevice, device.stream));
+        };
+        io.restore = [&](std::span<std::byte> target) {
+            CUDA_CHECK(cudaMemcpyAsync(target.data(), staging_bytes, target.size(),
+                                       cudaMemcpyDeviceToHost, device.stream));
+            device.synchronize();
+        };
+        ExpertExchangePeers peer_tiers;
+        if (peers.execute_host && peers.retire) {
+            peer_tiers.read = [&](std::uint32_t key,
+                                  const std::function<void(std::span<const std::byte>)>& use) {
+                const auto [peer_layer, peer_expert] = coordinates(key);
+                return peers.execute_host(peer_layer, peer_expert,
+                                          [&](const std::array<Weight, 3>& frame) {
+                    // The peer holds its RAM lease during this call; the gate matrix starts
+                    // its frame (offsets()[0] == 0), so the upload reads the leased frame
+                    // directly (pinned memory is device-accessible under UVA) without a memcpy.
+                    use({static_cast<const std::byte*>(frame[0].payload), bytes});
+                    counters.peer_host_dma_bytes += bytes;
+                });
+            };
+        }
+        if (peers.retire) {
+            peer_tiers.retire = [&](std::uint32_t key) {
+                const auto [peer_layer, peer_expert] = coordinates(key);
+                peers.retire(peer_layer, peer_expert, false);
+            };
+        }
+        if (peers.store_host) {
+            peer_tiers.store = [&](std::uint32_t key, const ExpertPrefetch::Writer& writer) {
+                const auto [peer_layer, peer_expert] = coordinates(key);
+                return peers.store_host(peer_layer, peer_expert, writer);
+            };
+        }
+        ExpertExchangeRequest request;
+        request.key     = selected;
+        request.protect = guarded;
+        request.promote = may_promote;
+        request.margin  = options.promotion_margin;
+        // With background promotions the exchanges run off the critical path; a demand miss only
+        // takes a free VRAM frame (its upload is needed anyway, so the move costs nothing more).
+        request.allow_victim = !mover;
+        ExpertExchangeResult result;
+        try {
+            result = exchange_expert(*gpu_cache, *host_cache, peer_tiers, request, io);
+        } catch (...) {
+            cudaStreamSynchronize(device.stream);
+            throw;
+        }
+        counters.demotion_denials += result.denied;
+        counters.exchange_rollbacks += result.rolled_back;
+        if (result.outcome == ExpertExchangeResult::Outcome::unavailable) {
+            return load_unbacked(selected, record, guarded, may_promote);
+        }
+        ++counters.requests;
+        if (!result.frame) {
+            if (mover && !prompt_phase()) { mover->note(selected); }
+            return weights(record, staging_bytes);
+        }
+        ++counters.promotion_count;
+        if (result.outcome == ExpertExchangeResult::Outcome::moved) {
+            ++counters.exchange_moves;
+        } else {
+            ++counters.exchange_swaps;
+        }
+        counters.promotion_bytes += bytes;
+        counters.promotion_seconds += copy_seconds;
+        promotion_budget.charge(copy_bytes, copy_seconds, 1);
+        active = result.frame;
+        // Exclusive tiers hold one copy per key; drop any stale peer copy as the original path.
+        if (peers.retire) { peers.retire(layer, expert, true); }
+        return weights(record, vram + result.frame->offset);
+    }
+
+    // An exclusive miss held by no RAM tier: a peer's VRAM copy or the original GGUF. It is
+    // promoted only into free VRAM (there is no RAM frame to exchange a victim into).
+    std::array<Weight, 3> load_unbacked(std::uint32_t selected, const StoredExpert& record,
+                                        std::span<const std::uint32_t> protect,
+                                        bool may_promote) {
+        const auto bytes          = static_cast<std::size_t>(sizes[selected]);
+        const auto [layer, expert] = coordinates(selected);
+        std::optional<ExpertClassCache::Lease> frame;
+        if (may_promote && gpu_cache->fits_free(selected)) {
+            frame = gpu_cache->reserve(selected, protect, false);
+        }
+        try {
+            auto* landing_bytes    = static_cast<std::byte*>(landing->data());
+            const bool from_device = peers.copy_device &&
+                                     peers.copy_device(layer, expert, {landing_bytes, bytes});
+            if (!from_device) { host_cache->read_into(selected, {landing_bytes, bytes}); }
+            auto* target = frame ? static_cast<std::byte*>(resident.p) + frame->offset
+                                 : static_cast<std::byte*>(staging.p);
+            const auto started = Clock::now();
+            CUDA_CHECK(
+                cudaMemcpyAsync(target, landing_bytes, bytes, cudaMemcpyHostToDevice, device.stream));
+            device.synchronize();
+            const auto seconds = elapsed(started);
+            counters.upload_seconds += seconds;
+            counters.upload_bytes += bytes;
+            observe_link(bytes, seconds);
+            ++counters.requests;
+            if (!frame) { return weights(record, target); }
+            gpu_cache->publish(*frame);
+            active = frame;
+            ++counters.promotion_count;
+            ++counters.exchange_moves;
+            counters.promotion_bytes += bytes;
+            counters.promotion_seconds += seconds;
+            promotion_budget.charge(bytes, seconds, 1);
+            if (from_device) {
+                if (peers.retire) { peers.retire(layer, expert, true); }
+            } else {
+                retire_host_copies(selected);
+                if (peers.retire) { peers.retire(layer, expert, true); }
+            }
+            return weights(record, target);
+        } catch (...) {
+            cudaStreamSynchronize(device.stream);
+            if (frame && !active) { gpu_cache->cancel(*frame); }
             throw;
         }
     }
@@ -375,6 +771,8 @@ struct ExpertResidency::Impl {
             throw std::runtime_error("DeepSeek residency: layer class changed within expert bank");
         }
         settle();
+        // Commit a finished background move (a cheap event query when one is in flight).
+        if (mover && mover->busy() && !prompt_phase()) { mover->step(0, routed_group); }
         if (auto hit = gpu_cache->acquire(selected)) {
             active = *hit;
             ++counters.requests;
@@ -382,12 +780,17 @@ struct ExpertResidency::Impl {
             return weights(record, static_cast<std::byte*>(resident.p) + hit->offset);
         }
         if (options.exclusive_tiers) {
+            if (!retain_only && (options.transactional_exchange || prompt_phase() || mover)) {
+                return load_transactional(selected, record, protect);
+            }
             return load_exclusive(selected, record, protect, retain_only);
         }
-        const bool promotion_allowed = promotion_budget.admits(sizes[selected]);
+        const bool promotion_allowed = !prompt_phase() && promotion_budget.admits(sizes[selected]);
         std::optional<ExpertClassCache::Lease> destination;
         if (promotion_allowed) {
             destination = gpu_cache->reserve(selected, protect);
+        } else if (prompt_phase()) {
+            ++counters.prompt_frozen;
         } else if (gpu_cache->capacity_bytes() >= sizes[selected]) {
             ++counters.promotion_skipped;
         }
@@ -418,6 +821,8 @@ struct ExpertResidency::Impl {
             if (destination) {
                 counters.promotion_bytes += sizes[selected];
                 counters.promotion_seconds += upload_seconds;
+                ++counters.promotion_count;
+                promotion_budget.charge(0, 0, 1);
                 gpu_cache->publish(*destination);
                 active = destination;
             }
@@ -441,9 +846,17 @@ ExpertResidency::ExpertResidency(const GgufStorage& storage, std::uint32_t begin
     : impl_(std::make_unique<Impl>(storage, begin, end, experts, device, options)) {}
 
 ExpertResidency::~ExpertResidency() {
+    if (impl_->mover) {
+        try {
+            const DeviceGuard restore(impl_->device.device);
+            impl_->mover->abort_all();
+        } catch (...) {}
+        impl_->mover.reset();
+    }
     impl_->host_cache.reset();
     impl_->device.bind_to_current_thread_noexcept();
     cudaStreamSynchronize(impl_->device.stream);
+    if (impl_->engine) { impl_->engine->release(); }
 }
 
 void ExpertResidency::touch(std::uint32_t layer, std::span<const std::int32_t> experts) {
@@ -454,6 +867,7 @@ void ExpertResidency::touch(std::uint32_t layer, std::span<const std::int32_t> e
     }
     impl_->gpu_cache->touch(keys);
     impl_->host_cache->touch(keys);
+    impl_->routed_group = std::move(keys);
 }
 
 void ExpertResidency::prefetch(std::uint32_t layer, std::span<const std::int32_t> experts) {
@@ -462,6 +876,9 @@ void ExpertResidency::prefetch(std::uint32_t layer, std::span<const std::int32_t
         if (expert < 0) { throw std::out_of_range("DeepSeek residency: negative prediction"); }
         keys.push_back(impl_->key(layer, static_cast<std::uint32_t>(expert)));
     }
+    // Program calls this at the start of each layer, before its attention: the link stays idle
+    // for a while, so background promotion copies may fill it.
+    impl_->background_step(impl_->options.background_link_seconds);
     if (!impl_->options.prefetch) { return; }
     std::vector<std::uint32_t> missing;
     for (auto key : keys) {
@@ -477,11 +894,13 @@ void ExpertResidency::prefetch(std::uint32_t layer, std::span<const std::int32_t
 
 void ExpertResidency::set_host_reader(HostReader reader) {
     drain_prefetch();
+    impl_->background_finish();
     impl_->host_reader = std::move(reader);
 }
 
 void ExpertResidency::set_peer_services(PeerServices services) {
     drain_prefetch();
+    impl_->background_finish();
     impl_->peers = std::move(services);
 }
 
@@ -523,6 +942,11 @@ bool ExpertResidency::copy_device_resident(std::uint32_t layer, std::uint32_t ex
 void ExpertResidency::discard_copy(std::uint32_t layer, std::uint32_t expert,
                                     bool include_device) {
     const auto selected = impl_->key(layer, expert);
+    if (impl_->mover && impl_->mover->involves(selected)) {
+        // A peer took the key: its background move here is cancelled first (no tier change).
+        const DeviceGuard restore(impl_->device.device);
+        (void)impl_->mover->abort(selected);
+    }
     if (include_device) {
         if (const auto lease = impl_->gpu_cache->acquire(selected)) {
             impl_->gpu_cache->release(*lease);
@@ -558,13 +982,29 @@ bool ExpertResidency::copy_host_resident(std::uint32_t layer, std::uint32_t expe
     return impl_->host_cache->copy_resident(impl_->key(layer, expert), destination);
 }
 
-void ExpertResidency::cancel_prefetch() { impl_->host_cache->cancel(); }
+void ExpertResidency::cancel_prefetch() {
+    impl_->host_cache->cancel();
+    // Program cancels prefetches exactly when it prepares a prompt (and on reset and state
+    // restore, which a prompt or a decode round always follows); begin_round ends the phase.
+    // A background move in flight is completed (or cancelled) first.
+    impl_->background_finish();
+    if (impl_->options.freeze_prompt) { impl_->prompt_flag->store(true); }
+}
+
+void ExpertResidency::set_prompt_phase(bool prompt) {
+    if (impl_->options.freeze_prompt) { impl_->prompt_flag->store(prompt); }
+}
+
+bool ExpertResidency::prompt_phase() const noexcept { return impl_->prompt_phase(); }
 
 void ExpertResidency::drain_prefetch() { impl_->host_cache->drain(); }
 
 void ExpertResidency::begin_round() {
     impl_->host_cache->check_error();
     impl_->promotion_budget.begin_round();
+    if (impl_->options.freeze_prompt) { impl_->prompt_flag->store(false); }
+    // No copies are issued here: the segment handoff and the first layer's inputs follow at once.
+    if (impl_->mover) { impl_->mover->begin_round(); }
 }
 
 void ExpertResidency::reset_stats() {
@@ -576,6 +1016,9 @@ void ExpertResidency::reset_stats() {
     impl_->counters.landing_bytes   = old.landing_bytes;
     impl_->counters.host_pinned_bytes = old.host_pinned_bytes;
     impl_->counters.host_pageable_bytes = old.host_pageable_bytes;
+    impl_->host_copy_bytes       = 0;
+    impl_->host_copy_count       = 0;
+    impl_->host_copy_nanoseconds = 0;
 }
 
 std::array<Weight, 3> ExpertResidency::load(std::uint32_t layer, std::uint32_t expert) {
@@ -591,13 +1034,39 @@ bool ExpertResidency::device_resident(std::uint32_t layer, std::uint32_t expert)
 }
 
 bool ExpertResidency::promotion_allowed(std::uint32_t layer, std::uint32_t expert) const {
-    return impl_->promotion_budget.admits(impl_->sizes.at(impl_->key(layer, expert)));
+    // Background promotions own every promotion that is not free: a miss is better served by the
+    // CPU (or streamed) than by a synchronous promotion on the critical path.
+    if (impl_->mover) { return false; }
+    return !impl_->prompt_phase() &&
+           impl_->promotion_budget.admits(impl_->sizes.at(impl_->key(layer, expert)));
 }
 
 void ExpertResidency::on_host(std::uint32_t layer, std::uint32_t expert,
-                              const std::function<void(const std::array<Weight, 3>&)>& execute) {
-    if (!execute) { throw std::invalid_argument("DeepSeek CPU miss: missing executor"); }
+                              const std::function<void(const std::array<Weight, 3>&)>& user_execute) {
+    if (!user_execute) { throw std::invalid_argument("DeepSeek CPU miss: missing executor"); }
     const auto selected = impl_->key(layer, expert);
+    if (impl_->mover) {
+        // The CPU computes this expert next and the link stays idle meanwhile: background
+        // promotion copies may fill a share of that time (measured over the previous runs).
+        impl_->background_step(impl_->options.background_cpu_fraction *
+                               std::min(impl_->cpu_seconds_estimate, 0.005));
+    }
+    const HostExecute execute = [&](const std::array<Weight, 3>& weights) {
+        const auto started = Clock::now();
+        user_execute(weights);
+        impl_->observe_cpu(elapsed(started));
+    };
+    struct NoteOnExit {
+        Impl& impl;
+        std::uint32_t key;
+        ~NoteOnExit() {
+            if (impl.mover && !impl.prompt_phase() && std::uncaught_exceptions() == 0) {
+                try {
+                    impl.mover->note(key);
+                } catch (...) {} // a candidate is only a hint
+            }
+        }
+    } candidate{*impl_, selected};
     if (impl_->options.exclusive_tiers && !impl_->host_cache->contains(selected) &&
         impl_->peers.execute_host && impl_->peers.execute_host(layer, expert, execute)) {
         ++impl_->counters.requests;
@@ -651,6 +1120,7 @@ std::uint32_t ExpertResidency::warm_start(const ExpertClassCache::SavedState& st
                                           bool seed_counts) {
     impl_->device.bind_to_current_thread();
     drain_prefetch();
+    if (impl_->mover) { impl_->mover->abort_all(); }
     if (seed_counts) {
         impl_->gpu_cache->seed_counts(state, count_cap);
         impl_->host_cache->seed_counts(state, count_cap);
@@ -683,8 +1153,10 @@ std::uint32_t ExpertResidency::warm_start(const ExpertClassCache::SavedState& st
                     static_cast<std::byte*>(impl_->resident.p) + destination->offset, landing,
                     static_cast<std::size_t>(bytes), cudaMemcpyHostToDevice, impl_->device.stream));
                 impl_->device.synchronize();
-                impl_->counters.upload_seconds += elapsed(started);
+                const auto seconds = elapsed(started);
+                impl_->counters.upload_seconds += seconds;
                 impl_->counters.upload_bytes += bytes;
+                impl_->observe_link(bytes, seconds);
                 impl_->gpu_cache->publish(*destination);
                 published = true;
                 impl_->gpu_cache->release(*destination);
@@ -754,6 +1226,19 @@ ExpertCacheStats ExpertResidency::stats() const {
     result.prefetch_queued       = host.queued;
     result.prefetch_loading      = host.loading;
     result.prefetch_wait_seconds = host.wait_seconds;
+    result.host_copy_bytes       = impl_->host_copy_bytes.load();
+    result.host_copy_count       = impl_->host_copy_count.load();
+    result.host_copy_seconds     = static_cast<double>(impl_->host_copy_nanoseconds.load()) * 1e-9;
+    if (impl_->mover) {
+        // Cumulative since construction (reset_stats does not reset the mover).
+        const auto& moves          = impl_->mover->stats();
+        result.background_up       = moves.committed_up;
+        result.background_down     = moves.committed_down;
+        result.background_bytes    = moves.bytes_up + moves.bytes_down;
+        result.background_deferred = moves.deferred_commits;
+        result.background_aborted  = moves.aborted;
+        result.background_chunks   = moves.chunks;
+    }
     return result;
 }
 

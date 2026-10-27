@@ -280,6 +280,211 @@ void eviction_writeback_is_transactional() {
     cache.release(*held);
 }
 
+void touch_times(ExpertClassCache& cache, std::uint32_t key, int times) {
+    for (int round = 0; round < times; ++round) { use(cache, key); }
+}
+
+// plan_victim / exchange: same frame class only, lowest score, readers/protect/margin respected,
+// no mutation while planning, atomic in-place exchange, stale plans rejected.
+void same_class_exchange() {
+    // Classes: 8 bytes (keys 0-3), 16 bytes (keys 4-7), 24 bytes (keys 8-9).
+    const std::array<std::uint64_t, 10> sizes{8, 8, 8, 8, 16, 16, 16, 16, 24, 24};
+    const std::array<std::uint64_t, 1> capacity{72};
+    ExpertClassCache cache(sizes, capacity);
+    require(cache.class_count() == 3 && cache.frame_class(0) == cache.frame_class(3) &&
+                cache.frame_class(4) != cache.frame_class(0) &&
+                cache.frame_class(8) == cache.frame_class(9),
+            "frame classes are byte sizes");
+    for (const auto key : {0U, 1U, 4U, 5U, 8U}) {
+        touch_times(cache, key, 2);
+        fill(cache, key);
+    }
+    require(cache.used_bytes() == 72 && !cache.fits_free(2) && !cache.fits_free(9),
+            "fixture tier is full");
+    touch_times(cache, 0, 3); // key 0 is hotter than key 1
+    touch_times(cache, 2, 6);
+    const auto before      = cache.saved_state();
+    const auto used_before = cache.used_bytes();
+    const auto plan        = cache.plan_victim(2);
+    require(plan && plan->key == 1 && plan->bytes == 8, "victim is the coldest of the same class");
+    require(cache.saved_state().ranked == before.ranked &&
+                cache.saved_state().counts == before.counts && cache.used_bytes() == used_before,
+            "planning mutated the tier");
+    require(!cache.plan_victim(1) && !cache.plan_victim(0), "resident keys planned a victim");
+    {
+        const auto reader = cache.acquire(1);
+        const auto other  = cache.plan_victim(2);
+        require(other && other->key == 0, "a leased frame was planned as victim");
+        cache.release(*reader);
+    }
+    const std::array<std::uint32_t, 1> protect_one{1};
+    const auto protected_plan = cache.plan_victim(2, protect_one);
+    require(protected_plan && protected_plan->key == 0, "protect was ignored");
+    const std::array<std::uint32_t, 2> protect_class{0, 1};
+    require(!cache.plan_victim(2, protect_class), "a protected class still planned a victim");
+    require(!cache.plan_victim(2, {}, 1e9), "margin did not deny a marginal victim");
+    rejects([&] { (void)cache.plan_victim(2, {}, 0.5); });
+    // Key 9 (24 bytes): the only same-class resident (8) is hotter, while colder residents of
+    // other classes exist; a cross-class plan would evict two frames, the same-class one none.
+    touch_times(cache, 8, 10);
+    use(cache, 9);
+    require(!cache.plan_victim(9), "a colder victim of another frame class was planned");
+    // Commit: the victim leaves, the key takes its exact frame.
+    const auto victim = *cache.plan_victim(2);
+    const auto lease  = cache.exchange(victim, 2);
+    require(lease.key == 2 && lease.region == victim.region && lease.offset == victim.offset &&
+                lease.bytes == 8 && lease.serial > victim.serial && cache.used_bytes() == 72,
+            "exchange did not reuse the victim frame exactly");
+    require(!cache.acquire(victim.key) && !cache.acquire(2) && cache.absent(victim.key) &&
+                !cache.absent(2),
+            "exchange published early or kept the victim");
+    rejects([&] { cache.exchange(victim, 3); });
+    cache.publish(lease);
+    cache.release(lease);
+    const auto published = cache.acquire(2);
+    require(published && published->offset == victim.offset, "exchanged key not ready");
+    cache.release(*published);
+    // Stale plans: serial change (discard and refill), readers, size mismatch, present key.
+    touch_times(cache, 3, 12);
+    const auto stale = *cache.plan_victim(3);
+    require(cache.discard_ready(stale.key), "fixture discard");
+    fill(cache, stale.key);
+    rejects([&] { cache.exchange(stale, 3); });
+    const auto fresh = *cache.plan_victim(3);
+    {
+        const auto reader = cache.acquire(fresh.key);
+        rejects([&] { cache.exchange(fresh, 3); });
+        cache.release(*reader);
+    }
+    rejects([&] { cache.exchange(fresh, 6); });
+    rejects([&] { cache.exchange(fresh, 4); });
+    const auto idle = cache.idle(fresh.key);
+    require(idle && *idle == fresh, "idle frame differs from plan");
+    {
+        const auto reader = cache.acquire(fresh.key);
+        require(!cache.idle(fresh.key), "a leased frame reported idle");
+        cache.release(*reader);
+    }
+    const auto committed = cache.exchange(fresh, 3);
+    cache.cancel(committed);
+    require(cache.absent(3) && cache.absent(fresh.key) && cache.fits_free(3) &&
+                cache.used_bytes() == 64,
+            "cancelled exchange did not free the frame");
+}
+
+// Background demotions spend RAM slack with exact-or-largest placement: an exact hole first,
+// else the largest range, never cutting a hole another class left into a useless fragment.
+void exact_or_largest_placement() {
+    const std::array<std::uint64_t, 4> sizes{16, 8, 8, 8};
+    const std::array<std::uint64_t, 1> capacity{64};
+    ExpertClassCache cache(sizes, capacity);
+    fill(cache, 0); // [0, 16)
+    fill(cache, 1); // [16, 24); tail [24, 64)
+    require(cache.discard_ready(0), "placement fixture");
+    const auto largest = cache.reserve_exact_or_largest(2);
+    require(largest && largest->offset == 24 && largest->bytes == 8,
+            "no exact range: the largest range was not used");
+    require(!cache.acquire(2), "a reserved frame was visible before publication");
+    cache.publish(*largest);
+    cache.release(*largest);
+    require(!cache.reserve_exact_or_largest(2), "a present key was reserved again");
+    const std::array<std::uint64_t, 3> equal{8, 8, 8};
+    const std::array<std::uint64_t, 1> small{24};
+    ExpertClassCache exact(equal, small);
+    fill(exact, 0);
+    fill(exact, 1);
+    require(exact.discard_ready(0), "exact fixture");
+    const auto hole = exact.reserve_exact_or_largest(2);
+    require(hole && hole->offset == 0, "an exact hole was not preferred");
+    exact.cancel(*hole);
+    require(exact.used_bytes() == 8, "exact placement accounting");
+    ExpertClassCache full(equal, std::array<std::uint64_t, 1>{8});
+    fill(full, 0);
+    require(!full.reserve_exact_or_largest(1), "a full tier reserved a frame");
+}
+
+// The per-class index must agree with a brute-force scan under arbitrary operations.
+void randomized_victim_index() {
+    std::vector<std::uint64_t> sizes;
+    for (std::uint32_t key = 0; key < 48; ++key) { sizes.push_back(8 * (1 + key % 6)); }
+    const std::array<std::uint64_t, 2> regions{96, 120};
+    ExpertClassCache cache(sizes, regions);
+    std::mt19937 random(7);
+    std::vector<ExpertClassCache::Lease> readers;
+    std::uint64_t exchanges = 0, plans = 0;
+    const auto brute = [&](std::uint32_t key, std::span<const std::uint32_t> protect,
+                           double margin) -> std::optional<std::uint32_t> {
+        if (!cache.absent(key)) { return {}; }
+        std::optional<std::uint32_t> best;
+        for (std::uint32_t candidate = 0; candidate < sizes.size(); ++candidate) {
+            if (sizes[candidate] != sizes[key] || !cache.idle(candidate) ||
+                std::find(protect.begin(), protect.end(), candidate) != protect.end() ||
+                !(cache.score(candidate) * margin < cache.score(key))) {
+                continue;
+            }
+            if (!best || cache.score(candidate) < cache.score(*best) ||
+                (cache.score(candidate) == cache.score(*best) && candidate < *best)) {
+                best = candidate;
+            }
+        }
+        return best;
+    };
+    for (int round = 0; round < 20000; ++round) {
+        const auto key = static_cast<std::uint32_t>(random() % sizes.size());
+        switch (random() % 7) {
+        case 0: use(cache, key); break;
+        case 1:
+            if (const auto lease = cache.reserve(key, {}, random() % 2 == 0)) {
+                if (random() % 4 == 0) {
+                    cache.cancel(*lease);
+                } else {
+                    cache.publish(*lease);
+                    cache.release(*lease);
+                }
+            }
+            break;
+        case 2:
+            if (const auto lease = cache.acquire(key)) { readers.push_back(*lease); }
+            break;
+        case 3:
+            if (!readers.empty()) {
+                const auto at = random() % readers.size();
+                cache.release(readers[at]);
+                readers.erase(readers.begin() + static_cast<std::ptrdiff_t>(at));
+            }
+            break;
+        case 4:
+            if (cache.idle(key)) { require(cache.discard_ready(key), "discard idle"); }
+            break;
+        default: {
+            std::vector<std::uint32_t> protect;
+            for (int count = random() % 4; count > 0; --count) {
+                protect.push_back(static_cast<std::uint32_t>(random() % sizes.size()));
+            }
+            const double margin = random() % 3 == 0 ? 2.0 : 1.0;
+            const auto plan     = cache.plan_victim(key, protect, margin);
+            const auto expected = brute(key, protect, margin);
+            ++plans;
+            require(plan.has_value() == expected.has_value() && (!plan || plan->key == *expected),
+                    "class index disagrees with brute-force victim");
+            if (plan && random() % 2 == 0) {
+                const auto lease = cache.exchange(*plan, key);
+                require(lease.offset == plan->offset && lease.region == plan->region,
+                        "exchange moved the frame");
+                cache.publish(lease);
+                cache.release(lease);
+                ++exchanges;
+            }
+        }
+        }
+        std::uint64_t used = 0;
+        for (const auto& usage : cache.classes()) { used += usage.ready_bytes + usage.loading_bytes; }
+        require(used == cache.used_bytes() && used <= 216, "random exchange accounting");
+    }
+    for (const auto& reader : readers) { cache.release(reader); }
+    require(exchanges > 100 && plans > 1000, "randomized exchange coverage too small");
+}
+
 void validation() {
     using infernix::models::deepseek_v41::plan_expert_host_blocks;
     require(plan_expert_host_blocks(24ULL << 30, 16ULL << 30, 12ULL << 30, true, 100ULL << 30) ==
@@ -325,8 +530,11 @@ int main() {
         eviction_writeback_is_transactional();
         warm_and_segment_state();
         randomized_original_bytes();
+        same_class_exchange();
+        exact_or_largest_placement();
+        randomized_victim_index();
         validation();
-        std::puts("class_cache=PASS groups=6 randomized_rounds=20000 CUDA=none payload_IO=none");
+        std::puts("class_cache=PASS groups=9 randomized_rounds=40000 CUDA=none payload_IO=none");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "class_cache=FAIL %s\n", error.what());

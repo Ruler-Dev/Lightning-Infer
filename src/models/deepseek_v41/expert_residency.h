@@ -22,6 +22,44 @@ struct ExpertCacheOptions {
     std::uint32_t prefetch_queue_capacity   = 32;
     std::uint64_t promotion_bytes_per_round = 0;
     double promotion_seconds_per_round      = 0;
+    // Promotions per round (0: unlimited). INFERNIX_DEEPSEEK_PROMOTION_COUNT[_n].
+    std::uint32_t promotion_count_per_round = 0;
+    // Exclusive tiers only: plan a same-class exchange before any copy (ExpertExchange in
+    // expert_prefetch.h); denials cost nothing, the incoming RAM copy is retired only when the
+    // exchange commits, and no host memcpy runs. Streamed misses are not charged to the budget.
+    // INFERNIX_DEEPSEEK_TRANSACTIONAL_EXCHANGE[_n]; OFF keeps the original exchange.
+    bool transactional_exchange = false;
+    // A victim's LFRU score times this margin (>= 1) must be below the incoming key's.
+    // INFERNIX_DEEPSEEK_PROMOTION_MARGIN[_n].
+    double promotion_margin = 1;
+    // No promotion, demotion or RAM-tier move while a prompt is prefilled: cancel_prefetch()
+    // (which Program calls when it prepares a prompt, resets or restores a state) starts the
+    // prompt phase and begin_round() (each decode token) ends it. The phase is shared by every
+    // residency over the same GGUF storage, so the worker that runs the first segment's prefill
+    // MoE is frozen too. INFERNIX_DEEPSEEK_PREFILL_FREEZE.
+    bool freeze_prompt = false;
+    // Exclusive tiers only: promotions leave the critical path (ExpertBackgroundMover in
+    // expert_prefetch.h). Misses served by the CPU or streamed become candidates; a colder
+    // same-class VRAM resident moves down into free RAM and the candidate moves up into the freed
+    // frame, as chunked copies on a low-priority copy stream issued into idle link windows (a CPU
+    // expert's run, a layer start before attention) and committed between routes. Demand misses
+    // then promote only into free VRAM, and promotion_allowed() reports false so the CPU policy
+    // never forces a synchronous upload. A segment whose misses must be uploaded instead of run on
+    // the CPU (the 5080) also needs INFERNIX_DEEPSEEK_CPU_MISS_<n>=upload.
+    // INFERNIX_DEEPSEEK_BACKGROUND_PROMOTIONS[_n].
+    bool background_promotions = false;
+    std::uint64_t background_chunk_bytes = 1ULL << 20;     // _BACKGROUND_CHUNK_BYTES[_n]
+    // Link time a layer-start step may fill (before attention). Both GPUs expose one copy engine
+    // under WDDM, so a small copy issued behind a batch waits for all of it: keep it short.
+    // _BACKGROUND_LINK_SECONDS[_n].
+    double background_link_seconds = 0.0003;
+    // Share of a CPU expert's measured run that its step may fill with copies.
+    double background_cpu_fraction = 0.75;
+    // 0: the link rate measured by demand uploads (3 GB/s until one is measured).
+    double background_link_bytes_per_second = 0;
+    double background_margin             = 2;              // _BACKGROUND_MARGIN[_n]
+    std::uint32_t background_min_count   = 2;              // LFRU uses before a promotion
+    std::uint64_t background_bytes_per_round = 0;          // _BACKGROUND_BYTES[_n]; 0: unlimited
 };
 
 struct ExpertCacheStats {
@@ -42,6 +80,24 @@ struct ExpertCacheStats {
     double peer_device_read_seconds = 0;
     double prefetch_wait_seconds = 0, promotion_seconds = 0;
     double source_seconds = 0, upload_seconds = 0, wait_seconds = 0;
+    // Committed promotions: moves into free VRAM and same-class exchanges (transactional mode),
+    // or every published promotion (original mode).
+    std::uint64_t promotion_count = 0, exchange_moves = 0, exchange_swaps = 0;
+    // Victim writebacks thrown away by a denied original-mode exchange (0 in transactional mode).
+    std::uint64_t wasted_writebacks = 0, wasted_writeback_bytes = 0;
+    // Host memcpy of expert bytes: landing/store-back copies and peer RAM reads into landing.
+    std::uint64_t host_copy_bytes = 0, host_copy_count = 0;
+    double host_copy_seconds = 0;
+    // Promotions not attempted because a prompt was being prefilled (freeze_prompt).
+    std::uint64_t prompt_frozen = 0;
+    // Transactional exchanges whose writeback found no RAM frame and restored the incoming key.
+    std::uint64_t exchange_rollbacks = 0;
+    // Bytes uploaded straight from a peer's leased RAM frame (no landing memcpy).
+    std::uint64_t peer_host_dma_bytes = 0;
+    // Background promotions: committed moves, bytes copied on the copy stream, commits deferred
+    // because a frame was still read, moves cancelled (prompt start, peer retire, warm start).
+    std::uint64_t background_up = 0, background_down = 0, background_bytes = 0;
+    std::uint64_t background_deferred = 0, background_aborted = 0, background_chunks = 0;
 };
 
 struct ExpertTierUsage {
@@ -70,7 +126,11 @@ public:
     ExpertResidency& operator=(const ExpertResidency&) = delete;
     void touch(std::uint32_t layer, std::span<const std::int32_t> experts);
     void prefetch(std::uint32_t layer, std::span<const std::int32_t> experts);
+    // Also starts the prompt phase when freeze_prompt is set (see ExpertCacheOptions).
     void cancel_prefetch();
+    // Explicit prompt-phase control (freeze_prompt only); begin_round() also ends it.
+    void set_prompt_phase(bool prompt);
+    bool prompt_phase() const noexcept;
     void drain_prefetch();
     void begin_round();
     using HostReader = std::function<bool(std::uint32_t, std::uint32_t, std::span<std::byte>)>;
