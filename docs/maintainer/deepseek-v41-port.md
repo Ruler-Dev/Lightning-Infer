@@ -1588,6 +1588,14 @@ Synthetic full expert ABBA, K5120/M2304/T1, six workers: baseline/fast averages 
 
 Public Engine short/4K GPU qualification with borrowed-parent relocation plus the fast CPU flag remains pending; no throughput claim yet.
 
+### 2026-10-27 04:24 — first public Engine resident decode rates
+
+Evidence: external phase4-engine-profile-20261027-041034/engine.log. K24 split, 70 SM, measured fast GPU projections and exact fast CPU blocks enabled, one initialization (609.214 s), initialized RAM/VRAM. Borrowed shared-GGUF relocation now executes successfully. Two six-token prompts each generate four IDs [11111,16,660,270], measuring three decode intervals: cold 1.128475 tok/s, 14.138195 s prefill, 2.658456 s decode; repeated warm 5.533321 tok/s, 1.083639 s prefill, 0.542170 s decode. No prefix tokens reused (zero in this small fixture), so this is cache warming, not prefix reuse evidence or a realistic multi-turn benchmark.
+
+Whole-request tier fractions: VRAM 663/1865 (35.55%) -> 1744/1865 (93.51%); RAM ready before demand 459/1202 (38.19%) -> 121/121 (100%). Cold decode logical GGUF reads 475,328,512 B/3 intervals; warm decode 0 B. These are logical source bytes, not physical SSD bytes. Cold prefill logical reads 2,210,443,264 B; warm prefill zero. Warm decode scopes: CPU 0.213643 s, CPU transfer 0.009221 s, attention 0.116929 s, routed GPU 0.073063 s, shared 0.018576 s, expert upload 0.000716 s. Scopes overlap. Warm handoff 0.416562 s/1,179,993,216 B is whole-request including prefill shared-weight borrowing, not decode-only.
+
+The GPU guard stopped before 4K after retroactively reading the first cold decode checkpoint. Unlike its native per-step branch, the Engine checkpoint branch had not implemented the documented three-step warmup. External guard now exempts exactly those first three computed decode steps; the 64 MiB/token limit remains unchanged afterward, and missing a checkpoint at the warmup boundary fails closed. Eleven CPU guard regressions pass, including replay of the actual archived run. Public 4K and realistic multi-turn measurements remain pending; do not call this a complete performance phase.
+
 
 
 
