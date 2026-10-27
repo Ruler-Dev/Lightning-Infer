@@ -20,9 +20,10 @@ namespace infernix::runtime {
 inline void qualify_deepseek_attention(models::deepseek_v41::Program& program,
                                        const std::filesystem::path& path,
                                        std::uint32_t capacity, std::uint32_t vocabulary,
-                                       bool original_fp32) {
+                                       bool original_fp32, bool diagnostic_continue = false) {
     using Json = artifact::Json;
     using State = models::deepseek_v41::ProgramState;
+    bool all_passed = true;
     if (std::filesystem::file_size(path) > (4ULL << 20)) {
         throw std::invalid_argument("attention gate fixture exceeds 4 MiB");
     }
@@ -133,7 +134,9 @@ inline void qualify_deepseek_attention(models::deepseek_v41::Program& program,
             ? std::expm1((candidate_nll - reference_nll) / scored) : 0;
         const bool passed = attention_logits_pass(metrics) &&
                             (!perplexity || (scored && std::abs(relative_ppl) <= 0.001));
+        all_passed = all_passed && passed;
         Json event{{"event", "teacher_result"}, {"name", name}, {"positions", ids.size()},
+                   {"diagnostic_only", diagnostic_continue},
                    {"pass", passed}, {"max_abs", metrics.max_abs}, {"max_kl", metrics.max_kl},
                    {"min_rank1_margin", metrics.min_margin},
                    {"greedy_mismatches", metrics.greedy_mismatches},
@@ -145,7 +148,9 @@ inline void qualify_deepseek_attention(models::deepseek_v41::Program& program,
             event["ppl_relative_delta"] = relative_ppl;
         }
         emit(event);
-        if (!passed) { throw std::runtime_error("relative attention teacher gate failed: " + name); }
+        if (!passed && !diagnostic_continue) {
+            throw std::runtime_error("relative attention teacher gate failed: " + name);
+        }
     }
     for (const auto& item : prompts) {
         const auto ids = tokens_for(item, 256);
@@ -208,6 +213,7 @@ inline void qualify_deepseek_attention(models::deepseek_v41::Program& program,
             }
         }
         const bool passed = expected == actual && attention_logits_pass(metrics);
+        all_passed = all_passed && passed;
         emit({{"event", "greedy_result"}, {"name", name}, {"prompt_tokens", ids.size()},
               {"generated_tokens", 256}, {"pass", passed}, {"max_abs", metrics.max_abs},
               {"max_kl", metrics.max_kl}, {"min_rank1_margin", metrics.min_margin},
@@ -218,11 +224,14 @@ inline void qualify_deepseek_attention(models::deepseek_v41::Program& program,
               {"fp32_decode_seconds", decode_seconds[1]},
               {"fp64_attention_ms_per_token", attention_ms[0]},
               {"fp32_attention_ms_per_token", attention_ms[1]}});
-        if (!passed) { throw std::runtime_error("relative attention greedy gate failed: " + name); }
+        if (!passed && !diagnostic_continue) {
+            throw std::runtime_error("relative attention greedy gate failed: " + name);
+        }
     }
     program.reset();
     program.set_attention_fp32(original_fp32);
-    emit({{"event", "stage_pass"}, {"teacher_cases", teachers.size()},
+    emit({{"event", all_passed ? "stage_pass" : "stage_failed"}, {"pass", all_passed},
+          {"diagnostic_only", diagnostic_continue}, {"teacher_cases", teachers.size()},
           {"greedy_cases", prompts.size()}, {"evaluated_steps", evaluated_steps},
           {"full_coverage_not_implied", true}});
 }

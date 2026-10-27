@@ -46,6 +46,15 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
         });
     profile_ = program_options.profile;
     const bool attention_fp32 = program_options.attention_fp32;
+    const auto* diagnostic_value = std::getenv("INFERNIX_DEEPSEEK_ATTENTION_DIAGNOSTIC");
+    if (diagnostic_value && *diagnostic_value && std::string_view(diagnostic_value) != "0" &&
+        std::string_view(diagnostic_value) != "1") {
+        throw std::invalid_argument("DeepSeek attention diagnostic option must be 0 or 1");
+    }
+    const bool attention_diagnostic = diagnostic_value && std::string_view(diagnostic_value) == "1";
+    if (attention_diagnostic) {
+        std::fprintf(stderr, "deepseek_attention_diagnostic_only enabled=1 promotion_allowed=0\n");
+    }
     const bool attention_prefill_batch = program_options.attention_prefill_batch;
     native_ =
         std::make_unique<native::Program>(model, devices, capacity_, native::Program::Trace{},
@@ -119,7 +128,8 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
                 native_->reset();
                 native_->set_attention_fp32(true);
             }
-            check_deepseek_archived_logits(*native_, reference, ids, vocab_size_, attention_fp32);
+            check_deepseek_archived_logits(*native_, reference, ids, vocab_size_, attention_fp32,
+                                           attention_diagnostic);
         };
         check_archive();
         if (const auto* warmup = std::getenv("INFERNIX_DEEPSEEK_ARCHIVED_AFTER_PREFILL_IDS");
@@ -142,7 +152,8 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
                          warm_ids.size());
             check_archive();
             std::fprintf(stderr,
-                         "deepseek_archived_after_prefill phase=pass borrowed_experts=%llu\n",
+                         "deepseek_archived_after_prefill phase=%s borrowed_experts=%llu\n",
+                         attention_diagnostic ? "diagnostic_complete_not_qualified" : "pass",
                          static_cast<unsigned long long>(native_->stats().borrowed_decode_hits -
                                                           before_borrowed));
         }
@@ -160,7 +171,8 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
         if (profile_) { emit_deepseek_v41_profile(*native_, "prefill_attention_gate_finish"); }
     }
     if (const auto* gate = std::getenv("INFERNIX_DEEPSEEK_ATTENTION_GATE"); gate && *gate) {
-        qualify_deepseek_attention(*native_, gate, capacity_, vocab_size_, attention_fp32);
+        qualify_deepseek_attention(*native_, gate, capacity_, vocab_size_, attention_fp32,
+                                   attention_diagnostic);
         if (profile_) { emit_deepseek_v41_profile(*native_, "attention_gate_finish"); }
     }
 }

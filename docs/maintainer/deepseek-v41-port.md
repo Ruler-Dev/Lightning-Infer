@@ -1738,6 +1738,12 @@ Temporary Q/output/KV/coefficient/metadata storage costs 132220 bytes per column
 
 Idle/2 build `phase4-attention-prefill-build-20261027-2142.log` passed; CPU27/27 passed (25 regression, metrics, geometry). No new GPU result yet. Stage1+coding uses the frozen prior executable SHA256 `50F2B9F22B47F0B8BA24F37824DC357414F50F8578DDC3DA0B45028C590D90A9`, keeping the attention-only comparison independent of this new opt-in code. Qwen reacquired the shared lock at21:31 after WP4; our guarded waiter is queued. Prepared native ISTA coding TTFT fixtures contain8192/32769 prompt tokens; not yet run.
 
+## 2026-10-27 22:06 — partitioned FP32 fails the relative gate
+
+Frozen attention-only run `phase4-engine-profile-20261027-214534/engine.log`: the native FP64 profile passed all six archived full-vocabulary records bitwise. Candidate FP32 position0 passed (cumulative maxabs0.00241225958, KL1.02079443e-7); position1 failed the unchanged maxabs0.05/KL1e-5 bounds: maxabs0.0707851648, KL6.5118687e-5, zero greedy mismatches, minimum reference margin0.534416199. The fail-fast run exited before the full stage1 and coding curve, releasing its lock. This is model-level adverse evidence despite the independently passing primitive oracle. Neither the FP32 default nor tolerances change.
+
+An explicit test-only diagnostic environment option `INFERNIX_DEEPSEEK_ATTENTION_DIAGNOSTIC=1` retains failed case metrics and `stage_failed` status but permits subsequent timing/PPL collection in the same initialized process. It cannot bypass malformed fixtures, nonfinite logits, resource/spill guards or the strict native FP64 archive baseline. Normal mode remains fail-fast. Diagnostic timings are not numerical qualification and must never justify promotion.
+
 
 
 
