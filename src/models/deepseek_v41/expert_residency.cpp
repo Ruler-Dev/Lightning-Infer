@@ -462,6 +462,11 @@ std::uint32_t ExpertResidency::warm_start(const ExpertClassCache::SavedState& st
     return loaded;
 }
 
+ExpertTierUsage ExpertResidency::tier_usage() const {
+    return {impl_->counters.device_capacity, impl_->counters.host_capacity,
+            impl_->gpu_cache->classes(), impl_->host_cache->classes()};
+}
+
 ExpertCacheStats ExpertResidency::stats() const {
     const auto host              = impl_->host_cache->stats();
     auto result                  = impl_->counters;

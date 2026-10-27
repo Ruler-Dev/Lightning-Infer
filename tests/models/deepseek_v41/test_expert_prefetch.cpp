@@ -541,6 +541,13 @@ void multiple_borrowed_regions() {
     cache.release(*second);
     require(cache.stats().capacity_bytes == 24 && cache.stats().used_bytes == 24,
             "borrowed region budget changed");
+    const auto classes = cache.classes();
+    require(classes.size() == 3 && classes[0].frame_bytes == 8 && classes[0].ready == 1 &&
+                classes[0].ready_bytes == 8 && classes[0].loading == 0 &&
+                classes[1].frame_bytes == 16 && classes[1].ready == 1 &&
+                classes[1].ready_bytes == 16 && classes[1].readers == 0 &&
+                classes[2].frame_bytes == 24 && classes[2].ready == 0,
+            "class telemetry differs from leased payloads");
 }
 } // namespace
 

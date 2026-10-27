@@ -97,6 +97,7 @@ public:
     void reset_memory_peaks() noexcept;
     ProgramStats stats() const;
     std::vector<ProgramStats> segment_stats() const;
+    std::vector<ExpertTierUsage> expert_tiers() const;
     ExpertClassCache::SavedState expert_state() const;
     std::uint32_t initialize_experts(const ExpertClassCache::SavedState& profile = {});
     std::uint32_t warm_start_experts(const ExpertClassCache::SavedState& state,

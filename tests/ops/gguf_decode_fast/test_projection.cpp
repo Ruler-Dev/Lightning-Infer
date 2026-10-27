@@ -17,6 +17,8 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 using namespace infernix;
 using namespace infernix::test;
@@ -37,6 +39,50 @@ struct Shape {
 constexpr std::size_t kInputGuard = 8;
 constexpr std::size_t kOutputGuard = 4;
 constexpr std::uint32_t kSentinel = 0x7FC12345;
+
+struct Case {
+    std::string id;
+    Shape shape;
+};
+
+std::vector<Case> cases(QType format) {
+    std::vector<Case> result = {{"smoke-t1", {1, 256, 1}},
+                                {"smoke-t2", {3, 512, 2, Pattern::Random, true}},
+                                {"smoke-t3", {4, 768, 3}},
+                                {"smoke-t4", {5, 768, 4, Pattern::Random, true}},
+                                {"smoke-t5", {7, 512, 5, Pattern::Cancellation, true}},
+                                {"smoke-t6", {3, 256, 6, Pattern::Random, true}},
+                                {"seams-t17", {5, 768, 17, Pattern::Random, true}},
+                                {"seams-ragged", {31, 1280, 3}},
+                                {"seams-down", {17, 2304, 2, Pattern::Cancellation}},
+                                {"seams-up", {7, 5120, 1}},
+                                {"seams-long", {3, 16384, 1}},
+                                {"sweep-scales", {512, 256, 1, Pattern::Sweep}},
+                                {"seams-t256", {2, 256, 256, Pattern::Basis}},
+                                {"seams-zero", {5, 512, 2, Pattern::Zero}},
+                                {"seams-underflow", {5, 768, 2, Pattern::Underflow, true}},
+                                {"grid-stride", {262145, 256, 1}}};
+    for (int tokens = 1; tokens <= 6; ++tokens) {
+        result.push_back(
+            {"real-up-t" + std::to_string(tokens), {2304, 5120, tokens, Pattern::Random, true}});
+        result.push_back(
+            {"real-down-t" + std::to_string(tokens), {5120, 2304, tokens, Pattern::Random, true}});
+    }
+    if (format == QType::GGUF_IQ1_M || format == QType::GGUF_IQ2_S) {
+        result.push_back({"sweep-codebook",
+                          {format == QType::GGUF_IQ1_M ? 2048 : 1024, 256, 1, Pattern::Sweep}});
+    }
+    if (format == QType::GGUF_MXFP4) {
+        for (int tokens = 1; tokens <= 6; ++tokens) {
+            for (int columns : {32, 96, 288}) {
+                result.push_back(
+                    {"narrow-k" + std::to_string(columns) + "-t" + std::to_string(tokens),
+                     {5, columns, tokens, Pattern::Random, true}});
+            }
+        }
+    }
+    return result;
+}
 
 std::string_view name(QType format) {
     switch (format) {
@@ -90,9 +136,16 @@ void benchmark(QType format, Shape shape, Baseline baseline, Candidate candidate
     }
     std::sort(old_times.begin(), old_times.end());
     std::sort(new_times.begin(), new_times.end());
+    const auto block = gguf_block_shape(format);
+    const auto packed_bytes =
+        std::uint64_t(shape.rows) * (shape.columns / block.elements) * block.bytes;
     std::cout << "{\"kind\":\"benchmark\",\"format\":\"" << name(format)
               << "\",\"N\":" << shape.rows << ",\"K\":" << shape.columns
               << ",\"T\":" << shape.tokens << ",\"baseline_median_us\":" << old_times[3]
+              << ",\"packed_weight_bytes\":" << packed_bytes
+              << ",\"warm_reused_weights\":true,\"samples\":7,\"launches_per_sample\":64"
+              << ",\"columns_share_decode\":"
+              << (shape.tokens >= 2 && shape.tokens <= 6 ? "true" : "false")
               << ",\"candidate_median_us\":" << new_times[3]
               << ",\"baseline_min_us\":" << old_times.front()
               << ",\"baseline_max_us\":" << old_times.back()
@@ -460,12 +513,12 @@ std::uint64_t number(std::string_view text) {
     return result;
 }
 
-void host_checks() {
+void host_checks(std::span<const QType> formats) {
     for (unsigned sign_index = 0; sign_index < 128; ++sign_index) {
         const unsigned signs = sign_index | ((std::popcount(sign_index) & 1U) << 7);
         oracle::require(signs == ksigns_iq2xs[sign_index], "IQ sign parity table mismatch");
     }
-    for (const auto format : oracle::formats) {
+    for (const auto format : formats) {
         const auto layout = gguf_block_shape(format);
         const Shape sweep{format == QType::GGUF_IQ1_M ? 2048 : 1024, 256, 1, Pattern::Sweep};
         const auto encoded = blocks(format, sweep);
@@ -573,7 +626,8 @@ void host_checks() {
             }
         }
     }
-    std::cout << "PASS: host-only seven-format wire/oracle checks, basis T=1..6; no CUDA calls\n";
+    std::cout << "PASS: host-only selected wire/oracle checks, basis T=1..6; formats="
+              << formats.size() << "; no CUDA calls\n";
 }
 
 int extent(std::string_view text) {
@@ -611,6 +665,11 @@ int main(int argc, char** argv) {
         bool measure = false;
         bool original = false;
         bool host_only = false;
+        bool list_only = false;
+        bool help      = false;
+        std::vector<QType> formats;
+        std::string selected_case = "all";
+        int selected_tokens       = 0;
         int device = 0;
         QType original_format = QType::GGUF_IQ2_XS;
         Shape original_shape{1, 256, 1, Pattern::Random, true};
@@ -620,8 +679,31 @@ int main(int argc, char** argv) {
         for (int argument = 1; argument < argc; ++argument) {
             const std::string_view option(argv[argument]);
             if (option == "--benchmark") { measure = true; }
-            else if (option == "--host-only") { host_only = true; }
-            else if (option == "--device") {
+            else if (option == "--host-only") { host_only = true;
+            } else if (option == "--list") {
+                list_only = true;
+            } else if (option == "--help") {
+                help = true;
+            } else if (option == "--format") {
+                oracle::require(argument + 1 < argc, "--format requires a format name");
+                const std::string_view selected(argv[++argument]);
+                const auto found =
+                    std::find_if(oracle::formats.begin(), oracle::formats.end(),
+                                 [&](QType candidate) { return name(candidate) == selected; });
+                oracle::require(found != oracle::formats.end(), "unsupported --format");
+                oracle::require(std::find(formats.begin(), formats.end(), *found) == formats.end(),
+                                "duplicate --format");
+                formats.push_back(*found);
+            } else if (option == "--case") {
+                oracle::require(argument + 1 < argc && selected_case == "all",
+                                "--case requires one case/group");
+                selected_case = argv[++argument];
+                oracle::require(!selected_case.empty(), "empty --case");
+            } else if (option == "--tokens") {
+                oracle::require(argument + 1 < argc && selected_tokens == 0,
+                                "--tokens requires one column count");
+                selected_tokens = extent(argv[++argument]);
+            } else if (option == "--device") {
                 oracle::require(argument + 1 < argc, "--device requires an ordinal");
                 const auto ordinal = number(argv[++argument]);
                 oracle::require(ordinal <= std::numeric_limits<int>::max(), "invalid device ordinal");
@@ -643,12 +725,57 @@ int main(int argc, char** argv) {
                 original_shape.rows = extent(argv[++argument]);
                 original_shape.columns = extent(argv[++argument]);
                 original_shape.tokens = extent(argv[++argument]);
-            } else { throw std::invalid_argument("unknown option"); }
+            } else {
+                throw std::invalid_argument("unknown option");
+            }
         }
+        if (help) {
+            std::cout
+                << "--device N --format FORMAT (repeatable) --case ID_OR_GROUP --tokens T\n"
+                   "Groups: all smoke seams sweep grid real-up real-down narrow(MXFP4)\n"
+                   "--list lists selected cases without CUDA or reading weights\n"
+                   "--host-only [--format FORMAT] checks independent wire/FP64 CPU oracles\n"
+                   "--benchmark measures paired warm GPU launches after conformance\n"
+                   "--original FORMAT FILE BYTE_OFFSET N K T checks bounded original bytes\n"
+                   "--dump NEW_FILE writes selected FP32 results for cross-device comparison\n";
+            return 0;
+        }
+        oracle::require(!original || formats.empty() ||
+                            (formats.size() == 1 && formats.front() == original_format),
+                        "--format conflicts with --original FORMAT");
+        oracle::require(dump_path.empty() || !std::filesystem::exists(dump_path),
+                        "dump destination must be a new file");
+        if (formats.empty()) { formats.assign(oracle::formats.begin(), oracle::formats.end()); }
         if (host_only) {
-            oracle::require(!original && !measure && dump_path.empty(),
-                            "--host-only cannot read originals, benchmark or dump GPU outputs");
-            host_checks();
+            oracle::require(!original && !measure && !list_only && dump_path.empty() &&
+                                selected_case == "all" && selected_tokens == 0,
+                            "--host-only accepts only --format filters");
+            host_checks(formats);
+            return 0;
+        }
+        std::vector<std::pair<QType, Case>> selected;
+        oracle::require(!original || (!list_only && selected_case == "all" && selected_tokens == 0),
+                        "--original does not accept --list/--case/--tokens");
+        if (!original) {
+            for (const auto format : formats) {
+                for (const auto& entry : cases(format)) {
+                    if (selected_case != "all" && entry.id != selected_case &&
+                        !entry.id.starts_with(selected_case + "-")) {
+                        continue;
+                    }
+                    if (selected_tokens && entry.shape.tokens != selected_tokens) { continue; }
+                    selected.emplace_back(format, entry);
+                }
+            }
+            oracle::require(!selected.empty(), "no cases match --format/--case/--tokens");
+        }
+        if (list_only) {
+            oracle::require(!measure && dump_path.empty(), "--list cannot benchmark or dump");
+            for (const auto& [format, entry] : selected) {
+                std::cout << name(format) << " " << entry.id << " N=" << entry.shape.rows
+                          << " K=" << entry.shape.columns << " T=" << entry.shape.tokens << '\n';
+            }
+            std::cout << "selected_cases=" << selected.size() << "; no CUDA calls\n";
             return 0;
         }
         for (const auto format : {QType::BF16, QType::GGUF_Q8_0, QType::GGUF_IQ1_S, QType::GGUF_IQ4_NL}) {
@@ -682,33 +809,14 @@ int main(int argc, char** argv) {
                                                original_shape);
             retain(run_case(original_format, original_shape, encoded, true, measure));
         } else {
-            const std::array shapes = {
-                Shape{1, 256, 1}, Shape{3, 512, 2}, Shape{4, 768, 3},
-                Shape{5, 768, 4, Pattern::Random, true}, Shape{7, 512, 5, Pattern::Cancellation, true},
-                Shape{3, 256, 6, Pattern::Random, true},
-                Shape{5, 768, 17, Pattern::Random, true}, Shape{31, 1280, 3},
-                Shape{17, 2304, 2, Pattern::Cancellation}, Shape{7, 5120, 1},
-                Shape{3, 16384, 1}, Shape{512, 256, 1, Pattern::Sweep},
-                Shape{2, 256, 256, Pattern::Basis}, Shape{5, 512, 2, Pattern::Zero},
-                Shape{5, 768, 2, Pattern::Underflow, true},
-                Shape{2304, 5120, 1}, Shape{5120, 2304, 1}, Shape{262145, 256, 1}};
-            for (const auto format : oracle::formats) {
-                for (const auto shape : shapes) {
-                    retain(run_case(format, shape, blocks(format, shape), false,
-                                    measure && shape.pattern == Pattern::Random && shape.rows < 262145));
-                }
-                if (format == QType::GGUF_IQ1_M || format == QType::GGUF_IQ2_S) {
-                    const Shape sweep{format == QType::GGUF_IQ1_M ? 2048 : 1024, 256, 1, Pattern::Sweep};
-                    retain(run_case(format, sweep, blocks(format, sweep), false, false));
-                }
-                if (format == QType::GGUF_MXFP4) {
-                    for (int tokens = 1; tokens <= 6; ++tokens) {
-                        for (int columns : {32, 96, 288}) {
-                            const Shape narrow{5, columns, tokens, Pattern::Random, true};
-                            retain(run_case(format, narrow, blocks(format, narrow), false, measure));
-                        }
-                    }
-                }
+            for (const auto& [format, entry] : selected) {
+                const auto shape = entry.shape;
+                std::cout << "case_begin format=" << name(format) << " case=" << entry.id
+                          << " N=" << shape.rows << " K=" << shape.columns << " T=" << shape.tokens
+                          << std::endl;
+                retain(
+                    run_case(format, shape, blocks(format, shape), false,
+                             measure && shape.pattern == Pattern::Random && shape.rows < 262145));
             }
         }
         if (!dump_path.empty()) {

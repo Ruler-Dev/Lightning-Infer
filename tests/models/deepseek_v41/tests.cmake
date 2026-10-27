@@ -76,6 +76,7 @@ infernix_add_test(infernix_deepseek_v41_output_session_test
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/frontend/output_session.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/frontend/dsml.cpp"
   LIBRARIES infernix::json)
+include("${CMAKE_CURRENT_LIST_DIR}/resident_decode_profile.cmake")
 infernix_add_test(infernix_deepseek_v41_forward_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_forward.cpp"
   LIBRARIES infernix_model_runtime)

@@ -1508,6 +1508,36 @@ oracle run failed on Windows cp1252 pipe encoding; rerunning with PYTHONUTF8=1
 passes, without changing Windows settings or unrelated tests. Server/public Engine
 GPU execution, resident pinning and full phase-4 numerical gates remain separate.
 
+### Bounded speed qualification preparation, 2026-10-27
+
+The current deliverable remains split K24 resident correctness against all six archived
+logit records, then GPU-qualified decode kernels and public Engine throughput. Qwen has
+GPU priority. No streaming reference, approximate routing or Strata oracle is used.
+
+The standalone original-GGUF candidate now reuses each decoded weight for T=2..6
+while preserving the canonical 64-lane RN accumulation. T=1 is unchanged. The test
+driver selects formats/cases before CUDA and covers actual up/down dimensions for
+each T=1..6. Actual expert inventory remains IQ1_M/IQ2_XXS/IQ2_XS plus shared Q5_K;
+other supported formats are additional coverage. This is not yet a promoted kernel.
+
+Program exposes per-segment RAM/VRAM class occupancy separately from hot-path stats.
+Profile boundaries report exact frame bytes, resident/loading experts and used/capacity
+bytes; the allocator remains byte-budgeted, not maximum-size padded frames. CPU tests
+check leased payload counts against the class report.
+
+A new public Engine harness keeps one resident initialization and prefix cache across
+short/4096-ID requests or supplied conversations, records token intervals, phase wall
+times and weighted second-half decode rate. CPU list/validation opens no artifact and
+uses no CUDA. Synthetic 10-turn prefix fixtures are attribution only, not a realistic
+conversation A/B. Expert source bytes are logical GGUF demand bytes, not physical SSD
+traffic; scopes overlap and first-turn totals can include initial fill.
+
+BelowNormal four-job build passes for server/native/profile/candidate targets. All 23
+selected CPU suites pass in 2.38 s, including three bounded GEMV host/inventory gates.
+Harness validates four short/4K turns (context4104) and ten prefix turns (context298)
+without CUDA. Evidence: phase4-speed-build-20261027.log. GPU execution, real pinning,
+new split logits, throughput, code PPL512 and kernel speed remain unqualified here.
+
 
 
 

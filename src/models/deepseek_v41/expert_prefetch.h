@@ -42,6 +42,7 @@ public:
     void check_error() const;
     void reset_stats();
     Stats stats() const;
+    std::vector<ExpertClassCache::ClassUsage> classes() const;
     SavedState saved_state() const;
     void seed_counts(const SavedState& state, std::uint32_t count_cap);
 

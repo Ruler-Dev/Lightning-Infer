@@ -37,6 +37,11 @@ struct ExpertCacheStats {
     double source_seconds = 0, upload_seconds = 0, wait_seconds = 0;
 };
 
+struct ExpertTierUsage {
+    std::uint64_t device_capacity = 0, host_capacity = 0;
+    std::vector<ExpertClassCache::ClassUsage> device, host;
+};
+
 class ExpertResidency {
 public:
     ExpertResidency(const GgufStorage& storage, std::uint32_t begin, std::uint32_t end,
@@ -64,6 +69,7 @@ public:
     std::uint32_t warm_start(const ExpertClassCache::SavedState& state, std::uint32_t count_cap,
                              std::uint32_t max_keys);
     ExpertCacheStats stats() const;
+    ExpertTierUsage tier_usage() const;
 
 private:
     struct Impl;

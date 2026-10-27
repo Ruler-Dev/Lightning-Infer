@@ -1,4 +1,5 @@
 #include "models/deepseek_v41/program.h"
+#include "models/deepseek_v41/expert_tier_profile.h"
 #include "forward_boundary_oracle.h"
 #include "models/qwen4_exp/program/expert_cache/expert_state.h"
 
@@ -495,6 +496,8 @@ int main(int argc, char** argv) {
             static_cast<unsigned long long>(cache.upload_bytes),
             static_cast<unsigned long long>(cache.landing_bytes));
         if (execution_options.profile) {
+            const auto tiers = program.expert_tiers();
+            emit_expert_tier_profile(tiers);
             std::printf(
                 "profile_host_wall_seconds attention=%.6f shared_experts=%.6f routed_compute=%.6f "
                 "source=%.6f upload=%.6f expert_wait=%.6f layer_trace=%.6f "

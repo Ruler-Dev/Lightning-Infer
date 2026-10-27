@@ -22,6 +22,8 @@ namespace infernix::ops::detail {
  * All three active ranges disjoint. Every positive T, including decode/verify 1..6.
  * No workspace, allocation, synchronization, repacking, activation quantization,
  * or state; caller owns device storage/lifetimes and current-device selection.
+ * T=2..6 specializes a register accumulator per column and decodes each stored
+ * weight once for all columns. T=1 and larger T retain the independent-column kernel.
  * Explicit streams and CUDA Graph capture/replay are supported.
  *
  * Numeric seam: decode stored scales/codes to FP32 without BF16 narrowing;

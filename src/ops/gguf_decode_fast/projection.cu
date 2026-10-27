@@ -153,6 +153,55 @@ __global__ void projection_kernel(const unsigned char* encoded, const __nv_bfloa
     }
 }
 
+template <QType Format, int Tokens, int BlockElements, int BlockBytes>
+__global__ void projection_columns_kernel(const unsigned char* encoded, const __nv_bfloat16* input,
+                                          float* output, int rows, int columns) {
+    __shared__ float upper_warp[kRowsPerCta][Tokens];
+    const int row_in_cta        = threadIdx.x / kThreadsPerRow;
+    const int thread_in_row     = threadIdx.x % kThreadsPerRow;
+    const int lane              = thread_in_row % 32;
+    const int warp              = thread_in_row / 32;
+    const std::size_t row_bytes = std::size_t(columns / BlockElements) * BlockBytes;
+    const std::int64_t stride   = std::int64_t(gridDim.x) * kRowsPerCta;
+    for (std::int64_t base = std::int64_t(blockIdx.x) * kRowsPerCta; base < rows; base += stride) {
+        const auto row     = base + row_in_cta;
+        float sums[Tokens] = {};
+        if (row < rows) {
+            const auto* source = encoded + std::size_t(row) * row_bytes;
+            for (int start = 0; start < columns; start += BlockElements, source += BlockBytes) {
+#pragma unroll
+                for (int column = thread_in_row; column < BlockElements; column += kThreadsPerRow) {
+                    const float decoded = decode_value<Format>(source, column);
+#pragma unroll
+                    for (int token = 0; token < Tokens; ++token) {
+                        const float value =
+                            __bfloat162float(input[std::size_t(token) * columns + start + column]);
+                        sums[token] = __fadd_rn(sums[token], __fmul_rn(decoded, value));
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int token = 0; token < Tokens; ++token) {
+#pragma unroll
+            for (int offset = 16; offset; offset >>= 1) {
+                sums[token] =
+                    __fadd_rn(sums[token], __shfl_down_sync(0xFFFFFFFFU, sums[token], offset));
+            }
+            if (warp == 1 && lane == 0) { upper_warp[row_in_cta][token] = sums[token]; }
+        }
+        __syncthreads();
+        if (thread_in_row == 0 && row < rows) {
+#pragma unroll
+            for (int token = 0; token < Tokens; ++token) {
+                output[std::size_t(token) * rows + row] =
+                    __fadd_rn(sums[token], upper_warp[row_in_cta][token]);
+            }
+        }
+        if (base + stride < rows) { __syncthreads(); }
+    }
+}
+
 void require(bool condition, const char* message) {
     if (!condition) {
         throw std::invalid_argument(std::string("GGUF FP32 register projection: ") + message);
@@ -225,7 +274,36 @@ bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight, Tensor&
     const auto* encoded = static_cast<const unsigned char*>(weight.qdata);
     const auto* activations = static_cast<const __nv_bfloat16*>(input.data);
     auto* result = static_cast<float*>(output.data);
-    const auto launch = [&]<QType Format>() {
+    const auto launch       = [&]<QType Format>() {
+        const auto columns_grid   = static_cast<unsigned>(std::min<std::int64_t>(
+            (std::int64_t(weight.n) + kRowsPerCta - 1) / kRowsPerCta, 65535));
+        const auto launch_columns = [&]<int Tokens>() {
+            projection_columns_kernel<Format, Tokens, gguf_block_shape(Format).elements,
+                                      gguf_block_shape(Format).bytes>
+                <<<columns_grid, kRowsPerCta * kThreadsPerRow, 0, stream>>>(
+                    encoded, activations, result, weight.n, weight.k);
+        };
+        switch (input.ne[1]) {
+        case 1:
+            break;
+        case 2:
+            launch_columns.template operator()<2>();
+            return;
+        case 3:
+            launch_columns.template operator()<3>();
+            return;
+        case 4:
+            launch_columns.template operator()<4>();
+            return;
+        case 5:
+            launch_columns.template operator()<5>();
+            return;
+        case 6:
+            launch_columns.template operator()<6>();
+            return;
+        default:
+            break;
+        }
         projection_kernel<Format, gguf_block_shape(Format).elements, gguf_block_shape(Format).bytes>
             <<<grid, kRowsPerCta * kThreadsPerRow, 0, stream>>>(
             encoded, activations, result, weight.n, weight.k, jobs);

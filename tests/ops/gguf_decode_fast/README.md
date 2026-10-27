@@ -1,5 +1,74 @@
 # Original-GGUF FP32 projection candidate (phase 4)
 
+## October 27 sidecar: bounded qualification and exact column reuse
+
+This revision is source-only: no build, linked CPU gate, CUDA run or performance
+measurement was executed by the sidecar. MAIN owns the integrated build and lock.
+No public Ops or forward dispatch was changed. Earlier compiled evidence below
+does not qualify the new multi-column specializations or this revised driver.
+
+The actual four original shard headers were read without weight payloads
+(5,315,726 descriptor/metadata bytes, excluding padding). Routed banks are exactly
+60 IQ1_M (29), 42 IQ2_XXS (16), 18 IQ2_XS (17); all 120 shared banks are Q5_K (13).
+The artifact gguf_storage.json agrees. IQ2_S, IQ3_XXS and MXFP4 remain supported
+extras, not requirements invented for the present expert inventory.
+
+The existing T=1 candidate kernel is retained. T=2..6 adds one accumulator per
+column and decodes each original weight once for all columns. The 64-lane per-dot
+visitation, RN multiply/add, two-warp tree and FP32 output boundary stay unchanged;
+there is no activation quantization or FMA. T>6 retains the previous kernel.
+Expected benefit is reduced decode/packed-load instruction work for verification,
+not a measured speedup: the weight-decode part can ideally shrink by up to T,
+while dot work still grows with T. Costs: 35 additional format/column kernel
+instantiations, 2..6 accumulators per thread, shared upper-warp storage 32..96 B
+instead of 16 B, fewer independent CTAs, possible register/occupancy regression.
+Small N can lose parallelism; T=1 has no claimed new arithmetic speedup. Benchmark
+each GPU independently and retain every slowdown before considering promotion.
+
+Short-run selection (names case-sensitive): repeat --format, select --case by
+exact ID or group, optionally --tokens. Groups: smoke, seams, sweep, grid,
+real-up, real-down, narrow (MXFP4 only). --list and --host-only return before
+CUDA availability/device queries; empty/mistyped selections fail, never pass.
+Real-up/down cover N,K=2304,5120 and 5120,2304 for every T=1..6 with graph replay.
+All existing independent bytes/FP64, baseline/public bitwise, single-column seam,
+guard and original-byte preservation checks remain active for selected cases.
+
+After MAIN builds infernix_gguf_decode_fast_test, CPU-only commands:
+
+    $exe = 'C:\AI\infernix\deepseek\build-windows\bin\infernix_gguf_decode_fast_test.exe'
+    & $exe --host-only
+    & $exe --format Q5_K --case real-up --list
+    ctest --test-dir C:\AI\infernix\deepseek\build-windows -R '^infernix_gguf_decode_fast_(host|case_inventory|empty_selection)_test$' --output-on-failure
+
+Future GPU windows, MAIN only, full external guard/lock and 70 numerics SMs:
+
+    & $exe --device 0 --format IQ1_M --format IQ2_XXS --format IQ2_XS --format Q5_K --case smoke
+    & $exe --device 1 --format IQ1_M --format IQ2_XXS --format IQ2_XS --format Q5_K --case smoke
+    & $exe --device 0 --format IQ2_XS --case real-up-t6 --benchmark --dump C:\AI\infernix\lightning-infer-ds4\fast-iq2xs-up-t6-gpu0.f32
+    & $exe --device 1 --format IQ2_XS --case real-up-t6 --benchmark --dump C:\AI\infernix\lightning-infer-ds4\fast-iq2xs-up-t6-gpu1.f32
+
+Use the same selected ID on both GPUs and compare complete dumps. Repeat the
+real-up/down groups per required format and T; these independent invocations
+permit releasing the GPU lock between short windows. No-argument full sweeps
+now include more real-shape columns; do not assume they fit a short window.
+--benchmark still runs conformance first, then 8 paired warmups and 7 alternating
+samples of 64 launches. JSON includes original packed bytes and reuse selection.
+Weights are warm/reused, often L2-resident: timings are not SSD/RAM transfer,
+cold HBM bandwidth, CPU miss, forward throughput or end-to-end tok/s.
+
+Real Q5_K shared expert layer 0, original shard 4, verified header descriptors:
+
+    $shared = 'C:\AI\models\deepseek-v4.1\deepseek-v4.1-flash-IST-DAS-2.00bpw\DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00004-of-00004.gguf'
+    & $exe --device 0 --original Q5_K $shared 14917684096 2304 5120 6 --benchmark
+    & $exe --device 0 --original Q5_K $shared 14925794176 5120 2304 6 --benchmark
+    & $exe --device 0 --original Q5_K $shared 14933904256 2304 5120 6 --benchmark
+
+Those are gate, down, up respectively: exactly 8,110,080 original bytes each,
+one bounded read per invocation, no full-bank load or per-token disk streaming.
+Repeat on device 1; use T=1..5 as needed. Paths/offsets are deliberately explicit,
+not inferred from a glob or an unrelated Strata table. --original rejects a
+conflicting --format and does not combine with synthetic case/token filters.
+
 MAIN integration checkpoint, October 26, 2026: all seven format candidates compile and link;
 --host-only passes without CUDA initialization. This checks wire/oracle fixtures only, not GPU
 execution or performance. Full build/CPU evidence is in
@@ -188,3 +257,8 @@ graph latency, opt-in public-route timing or whole-Engine throughput.
   compile time, occupancy or latency; small-N/high-T reuse remains unmeasured.
 - No speed, acceptance-rate, end-to-end quality or Qwen parity claim is made.
   Fixed GGML tables retain their existing third_party/ggml-quants/LICENSE.
+
+October 27 integrated build checkpoint: standalone T=2..6 candidate and bounded driver
+compile/link in phase4-speed-build-20261027.log. Host/inventory/empty-selection tests
+pass (3/3; combined selected CPU gate 23/23). CUDA correctness and speed still require
+the guarded GPU windows; no public dispatch or forward promotion occurred.

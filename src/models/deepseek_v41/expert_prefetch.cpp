@@ -427,6 +427,11 @@ ExpertPrefetch::Stats ExpertPrefetch::stats() const {
     return result;
 }
 
+std::vector<ExpertClassCache::ClassUsage> ExpertPrefetch::classes() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->cache.classes();
+}
+
 ExpertPrefetch::SavedState ExpertPrefetch::saved_state() const {
     std::lock_guard lock(impl_->mutex);
     impl_->rethrow();

@@ -1769,6 +1769,15 @@ void Program::reset_memory_peaks() noexcept {
     for (const auto& segment : impl_->segments) { segment->workspace.reset_peak(); }
 }
 
+std::vector<ExpertTierUsage> Program::expert_tiers() const {
+    std::vector<ExpertTierUsage> result;
+    result.reserve(impl_->segments.size());
+    for (const auto& segment : impl_->segments) {
+        result.push_back(segment->residency ? segment->residency->tier_usage() : ExpertTierUsage{});
+    }
+    return result;
+}
+
 ProgramStats Program::stats() const {
     ProgramStats result;
     result.handoff_seconds = impl_->handoff_seconds;

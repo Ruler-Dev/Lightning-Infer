@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/deepseek_v41/program.h"
+#include "models/deepseek_v41/expert_tier_profile.h"
 
 #include <cstdio>
 
@@ -8,6 +9,8 @@ namespace infernix::runtime {
 
 inline void emit_deepseek_v41_profile(const models::deepseek_v41::Program& program) noexcept {
     try {
+        const auto tiers = program.expert_tiers();
+        models::deepseek_v41::emit_expert_tier_profile(tiers);
         const auto segments = program.segment_stats();
         for (std::size_t index = 0; index < segments.size(); ++index) {
             const auto& state = segments[index];
