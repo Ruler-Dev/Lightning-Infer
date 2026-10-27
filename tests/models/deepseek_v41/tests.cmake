@@ -119,6 +119,20 @@ infernix_add_op_test(infernix_deepseek_v41_expert_test
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/config.cpp"
   LIBRARIES infernix_artifact infernix_ops infernix_gguf_blocks_cpu)
 set_tests_properties(infernix_deepseek_v41_expert_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE TIMEOUT 900)
+infernix_add_test(infernix_deepseek_v41_canonical_block_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/cpu/test_canonical_block_decode.cpp"
+  LIBRARIES infernix_deepseek_canonical_cpu)
+target_include_directories(infernix_deepseek_v41_canonical_block_test PRIVATE
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
+set_property(TARGET infernix_deepseek_v41_canonical_block_test PROPERTY INTERPROCEDURAL_OPTIMIZATION FALSE)
+if(MSVC)
+  target_compile_options(infernix_deepseek_v41_canonical_block_test PRIVATE /fp:strict /GL-)
+else()
+  target_compile_options(infernix_deepseek_v41_canonical_block_test PRIVATE
+    -fno-fast-math -ffp-contract=off -frounding-math -fno-lto)
+endif()
+set_tests_properties(infernix_deepseek_v41_canonical_block_test PROPERTIES
+  LABELS "cpu" SKIP_RETURN_CODE 77 TIMEOUT 180)
 infernix_add_test(infernix_deepseek_v41_engram_hash_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engram_hash.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/engram_hash.cpp"

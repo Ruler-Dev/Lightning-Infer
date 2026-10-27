@@ -19,6 +19,7 @@ struct CpuMissOptions {
     double cpu_margin                  = 0.9;
     std::uint32_t calibration_interval = 64;
     std::uint32_t workers              = 1;
+    bool fast_blocks                   = false;
 };
 
 class CpuMissPolicy {

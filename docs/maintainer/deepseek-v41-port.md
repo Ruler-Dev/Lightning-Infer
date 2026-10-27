@@ -1578,6 +1578,16 @@ The first public profile initialized its resident Engine once (643.767 s), then 
 
 The borrow path now copies the parent payload and rebases both parent and packed pointer while preserving the packed offset. The new pure Host helper rejects undersized/null/misaligned destinations and invalid parent bounds; the existing prefill-memory CPU test covers preservation of metadata and nonzero packed offsets. The selected four-job BelowNormal build and all 23 CPU tests passed (1.45 s). GPU layer-walk qualification is still pending the next shared-lock window. No stored model bytes or quantized arithmetic change.
 
+### 2026-10-27 04:10 — exact CPU miss block acceleration
+
+The resident K24 profile identified CPU miss compute as the dominant measured native scope (22.955 s across two six-position passes). Add a DeepSeek-only opt-in block decoder, selected outside the block loop, for IQ1_M/IQ2_XXS/IQ2_XS. AVX2 decoding preserves canonical projection reduction order and uses no FMA/reassociation. Defaults and Qwen are unchanged. Native flag: --cpu-fast-blocks. Engine: INFERNIX_DEEPSEEK_CPU_FAST_BLOCKS=1, with per-segment overrides.
+
+Qualification: 205,539 block cases, exhaustive half headers, independent field oracle, original decoder bitwise checks, seams/nonfinite cases; full projection/expert tests cover both paths. BelowNormal four-job integration build and 24/24 selected CPU tests pass (2.53 s).
+
+Synthetic full expert ABBA, K5120/M2304/T1, six workers: baseline/fast averages IQ1_M 13.5706/1.972385 ms (6.88x), IQ2_XXS 23.17405/1.65632 ms (13.99x), IQ2_XS 23.90015/1.94694 ms (12.28x). Output checksums match in every arm. These are CPU expert microbenchmarks, not end-to-end token rates. Logs: phase4-cpu-expert-{a1,b1,b2,a2}-20261027.log and phase4-speed-cpu-fast-build-20261027.log in the external evidence directory.
+
+Public Engine short/4K GPU qualification with borrowed-parent relocation plus the fast CPU flag remains pending; no throughput claim yet.
+
 
 
 

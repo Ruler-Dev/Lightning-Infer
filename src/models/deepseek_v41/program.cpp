@@ -707,7 +707,7 @@ struct SegmentExecution {
             const auto started = std::chrono::steady_clock::now();
             cpu::canonical_expert_avx2(weights[0], weights[1], weights[2], host_input, host_output,
                                        static_cast<std::size_t>(input.ne[1]), c.swiglu_limit,
-                                       options.cpu_miss.workers);
+                                       options.cpu_miss.workers, options.cpu_miss.fast_blocks);
             const auto seconds =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
             counters.cpu_miss_seconds += seconds;

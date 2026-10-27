@@ -1,4 +1,5 @@
 #include "models/deepseek_v41/cpu/canonical_projection.h"
+#include "models/deepseek_v41/cpu/canonical_block_decode_avx2.h"
 #include "ops/linear/gguf/blocks_cpu.h"
 
 #include <algorithm>
@@ -28,10 +29,12 @@ namespace infernix::models::deepseek_v41::cpu::detail {
 void canonical_projection_tile_avx2_unchecked(QType format, const std::byte* packed_rows,
                                               const std::uint16_t* input, float* output,
                                               std::size_t rows, std::size_t columns,
-                                              std::size_t tokens, std::size_t output_stride) {
+                                              std::size_t tokens, std::size_t output_stride,
+                                              bool fast_blocks) {
     constexpr std::size_t tile_rows   = 8;
     constexpr std::size_t tile_tokens = 6;
     constexpr std::size_t lanes       = 64;
+    const auto decoder = fast_blocks ? canonical_block_decoder_avx2_unchecked(format) : nullptr;
     const auto block                  = gguf_block_shape(format);
     const auto blocks_per_row         = columns / 256;
     const auto row_bytes              = blocks_per_row * block.bytes;
@@ -56,10 +59,13 @@ void canonical_projection_tile_avx2_unchecked(QType format, const std::byte* pac
                 }
             }
             for (std::size_t row = 0; row < rows; ++row) {
-                ops::gguf::decode_blocks(
-                    format,
-                    {packed_rows + row * row_bytes + block_index * block.bytes, block.bytes},
-                    decoded);
+                const auto* packed_block =
+                    packed_rows + row * row_bytes + block_index * block.bytes;
+                if (decoder) {
+                    decoder(packed_block, decoded.data());
+                } else {
+                    ops::gguf::decode_blocks(format, {packed_block, block.bytes}, decoded);
+                }
                 for (std::size_t token = 0; token < token_count; ++token) {
                     for (std::size_t lane = 0; lane < lanes; lane += 8) {
                         auto sums = _mm256_load_ps(partials[row][token] + lane);

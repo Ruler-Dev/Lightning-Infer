@@ -17,7 +17,7 @@ void canonical_projection_avx2(QType format, std::span<const std::byte> packed_r
                                std::span<const std::uint16_t> input_tk,
                                std::span<float> output_tn, std::size_t rows_n,
                                std::size_t columns_k, std::size_t tokens_t,
-                               unsigned workers = 1);
+                               unsigned workers = 1, bool fast_blocks = false);
 
 namespace detail {
 

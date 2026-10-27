@@ -58,11 +58,15 @@ void check_projection(const PackedMatrix& matrix, std::span<const std::uint16_t>
                               matrix.columns, tokens);
     exact(output, expected);
     const unsigned maximum_workers = all_workers ? canonical_projection_max_workers : 1;
-    for (unsigned workers = 1; workers <= maximum_workers; ++workers) {
-        std::fill(output.begin(), output.end(), canary);
-        canonical_projection_avx2(matrix.format, matrix.bytes(), input, output, matrix.rows,
-                                  matrix.columns, tokens, workers);
-        exact(output, expected);
+    for (const bool fast_blocks : {false, true}) {
+        for (unsigned workers = 1; workers <= maximum_workers; ++workers) {
+            std::fill(output.begin(), output.end(), canary);
+            canonical_projection_avx2(matrix.format, matrix.bytes(), input, output, matrix.rows,
+                                      matrix.columns, tokens, workers, fast_blocks);
+            exact(output, expected);
+            require(storage.front() == canary && storage.back() == canary,
+                    "projection wrote output canary");
+        }
     }
     require(storage.front() == canary && storage.back() == canary,
             "projection wrote output canary");
@@ -76,17 +80,19 @@ void projection_cases() {
         for (const std::size_t columns : {256, 512, 2304, 5120}) {
             const auto matrix = make_matrix(format, 9, columns);
             qualify_decoder(matrix);
-            for (std::size_t tokens = 1; tokens <= 6; ++tokens) {
+            for (std::size_t tokens = 1; tokens <= 7; ++tokens) {
                 const auto input = make_input(columns, tokens);
                 std::cout << "projection format=" << static_cast<unsigned>(format)
                           << " K=" << columns << " T=" << tokens << '\n';
-                check_projection(matrix, input, tokens);
+                check_projection(matrix, input, tokens, true);
             }
         }
         for (const std::size_t rows : {1, 7, 8, 17, 41}) {
             const auto matrix = make_matrix(format, rows, 512);
-            const auto input  = make_input(512, 7);
-            check_projection(matrix, input, 7, true);
+            for (std::size_t tokens = 1; tokens <= 7; ++tokens) {
+                const auto input = make_input(512, tokens);
+                check_projection(matrix, input, tokens, true);
+            }
         }
         const auto matrix = make_matrix(format, 9, 256);
         const auto input  = make_input(256, 13);
@@ -110,9 +116,12 @@ void basis_and_subnormals() {
         input[0] = 1;
         check_projection(matrix, input, 1);
         std::array<float, 1> output;
-        canonical_projection_avx2(format, matrix.bytes(), input, output, 1, 256, 1);
-        const auto bits = std::bit_cast<std::uint32_t>(output[0]) & 0x7FFFFFFFU;
-        require(bits != 0 && bits < 0x00800000U, "BF16/FP32 subnormal was flushed");
+        for (const bool fast_blocks : {false, true}) {
+            canonical_projection_avx2(format, matrix.bytes(), input, output, 1, 256, 1, 1,
+                                      fast_blocks);
+            const auto bits = std::bit_cast<std::uint32_t>(output[0]) & 0x7FFFFFFFU;
+            require(bits != 0 && bits < 0x00800000U, "BF16/FP32 subnormal was flushed");
+        }
         input[0] = 0x8001;
         check_projection(matrix, input, 1);
 
@@ -145,10 +154,12 @@ void projection_rejections() {
                             std::span<const std::uint16_t> activations, std::span<float> result,
                             std::size_t rows, std::size_t columns, std::size_t tokens,
                             unsigned workers = 1) {
-        rejects([&] {
-            canonical_projection_avx2(format, packed, activations, result, rows, columns, tokens,
-                                      workers);
-        });
+        for (const bool fast_blocks : {false, true}) {
+            rejects([&] {
+                canonical_projection_avx2(format, packed, activations, result, rows, columns,
+                                          tokens, workers, fast_blocks);
+            });
+        }
         require(output[0] == canary && output[1] == canary, "rejected projection wrote output");
     };
     const auto valid_input  = std::span(input).first(256);
@@ -196,21 +207,25 @@ void float_environment_cases() {
     std::vector<float> output(expected.size());
     for (const auto rounding : {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO}) {
         for (const auto flush : {0U, 0x0040U, 0x8000U, 0x8040U}) {
-            for (const unsigned workers : {1U, 6U}) {
-                const SavedEnvironment saved;
-                require(std::fesetround(rounding) == 0, "cannot select test rounding mode");
-                std::feraiseexcept(FE_INEXACT);
-                _mm_setcsr((_mm_getcsr() & ~0x8040U) | flush);
-                const auto before_mxcsr = _mm_getcsr();
-                const auto before_flags = std::fetestexcept(FE_ALL_EXCEPT);
-                canonical_projection_avx2(matrix.format, matrix.bytes(), input, output, 41, 256, 2,
-                                          workers);
-                require(_mm_getcsr() == before_mxcsr, "projection did not restore complete MXCSR");
-                require(std::fegetround() == rounding,
-                        "projection did not restore caller rounding");
-                require(std::fetestexcept(FE_ALL_EXCEPT) == before_flags,
-                        "projection did not restore floating-point status flags");
-                exact(output, expected);
+            for (const bool fast_blocks : {false, true}) {
+                for (unsigned workers = 1; workers <= canonical_projection_max_workers; ++workers) {
+                    const SavedEnvironment saved;
+                    require(std::fesetround(rounding) == 0, "cannot select test rounding mode");
+                    std::feraiseexcept(FE_INEXACT);
+                    _mm_setcsr((_mm_getcsr() & ~0x8040U) | flush);
+                    const auto before_mxcsr = _mm_getcsr();
+                    const auto before_flags = std::fetestexcept(FE_ALL_EXCEPT);
+                    std::fill(output.begin(), output.end(), canary);
+                    canonical_projection_avx2(matrix.format, matrix.bytes(), input, output, 41,
+                                              256, 2, workers, fast_blocks);
+                    require(_mm_getcsr() == before_mxcsr,
+                            "projection did not restore complete MXCSR");
+                    require(std::fegetround() == rounding,
+                            "projection did not restore caller rounding");
+                    require(std::fetestexcept(FE_ALL_EXCEPT) == before_flags,
+                            "projection did not restore floating-point status flags");
+                    exact(output, expected);
+                }
             }
         }
     }
@@ -262,16 +277,30 @@ void expert_cases() {
                 canonical_expert_avx2(gate.view(), up.view(), down.view(), input, output, tokens,
                                       limit);
                 exact(output, expected);
-                if (tokens == 7 && limit == 10.0F) {
-                    const SavedEnvironment saved;
-                    std::fesetround(FE_UPWARD);
-                    _mm_setcsr(_mm_getcsr() | 0x8040U);
-                    const auto before = _mm_getcsr();
-                    canonical_expert_avx2(gate.view(), up.view(), down.view(), input, output,
-                                          tokens, limit, 6);
-                    require(_mm_getcsr() == before && std::fegetround() == FE_UPWARD,
-                            "expert did not restore caller FP environment");
-                    exact(output, expected);
+                for (const bool fast_blocks : {false, true}) {
+                    for (unsigned workers = 1; workers <= canonical_projection_max_workers;
+                         ++workers) {
+                        const SavedEnvironment saved;
+                        if (tokens == 7 && limit == 10.0F) {
+                            require(std::fesetround(FE_UPWARD) == 0,
+                                    "cannot select expert test rounding mode");
+                            std::feraiseexcept(FE_INEXACT);
+                            _mm_setcsr(_mm_getcsr() | 0x8040U);
+                        }
+                        const auto before_mxcsr = _mm_getcsr();
+                        const auto before_round = std::fegetround();
+                        const auto before_flags = std::fetestexcept(FE_ALL_EXCEPT);
+                        std::fill(output.begin(), output.end(), canary);
+                        canonical_expert_avx2(gate.view(), up.view(), down.view(), input, output,
+                                              tokens, limit, workers, fast_blocks);
+                        require(_mm_getcsr() == before_mxcsr &&
+                                    std::fegetround() == before_round &&
+                                    std::fetestexcept(FE_ALL_EXCEPT) == before_flags,
+                                "expert did not restore caller FP environment");
+                        exact(output, expected);
+                        require(storage.front() == canary && storage.back() == canary,
+                                "expert wrote output canary");
+                    }
                 }
                 require(storage.front() == canary && storage.back() == canary,
                         "expert wrote output canary");
@@ -292,9 +321,12 @@ void expert_rejections() {
     const auto invoke = [&](Weight gate, Weight up, Weight down,
                             std::span<const std::uint16_t> activations, std::span<float> result,
                             std::size_t tokens, float limit = 10.0F, unsigned workers = 1) {
-        rejects([&] {
-            canonical_expert_avx2(gate, up, down, activations, result, tokens, limit, workers);
-        });
+        for (const bool fast_blocks : {false, true}) {
+            rejects([&] {
+                canonical_expert_avx2(gate, up, down, activations, result, tokens, limit, workers,
+                                      fast_blocks);
+            });
+        }
         require(
             std::all_of(output.begin(), output.end(), [](float value) { return value == canary; }),
             "rejected expert wrote output");
@@ -370,13 +402,14 @@ unsigned positive_argument(const char* argument, unsigned maximum) {
     return value;
 }
 
-void benchmark(unsigned workers, unsigned iterations) {
+void benchmark(unsigned workers, unsigned iterations, bool fast_blocks) {
     constexpr std::size_t hidden = 5120;
     constexpr std::size_t width  = 2304;
     const auto input             = make_input(hidden, 1);
     std::vector<float> output(hidden);
     std::cout << "synthetic original-byte CPU expert K=5120 M=2304 T=1 workers=" << workers
-              << " iterations=" << iterations << " (no oracle/model/GPU in timing)\n";
+              << " iterations=" << iterations << " fast_blocks=" << fast_blocks
+              << " (no oracle/model/GPU in timing)\n";
     for (const auto format : formats) {
         const auto gate = make_matrix(format, width, hidden, 0x11111U);
         const auto up   = make_matrix(format, width, hidden, 0x22222U);
@@ -384,7 +417,7 @@ void benchmark(unsigned workers, unsigned iterations) {
         const auto run  = [&] {
             const auto start = std::chrono::steady_clock::now();
             canonical_expert_avx2(gate.view(), up.view(), down.view(), input, output, 1, 10.0F,
-                                  workers);
+                                  workers, fast_blocks);
             return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                              start)
                 .count();
@@ -397,7 +430,8 @@ void benchmark(unsigned workers, unsigned iterations) {
             require(std::isfinite(value), "nonfinite synthetic benchmark output");
             checksum = (checksum ^ std::bit_cast<std::uint32_t>(value)) * 1099511628211ULL;
         }
-        std::cout << "format=" << static_cast<unsigned>(format) << " first_ms=" << first_ms
+        std::cout << "format=" << static_cast<unsigned>(format) << " fast_blocks=" << fast_blocks
+                  << " first_ms=" << first_ms
                   << " reused_pool_mean_ms=" << total_ms / iterations
                   << " output_checksum=" << checksum << '\n';
     }
@@ -415,11 +449,13 @@ int main(int argc, char** argv) {
         require(std::fesetround(FE_TONEAREST) == 0, "cannot establish test RN");
         _mm_setcsr((_mm_getcsr() & ~0xE040U) | 0x1F80U);
         if (argc > 1) {
-            require(std::string_view(argv[1]) == "--benchmark" && argc <= 4,
-                    "usage: test_canonical_projection [--benchmark [workers=1] [iterations=1]]");
+            const std::string_view command(argv[1]);
+            require((command == "--benchmark" || command == "--benchmark-fast") && argc <= 4,
+                    "usage: test_canonical_projection "
+                    "[--benchmark|--benchmark-fast [workers=1] [iterations=1]]");
             const auto workers    = argc > 2 ? positive_argument(argv[2], 6) : 1;
             const auto iterations = argc > 3 ? positive_argument(argv[3], 20) : 1;
-            benchmark(workers, iterations);
+            benchmark(workers, iterations, command == "--benchmark-fast");
             return 0;
         }
         projection_rejections();
@@ -429,7 +465,8 @@ int main(int argc, char** argv) {
         float_environment_cases();
         activation_cases();
         expert_cases();
-        std::cout << "canonical CPU projection/expert exact-oracle checks passed\n";
+        std::cout << "canonical CPU projection/expert exact-oracle checks passed "
+                     "for fast_blocks=false,true\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

@@ -201,6 +201,9 @@ void sampling_and_contract() {
     engine.expert_ram_bytes = 1024;
     std::map<std::string, std::string> environment{{"INFERNIX_DEEPSEEK_EXPERT_VRAM_BYTES", "4096"},
                                                    {"INFERNIX_DEEPSEEK_CPU_WORKERS", "6"},
+                                                   {"INFERNIX_DEEPSEEK_CPU_FAST_BLOCKS", "1"},
+                                                   {"INFERNIX_DEEPSEEK_CPU_FAST_BLOCKS_0", "0"},
+                                                   {"INFERNIX_DEEPSEEK_FAST_EXPERTS", "1"},
                                                    {"INFERNIX_DEEPSEEK_CPU_MISS_1", "upload"},
                                                    {"INFERNIX_DEEPSEEK_PROMOTION_BYTES", "64"}};
     const auto read = [&](std::string_view name) -> std::optional<std::string> {
@@ -216,6 +219,12 @@ void sampling_and_contract() {
     require(native.cpu_miss.workers == 6 && native.segment_cpu_miss.size() == 2 &&
                 native.segment_cpu_miss[1].mode == models::deepseek_v41::CpuMissMode::upload,
             "global and segment CPU options");
+    require(native.fast_experts && native.cpu_miss.fast_blocks &&
+                !native.segment_cpu_miss[0].fast_blocks && native.segment_cpu_miss[1].fast_blocks,
+            "measured exact fast paths are explicit and preserve segment overrides");
+    environment["INFERNIX_DEEPSEEK_CPU_FAST_BLOCKS"] = "2";
+    rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
+    environment["INFERNIX_DEEPSEEK_CPU_FAST_BLOCKS"] = "1";
     environment["INFERNIX_DEEPSEEK_EXPERT_VRAM_BYTES_0"] = "512";
     const auto split = runtime::deepseek_v41_native_options(engine, read);
     require(split.segment_experts.size() == 2 && split.segment_experts[0].device_bytes == 512 &&

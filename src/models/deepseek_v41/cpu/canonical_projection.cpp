@@ -31,7 +31,8 @@ namespace detail {
 void canonical_projection_tile_avx2_unchecked(QType format, const std::byte* packed_rows,
                                               const std::uint16_t* input, float* output,
                                               std::size_t rows, std::size_t columns,
-                                              std::size_t tokens, std::size_t output_stride);
+                                              std::size_t tokens, std::size_t output_stride,
+                                              bool fast_blocks);
 
 CanonicalFloatEnvironment::CanonicalFloatEnvironment() : saved_mxcsr_(_mm_getcsr()) {
     if (std::feholdexcept(&saved_environment_) != 0) {
@@ -183,7 +184,7 @@ bool canonical_projection_avx2_available() noexcept {
 void canonical_projection_avx2(QType format, std::span<const std::byte> packed_rows_nk,
                                std::span<const std::uint16_t> input_tk, std::span<float> output_tn,
                                std::size_t rows_n, std::size_t columns_k, std::size_t tokens_t,
-                               unsigned workers) {
+                               unsigned workers, bool fast_blocks) {
     if (format != QType::GGUF_IQ1_M && format != QType::GGUF_IQ2_XXS &&
         format != QType::GGUF_IQ2_XS) {
         throw std::invalid_argument("canonical projection requires IQ1_M, IQ2_XXS or IQ2_XS");
@@ -227,7 +228,7 @@ void canonical_projection_avx2(QType format, std::span<const std::byte> packed_r
                 detail::canonical_projection_tile_avx2_unchecked(
                     format, packed_rows_nk.data() + first * row_bytes, input_tk.data(),
                     output_tn.data() + first, std::min(tile_rows, rows_n - first), columns_k,
-                    tokens_t, rows_n);
+                    tokens_t, rows_n, fast_blocks);
             }
         } catch (...) { failures[worker] = std::current_exception(); }
     };

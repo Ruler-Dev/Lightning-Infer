@@ -109,6 +109,7 @@ int main(int argc, char** argv) {
             if (argument == "--expert-host-auto") { execution_options.experts.host_auto = true; }
             if (argument == "--expert-initialize") { expert_initialize = true; }
             if (argument == "--expert-fast") { execution_options.fast_experts = true; }
+            if (argument == "--cpu-fast-blocks") { execution_options.cpu_miss.fast_blocks = true; }
             if (argument == "--expert-device-auto") {
                 execution_options.experts.device_auto = true;
             }

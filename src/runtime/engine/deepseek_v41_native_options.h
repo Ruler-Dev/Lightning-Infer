@@ -74,6 +74,7 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         cpu.gpu_gflops = real_value(key("GPU_GFLOPS"), cpu.gpu_gflops);
         cpu.cpu_load   = real_value(key("CPU_LOAD"), cpu.cpu_load);
         cpu.cpu_margin = real_value(key("CPU_MARGIN"), cpu.cpu_margin);
+        cpu.fast_blocks = flag(key("CPU_FAST_BLOCKS"), cpu.fast_blocks);
         const auto calibration =
             unsigned_value(key("CPU_CALIBRATION_INTERVAL"), cpu.calibration_interval);
         const auto workers = unsigned_value(key("CPU_WORKERS"), cpu.workers);

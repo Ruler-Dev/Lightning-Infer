@@ -81,7 +81,8 @@ float widen_bf16(std::uint16_t bits) noexcept {
 
 void canonical_expert_avx2(const Weight& gate, const Weight& up, const Weight& down,
                            std::span<const std::uint16_t> input_tk, std::span<float> output_tn,
-                           std::size_t tokens_t, float swiglu_limit, unsigned workers) {
+                           std::size_t tokens_t, float swiglu_limit, unsigned workers,
+                           bool fast_blocks) {
     const auto gate_bytes = packed_view(gate);
     const auto up_bytes   = packed_view(up);
     const auto down_bytes = packed_view(down);
@@ -131,9 +132,9 @@ void canonical_expert_avx2(const Weight& gate, const Weight& up, const Weight& d
         const auto ups         = std::span(up_scratch).first(elements);
         const auto activation  = std::span(activation_scratch).first(elements);
         canonical_projection_avx2(gate.qtype, gate_bytes, input, gates, width, columns, token_count,
-                                  workers);
+                                  workers, fast_blocks);
         canonical_projection_avx2(up.qtype, up_bytes, input, ups, width, columns, token_count,
-                                  workers);
+                                  workers, fast_blocks);
         for (std::size_t index = 0; index < elements; ++index) {
             const float gate_value = widen_bf16(round_bf16(gates[index]));
             const float up_value   = widen_bf16(round_bf16(ups[index]));
@@ -143,7 +144,7 @@ void canonical_expert_avx2(const Weight& gate, const Weight& up, const Weight& d
         }
         canonical_projection_avx2(down.qtype, down_bytes, activation,
                                   output_tn.subspan(first_token * columns, token_count * columns),
-                                  columns, width, token_count, workers);
+                                  columns, width, token_count, workers, fast_blocks);
         first_token += token_count;
     }
 }
