@@ -96,3 +96,99 @@ external project handoff directory. An initially missing test-only codebook
 include path was fixed before these runs. No GPU, model payload, CPU service
 performance, sanitizer or non-AVX2-host result is claimed. Phase-4 CPU miss-service
 integration remains incomplete, including CPU/GPU placement equivalence.
+
+# Canonical CPU expert path: tile and fused kernels
+
+`canonical_expert.h` computes routed experts on the CPU with the canonical arithmetic shared with
+the GPU projection kernel (`ops/gguf_decode_fast/projection.cu`): FP32 weights decoded exactly from
+the stored IQ1_M / IQ2_XXS / IQ2_XS blocks, BF16 activations widened exactly, one separately
+rounded multiply and add per element into 64 lanes (lane l takes elements l, l+64, l+128, l+192 of
+every 256-block in block order), a 16/8/4/2/1 tree per 32-lane half and half0 + half1, BF16 gate/up
+rounding, `portable_silu` with the clamp, BF16 activation and the same down projection. Two kernels
+implement it and produce identical bits for every input in the numerical domain (finite weights,
+activations, products and sums):
+
+- `tile` (original): 8-row x 6-token tiles, each 256-block decoded to memory (reference decoder or,
+  with `fast_blocks`, the AVX2 block decoder), a condition-variable fork-join per projection and a
+  serial scalar SwiGLU.
+- `fused` (`canonical_fused_avx2.cpp`, `canonical_team.cpp`): register-resident rows. Octet q of a
+  block is lane register q mod 8, so the 64 lanes are eight YMM accumulators (four per 32-lane half;
+  MSVC keeps four live without spills, so a row is reduced half by half, which changes no lane's
+  order). Codes come from small tables (IQ2: FP32 grid rows and FP32 sign masks, xor then times the
+  block scale; IQ1_M: int8 8 * (code + delta) times scale / 8, exact for every finite scale), group
+  scales are computed eight lanes at a time with the decoder's own operations in a short pre-pass
+  per K segment, rows are processed in tiles of 16 that share one K segment (10 blocks = 10 KB of
+  FP32 input in L1), and the next rows' segment is prefetched. Gate and up rows of one item are
+  computed together and finished with an exact AVX2 SwiGLU (`_mm256_fmadd_ps` for `std::fma`,
+  `_mm256_round_ps` nearest for `std::rint`, IEEE division, min/max with the same NaN rule as
+  `fmin`/`fmax`). A persistent team (pattern of the Qwen `CpuExpertTeam`) runs one round per call:
+  phase 1 = gate/up/SwiGLU items of every expert of the call, completion barrier, phase 2 = down
+  items; items are claimed through an atomic counter, helpers are pinned one per physical core
+  (alternating CCDs, highest cores first, so cores 0 and 6 stay free for the caller, the CUDA host
+  threads and the OS), spin `spin_us` after a round and then park on `std::atomic::wait`.
+
+Exactness notes. Multiplies and adds are explicit intrinsics in a `/fp:strict`, `fp_contract(off)`
+translation unit; the generated assembly contains `vfmadd` only inside the SiLU polynomial (checked
+with `/FAs`). Results do not depend on the worker count, pinning, item sizes, prefetch, segment or
+batch composition (each output is one row's fixed operation sequence). Outside the domain (NaN or
+infinite block scales or activations) the value classes agree but NaN payload/sign selection may
+differ, because the compiler may commute the operands of an add; the same is true of the tile path.
+
+## API and toggles
+
+- `canonical_expert_avx2(gate, up, down, input, output, T, limit, workers, fast_blocks)` (used by
+  `program.cpp`, unchanged signature) runs `canonical_cpu_default_kernel()`:
+  `INFERNIX_DEEPSEEK_CPU_FUSED=1` selects `fused` (default 0 = `tile`).
+- `canonical_experts_avx2(jobs, T, limit, {workers, fast_blocks, kernel})`: all CPU experts of a
+  layer in one call (shared input widened once, one team round). Jobs must share K and M; outputs
+  must not alias inputs, weights or each other.
+- `canonical_cpu_team_prepare(workers)`: wake-ahead, see below.
+- `canonical_projection_fused_avx2(...)`: one projection through the fused path (tests).
+- Workers: 1..11 (`canonical_projection_max_workers`, `cpu_miss_max_workers`;
+  `INFERNIX_DEEPSEEK_CPU_WORKERS[_n]`).
+- Team (read once from the environment; `set_canonical_team_options` for tests):
+  `INFERNIX_DEEPSEEK_CPU_PIN` (1), `INFERNIX_DEEPSEEK_CPU_CPUS` (explicit helper CPU list),
+  `INFERNIX_DEEPSEEK_CPU_SPIN_US` (200), `INFERNIX_DEEPSEEK_CPU_PREFETCH_ROWS` (2, 0 = off),
+  `INFERNIX_DEEPSEEK_CPU_GATE_UP_ROWS` (16), `INFERNIX_DEEPSEEK_CPU_DOWN_ROWS` (32).
+- Cost model (`cpu_miss_policy.h`): with `INFERNIX_DEEPSEEK_CPU_FUSED=1` the native options set
+  `cpu_bytes_per_second` to `fused_cpu_bytes_per_second_prior(workers)` (measured, below) unless
+  `INFERNIX_DEEPSEEK_CPU_BYTES_PER_SECOND[_n]` is given (0 keeps the FLOP model); a CPU miss then
+  costs bytes / bandwidth and every timing sample refines the bandwidth (EMA 0.2). Decode only:
+  the bandwidth model does not scale with T.
+
+The fused path needs AVX2, FMA3, BMI1/BMI2 (`pdep`; fast on Zen 3, microcoded and very slow on
+Zen 1/2) and OS YMM state (`canonical_fused_avx2_available()`).
+
+## Qualification (2026-10-27, Ryzen 9 5900X, MSVC 19.44)
+
+`infernix_deepseek_v41_canonical_fused_cpu_test` (default suite, about 3 s): exhaustive SwiGLU
+(every BF16 gate and up pattern against a set of the other operand and limits, plus 5 M random FP32
+pairs, 19 M cases) and `portable_silu` (all BF16 patterns + 4 M random FP32); fused projection
+against the independent oracle and the tile path for every format with matrices that enumerate
+every grid entry x sign index (IQ2) or grid x delta (IQ1_M) and zero/subnormal/max/negative scales,
+K = 256/512/2304/4096/5120, N = 1..41 and the full 2304x5120 / 5120x2304 shapes, T = 1..7, workers
+1..11 and four team settings; full experts (five format classes, T = 1 and 3) and 6-expert batches
+(shared and distinct inputs) against the tile path; caller FP environment preserved; rejections.
+`--real <shards>` compares fused and tile on original expert bytes read from the GGUF shards
+(layers 36 and 38 complete experts, 128-row slices of layers 0 and 39: every format at K = 5120
+and K = 2304). All bitwise equal. The tile suite (`infernix_deepseek_v41_canonical_cpu_test`) and
+`infernix_deepseek_v41_cpu_miss_policy_test` pass with the raised worker cap.
+
+Measured with `--bench` (cold weights: synthetic experts with realistic scales rotated over a 1.1 GB
+pool, larger than the 2 x 32 MB L3; K = 5120, M = 2304, T = 1; classes all-IQ1_M 7.74 MB,
+all-IQ2_XXS 9.12 MB, all-IQ2_XS 10.23 MB, IQ2_XXS/IQ2_XXS/IQ1_M 8.66 MB), ms per expert, ranges over
+the four classes, back-to-back calls:
+
+| kernel | 6 workers | 8 | 10 | 11 |
+|---|---|---|---|---|
+| tile + fast blocks, 1 expert/call | 1.65-1.83 | 1.4-1.9 | 1.2-2.0 | 1.2-1.9 |
+| fused, 1 expert/call | 0.52-0.59 | 0.41-0.53 | 0.35-0.45 | 0.32-0.39 |
+| fused, 6 experts/call | 0.53-0.58 | 0.40-0.45 | 0.34-0.36 | 0.30-0.35 |
+
+(The engine profile measured 1.64 ms per tile expert at 6 workers.) Single thread, hot weights:
+about 0.6 ns per 8-weight octet for every format (tile with fast blocks: 1.4-1.8 ns). The DRAM read
+probe (`--bandwidth`) gives 38-42 GB/s with 6-12 threads; the fused kernel reaches 22-29 GB/s at
+10-11 workers. A call after the helpers have parked (gap longer than `spin_us`) costs about
++0.05 ms at 10 workers for the OS wake-up; `canonical_cpu_team_prepare` issued about 150 us before
+the call recovers half of it, `INFERNIX_DEEPSEEK_CPU_SPIN_US=3000` all of it (at the price of spinning
+helper cores between layers).

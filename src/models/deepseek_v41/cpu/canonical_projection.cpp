@@ -1,4 +1,6 @@
 #include "models/deepseek_v41/cpu/canonical_projection.h"
+#include "models/deepseek_v41/cpu/canonical_fused.h"
+#include "models/deepseek_v41/cpu/canonical_team.h"
 
 #include <algorithm>
 #include <array>
@@ -8,6 +10,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 #if defined(__AVX__)
 #    error Compile the canonical CPU dispatcher for baseline x86-64 without AVX.
@@ -134,19 +137,23 @@ CanonicalWorkerPool& worker_pool() {
     return pool;
 }
 
-bool detect_avx2() noexcept {
+// AVX2 + OS YMM state; with `fused` also FMA3, BMI1 and BMI2 (the fused path).
+bool detect_avx2(bool fused) noexcept {
 #if defined(_MSC_VER)
     int registers[4];
     __cpuid(registers, 0);
     if (registers[0] < 7) { return false; }
     __cpuidex(registers, 1, 0);
-    constexpr int required = (1 << 27) | (1 << 28);
+    const int required = (1 << 27) | (1 << 28) | (fused ? 1 << 12 : 0);
     if ((registers[2] & required) != required || (_xgetbv(0) & 6) != 6) { return false; }
     __cpuidex(registers, 7, 0);
-    return (registers[1] & (1 << 5)) != 0;
+    const int extended = (1 << 5) | (fused ? (1 << 3) | (1 << 8) : 0);
+    return (registers[1] & extended) == extended;
 #else
     __builtin_cpu_init();
-    return __builtin_cpu_supports("avx2");
+    return __builtin_cpu_supports("avx2") &&
+           (!fused || (__builtin_cpu_supports("fma") && __builtin_cpu_supports("bmi") &&
+                     __builtin_cpu_supports("bmi2")));
 #endif
 }
 
@@ -174,17 +181,11 @@ void validate_address(const void* data, std::size_t bytes, std::size_t alignment
     }
 }
 
-} // namespace
-
-bool canonical_projection_avx2_available() noexcept {
-    static const bool available = detect_avx2();
-    return available;
-}
-
-void canonical_projection_avx2(QType format, std::span<const std::byte> packed_rows_nk,
-                               std::span<const std::uint16_t> input_tk, std::span<float> output_tn,
-                               std::size_t rows_n, std::size_t columns_k, std::size_t tokens_t,
-                               unsigned workers, bool fast_blocks) {
+// Validates a projection's operands and returns its packed row size in bytes.
+std::size_t validate_projection(QType format, std::span<const std::byte> packed_rows_nk,
+                                std::span<const std::uint16_t> input_tk,
+                                std::span<float> output_tn, std::size_t rows_n,
+                                std::size_t columns_k, std::size_t tokens_t, unsigned workers) {
     if (format != QType::GGUF_IQ1_M && format != QType::GGUF_IQ2_XXS &&
         format != QType::GGUF_IQ2_XS) {
         throw std::invalid_argument("canonical projection requires IQ1_M, IQ2_XXS or IQ2_XS");
@@ -192,7 +193,7 @@ void canonical_projection_avx2(QType format, std::span<const std::byte> packed_r
     if (!rows_n || !columns_k || columns_k % 256 || !tokens_t || !workers ||
         workers > canonical_projection_max_workers) {
         throw std::invalid_argument(
-            "canonical projection requires N,T>0, K divisible by 256 and workers in 1..6");
+            "canonical projection requires N,T>0, K divisible by 256 and workers in 1..11");
     }
     const auto row_bytes    = checked_product(columns_k / 256, gguf_block_shape(format).bytes);
     const auto weight_bytes = checked_product(rows_n, row_bytes);
@@ -213,6 +214,73 @@ void canonical_projection_avx2(QType format, std::span<const std::byte> packed_r
         overlaps(input_tk.data(), input_bytes, output_tn.data(), output_bytes)) {
         throw std::invalid_argument("canonical projection operand spans must be disjoint");
     }
+    return row_bytes;
+}
+
+struct FusedProjectionRound {
+    detail::FusedMatrixView matrix;
+    const float* input;
+    float* output;
+    std::size_t rows;
+    std::size_t tokens;
+    std::size_t rows_per_item;
+    std::size_t prefetch_rows;
+};
+
+void fused_projection_item(const void* context, std::size_t item) noexcept {
+    const auto& round = *static_cast<const FusedProjectionRound*>(context);
+    const auto first  = item * round.rows_per_item;
+    const auto last   = std::min(round.rows, first + round.rows_per_item);
+    detail::fused_projection_rows_avx2(round.matrix, round.input, round.tokens, first, last,
+                                       round.output, round.rows, 0, round.prefetch_rows);
+}
+
+} // namespace
+
+bool canonical_projection_avx2_available() noexcept {
+    static const bool available = detect_avx2(false);
+    return available;
+}
+
+bool canonical_fused_avx2_available() noexcept {
+    static const bool available = detect_avx2(true);
+    return available;
+}
+
+void canonical_projection_fused_avx2(QType format, std::span<const std::byte> packed_rows_nk,
+                                     std::span<const std::uint16_t> input_tk,
+                                     std::span<float> output_tn, std::size_t rows_n,
+                                     std::size_t columns_k, std::size_t tokens_t,
+                                     unsigned workers) {
+    const auto row_bytes = validate_projection(format, packed_rows_nk, input_tk, output_tn, rows_n,
+                                               columns_k, tokens_t, workers);
+    if (!canonical_fused_avx2_available()) {
+        throw std::runtime_error(
+            "fused canonical projection requires AVX2, FMA, BMI2 and OS YMM state");
+    }
+    const auto options = canonical_team_options();
+    thread_local std::vector<float> widened;
+    widened.resize(input_tk.size());
+    detail::widen_bf16_avx2(input_tk.data(), input_tk.size(), widened.data());
+    const FusedProjectionRound round{{format, packed_rows_nk.data(), columns_k, row_bytes},
+                                     widened.data(),
+                                     output_tn.data(),
+                                     rows_n,
+                                     tokens_t,
+                                     options.down_rows,
+                                     options.prefetch_rows};
+    const auto items = rows_n / round.rows_per_item + (rows_n % round.rows_per_item != 0);
+    const detail::TeamPhase phase{items, fused_projection_item, &round};
+    const detail::CanonicalFloatEnvironment environment;
+    detail::team_run(static_cast<unsigned>(std::min<std::size_t>(workers, items)), {&phase, 1});
+}
+
+void canonical_projection_avx2(QType format, std::span<const std::byte> packed_rows_nk,
+                               std::span<const std::uint16_t> input_tk, std::span<float> output_tn,
+                               std::size_t rows_n, std::size_t columns_k, std::size_t tokens_t,
+                               unsigned workers, bool fast_blocks) {
+    const auto row_bytes = validate_projection(format, packed_rows_nk, input_tk, output_tn, rows_n,
+                                               columns_k, tokens_t, workers);
     if (!canonical_projection_avx2_available()) {
         throw std::runtime_error("canonical projection requires AVX2 and OS YMM state support");
     }

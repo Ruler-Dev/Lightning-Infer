@@ -2,11 +2,49 @@
 
 #include "models/deepseek_v41/cpu/canonical_projection.h"
 
+#include <cstdint>
+#include <span>
+
 namespace infernix::models::deepseek_v41::cpu {
 
+// CPU expert kernels. Both produce identical bits for every input (canonical 64-lane order).
+//  tile:  8-row x 6-token tiles, block decode to memory, condition-variable fork-join per
+//         projection, serial scalar SwiGLU (the original path).
+//  fused: register-resident row kernel, gate and up of the same rows in one item, exact vector
+//         SwiGLU per item, one persistent-team round per call (gate/up phase, then down phase).
+enum class CanonicalCpuKernel : std::uint8_t { tile, fused };
+
+struct CanonicalExpertOptions {
+    unsigned workers          = 1;     // 1..canonical_projection_max_workers, caller included
+    bool fast_blocks          = false; // tile kernel's AVX2 block decoder (fused ignores it)
+    CanonicalCpuKernel kernel = CanonicalCpuKernel::tile;
+};
+
+// One routed expert of a layer: gate/up [M,K], down [K,M] original packed weights, BF16 input
+// [T,K] and FP32 output [T,K]. Every job of a call must have the same K and M.
+struct CanonicalExpertJob {
+    Weight gate, up, down;
+    std::span<const std::uint16_t> input_tk;
+    std::span<float> output_tn;
+};
+
+// Kernel used by canonical_expert_avx2: INFERNIX_DEEPSEEK_CPU_FUSED (0 = tile, 1 = fused, default
+// 0), read on first use; set_canonical_cpu_default_kernel overrides it (tests, benchmarks).
+[[nodiscard]] CanonicalCpuKernel canonical_cpu_default_kernel();
+void set_canonical_cpu_default_kernel(CanonicalCpuKernel kernel);
+
+// Batched entry point: all CPU experts of one layer in one call. With the fused kernel this is a
+// single team round, so gate/up items of every job run before the shared completion barrier and
+// the down items of every job after it. Jobs may share one input span (widened once). Outputs
+// must be disjoint from each other, from every input and from every weight. Throws
+// std::invalid_argument before writing any output if a job is invalid.
+void canonical_experts_avx2(std::span<const CanonicalExpertJob> jobs, std::size_t tokens_t,
+                            float swiglu_limit, const CanonicalExpertOptions& options);
+
+// One expert with canonical_cpu_default_kernel() (the API used by program.cpp).
 void canonical_expert_avx2(const Weight& gate, const Weight& up, const Weight& down,
                            std::span<const std::uint16_t> input_tk,
                            std::span<float> output_tn, std::size_t tokens_t,
                            float swiglu_limit, unsigned workers = 1, bool fast_blocks = false);
 
-}
+} // namespace infernix::models::deepseek_v41::cpu

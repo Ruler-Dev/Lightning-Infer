@@ -10,6 +10,20 @@ namespace infernix::models::deepseek_v41 {
 
 enum class CpuMissMode { disabled, automatic, cpu, upload };
 
+// CPU expert workers per call, caller included (cpu::canonical_projection_max_workers).
+inline constexpr std::uint32_t cpu_miss_max_workers = 11;
+
+// Prior for the fused CPU expert kernel's memory-bound cost (INFERNIX_DEEPSEEK_CPU_FUSED=1): the
+// effective expert-weight bandwidth (expert bytes / canonical_expert_avx2 time) measured with cold
+// weights rotated over 1.1 GB on the Ryzen 9 5900X / DDR4-3200, one expert per call, T=1, pinned
+// team, 2026-10-27 (1, 6, 8, 10, 11 workers measured, others interpolated, rounded down).
+// Online samples replace it (observe).
+inline double fused_cpu_bytes_per_second_prior(std::uint32_t workers) {
+    constexpr double measured[cpu_miss_max_workers + 1] = {
+        0, 3.0e9, 5.5e9, 8.0e9, 10.5e9, 13.0e9, 15.0e9, 17.0e9, 19.0e9, 20.5e9, 22.0e9, 23.5e9};
+    return measured[std::min(workers, cpu_miss_max_workers)];
+}
+
 struct CpuMissOptions {
     CpuMissMode mode                   = CpuMissMode::disabled;
     double pcie_bytes_per_second       = 0;
@@ -20,6 +34,11 @@ struct CpuMissOptions {
     std::uint32_t calibration_interval = 64;
     std::uint32_t workers              = 1;
     bool fast_blocks                   = false;
+    // Memory-bound cost model: when positive, a CPU miss costs bytes / cpu_bytes_per_second
+    // (scaled by load) instead of FLOPs / cpu_gflops, and timing samples update this bandwidth.
+    // 0 keeps the FLOP model. Set from fused_cpu_bytes_per_second_prior when fused_kernel is on.
+    double cpu_bytes_per_second = 0;
+    bool fused_kernel           = false; // INFERNIX_DEEPSEEK_CPU_FUSED: fused CPU expert kernel
 };
 
 class CpuMissPolicy {
@@ -35,7 +54,9 @@ public:
             !std::isfinite(options.gpu_gflops) || options.gpu_gflops <= 0 ||
             !std::isfinite(options.cpu_load) || options.cpu_load < 0 || options.cpu_load >= 1 ||
             !std::isfinite(options.cpu_margin) || options.cpu_margin <= 0 ||
-            options.cpu_margin > 1 || !options.workers || options.workers > 6) {
+            options.cpu_margin > 1 || !options.workers ||
+            options.workers > cpu_miss_max_workers ||
+            !std::isfinite(options.cpu_bytes_per_second) || options.cpu_bytes_per_second < 0) {
             throw std::invalid_argument("DeepSeek CPU miss: invalid cost options");
         }
     }
@@ -49,7 +70,12 @@ public:
         const double operations = 2.0 * static_cast<double>(multiply_adds);
         const double load       = std::max(options_.cpu_load, observed_load);
         Decision result;
-        result.cpu_seconds    = operations / (options_.cpu_gflops * 1e9 * std::max(0.05, 1 - load));
+        const double available = std::max(0.05, 1 - load);
+        result.cpu_seconds     = options_.cpu_bytes_per_second > 0
+                                     ? static_cast<double>(bytes) /
+                                       (options_.cpu_bytes_per_second * available)
+                                     : operations / (options_.cpu_gflops * 1e9 * available);
+        last_bytes_            = bytes;
         result.upload_seconds = (device_resident ? 0 : bytes / options_.pcie_bytes_per_second) +
                                 operations / (options_.gpu_gflops * 1e9);
         if (options_.mode == CpuMissMode::disabled || options_.mode == CpuMissMode::upload) {
@@ -68,21 +94,37 @@ public:
         return result;
     }
 
+    // A timing sample of the expert last passed to choose() (its bytes feed the bandwidth model).
     void observe(std::uint64_t multiply_adds, double seconds) {
+        observe(multiply_adds, last_bytes_, seconds);
+    }
+
+    void observe(std::uint64_t multiply_adds, std::uint64_t bytes, double seconds) {
         if (!multiply_adds || !std::isfinite(seconds) || seconds <= 0) {
             throw std::invalid_argument("DeepSeek CPU miss: invalid timing sample");
         }
         const double measured = 2.0 * static_cast<double>(multiply_adds) / (seconds * 1e9);
         options_.cpu_gflops   = sampled_ ? options_.cpu_gflops * 0.8 + measured * 0.2 : measured;
         sampled_              = true;
+        if (options_.cpu_bytes_per_second > 0 && bytes) {
+            const double bandwidth         = static_cast<double>(bytes) / seconds;
+            options_.cpu_bytes_per_second = bytes_sampled_
+                                                ? options_.cpu_bytes_per_second * 0.8 +
+                                                      bandwidth * 0.2
+                                                : bandwidth;
+            bytes_sampled_ = true;
+        }
     }
 
     double cpu_gflops() const noexcept { return options_.cpu_gflops; }
+    double cpu_bytes_per_second() const noexcept { return options_.cpu_bytes_per_second; }
 
 private:
     CpuMissOptions options_;
-    std::uint64_t misses_ = 0;
-    bool sampled_         = false;
+    std::uint64_t misses_     = 0;
+    std::uint64_t last_bytes_ = 0;
+    bool sampled_             = false;
+    bool bytes_sampled_       = false;
 };
 
 class CpuLoadMeter {

@@ -287,7 +287,7 @@ void sampling_and_contract() {
     require(!mixed.segment_experts[0].host_auto && mixed.segment_experts[0].host_bytes == 128 &&
                 mixed.segment_experts[1].host_auto,
             "explicit segment Host budget overrides only that segment");
-    environment["INFERNIX_DEEPSEEK_CPU_WORKERS"] = "7";
+    environment["INFERNIX_DEEPSEEK_CPU_WORKERS"] = "12"; // cpu_miss_max_workers + 1
     rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
     environment.erase("INFERNIX_DEEPSEEK_CPU_WORKERS");
     environment["INFERNIX_DEEPSEEK_CPU_GFLOPS"] = "nan";

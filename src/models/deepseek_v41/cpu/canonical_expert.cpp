@@ -15,10 +15,13 @@
 #endif
 
 #include "models/deepseek_v41/cpu/canonical_expert.h"
+#include "models/deepseek_v41/cpu/canonical_fused.h"
+#include "models/deepseek_v41/cpu/canonical_team.h"
 #include "ops/moe_gates/portable_silu.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <limits>
@@ -77,12 +80,15 @@ float widen_bf16(std::uint16_t bits) noexcept {
     return std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16);
 }
 
-} // namespace
+struct ExpertShape {
+    std::size_t columns; // K (hidden)
+    std::size_t width;   // M (intermediate)
+};
 
-void canonical_expert_avx2(const Weight& gate, const Weight& up, const Weight& down,
-                           std::span<const std::uint16_t> input_tk, std::span<float> output_tn,
-                           std::size_t tokens_t, float swiglu_limit, unsigned workers,
-                           bool fast_blocks) {
+// Validates one expert's weights, spans and limit; returns its shape.
+ExpertShape validate_expert(const Weight& gate, const Weight& up, const Weight& down,
+                            std::span<const std::uint16_t> input_tk, std::span<float> output_tn,
+                            std::size_t tokens_t, float swiglu_limit, unsigned workers) {
     const auto gate_bytes = packed_view(gate);
     const auto up_bytes   = packed_view(up);
     const auto down_bytes = packed_view(down);
@@ -90,10 +96,9 @@ void canonical_expert_avx2(const Weight& gate, const Weight& up, const Weight& d
         !workers || workers > canonical_projection_max_workers || !std::isfinite(swiglu_limit) ||
         swiglu_limit <= 0) {
         throw std::invalid_argument("canonical expert requires gate/up [M,K], down [K,M], T>0, "
-                                    "positive finite limit, workers 1..6");
+                                    "positive finite limit, workers 1..11");
     }
     const auto columns        = static_cast<std::size_t>(gate.k);
-    const auto width          = static_cast<std::size_t>(gate.n);
     const auto count          = checked_product(columns, tokens_t);
     const auto input_bytes    = checked_product(count, sizeof(std::uint16_t));
     const auto output_bytes   = checked_product(count, sizeof(float));
@@ -114,9 +119,18 @@ void canonical_expert_avx2(const Weight& gate, const Weight& up, const Weight& d
             throw std::invalid_argument("canonical expert weights must not alias activations");
         }
     }
-    if (!canonical_projection_avx2_available()) {
-        throw std::runtime_error("canonical expert requires AVX2 and OS YMM state support");
-    }
+    return {columns, static_cast<std::size_t>(gate.n)};
+}
+
+// The original tile path: three fork-join projections and a serial scalar SwiGLU.
+void tile_expert(const Weight& gate, const Weight& up, const Weight& down,
+                 std::span<const std::uint16_t> input_tk, std::span<float> output_tn,
+                 std::size_t tokens_t, float swiglu_limit, unsigned workers, bool fast_blocks) {
+    const auto gate_bytes = packed_view(gate);
+    const auto up_bytes   = packed_view(up);
+    const auto down_bytes = packed_view(down);
+    const auto columns    = static_cast<std::size_t>(gate.k);
+    const auto width      = static_cast<std::size_t>(gate.n);
 
     constexpr std::size_t tile_tokens = 6;
     const auto scratch_count          = checked_product(width, std::min(tile_tokens, tokens_t));
@@ -147,6 +161,174 @@ void canonical_expert_avx2(const Weight& gate, const Weight& up, const Weight& d
                                   columns, width, token_count, workers, fast_blocks);
         first_token += token_count;
     }
+}
+
+struct FusedJob {
+    detail::FusedMatrixView gate, up, down;
+    const float* input; // widened BF16 input [T,K]
+    float* activation;  // widened BF16 activation [T,M]
+    float* output;      // FP32 [T,K]
+};
+
+struct FusedExpertRound {
+    const FusedJob* jobs;
+    std::size_t columns, width, tokens;
+    std::size_t gate_up_rows, down_rows, gate_up_items, down_items;
+    std::size_t prefetch_rows;
+    float limit;
+};
+
+void fused_gate_up_item(const void* context, std::size_t item) noexcept {
+    const auto& round = *static_cast<const FusedExpertRound*>(context);
+    const auto& job   = round.jobs[item / round.gate_up_items];
+    const auto first  = item % round.gate_up_items * round.gate_up_rows;
+    const auto last   = std::min(round.width, first + round.gate_up_rows);
+    detail::fused_gate_up_rows_avx2(job.gate, job.up, job.input, round.tokens, first, last,
+                                    round.limit, job.activation, round.width, round.prefetch_rows);
+}
+
+void fused_down_item(const void* context, std::size_t item) noexcept {
+    const auto& round = *static_cast<const FusedExpertRound*>(context);
+    const auto& job   = round.jobs[item / round.down_items];
+    const auto first  = item % round.down_items * round.down_rows;
+    const auto last   = std::min(round.columns, first + round.down_rows);
+    detail::fused_projection_rows_avx2(job.down, job.activation, round.tokens, first, last,
+                                       job.output, round.columns, 0, round.prefetch_rows);
+}
+
+detail::FusedMatrixView fused_view(const Weight& weight) {
+    const auto bytes = packed_view(weight);
+    return {weight.qtype, bytes.data(), static_cast<std::size_t>(weight.k),
+            bytes.size() / static_cast<std::size_t>(weight.n)};
+}
+
+void fused_experts(std::span<const CanonicalExpertJob> jobs, ExpertShape shape,
+                   std::size_t tokens_t, float swiglu_limit, unsigned workers) {
+    if (!canonical_fused_avx2_available()) {
+        throw std::runtime_error(
+            "fused canonical expert requires AVX2, FMA, BMI2 and OS YMM state");
+    }
+    const auto options     = canonical_team_options();
+    const auto input_count = checked_product(shape.columns, tokens_t);
+    const auto width_count = checked_product(shape.width, tokens_t);
+    thread_local std::vector<float> inputs;
+    thread_local std::vector<float> activations;
+    thread_local std::vector<FusedJob> fused;
+    inputs.resize(checked_product(input_count, jobs.size()));
+    activations.resize(checked_product(width_count, jobs.size()));
+    fused.resize(jobs.size());
+    for (std::size_t index = 0; index < jobs.size(); ++index) {
+        const auto& job      = jobs[index];
+        const float* widened = inputs.data() + index * input_count;
+        if (index && job.input_tk.data() == jobs[index - 1].input_tk.data()) {
+            widened = fused[index - 1].input; // same layer input: widen once
+        } else {
+            detail::widen_bf16_avx2(job.input_tk.data(), input_count,
+                                    inputs.data() + index * input_count);
+        }
+        fused[index] = {fused_view(job.gate), fused_view(job.up), fused_view(job.down), widened,
+                        activations.data() + index * width_count, job.output_tn.data()};
+    }
+    const auto gate_up_rows =
+        std::min<std::size_t>(options.gate_up_rows, detail::fused_gate_up_max_rows);
+    const auto down_rows = static_cast<std::size_t>(options.down_rows);
+    const FusedExpertRound round{fused.data(),
+                                 shape.columns,
+                                 shape.width,
+                                 tokens_t,
+                                 gate_up_rows,
+                                 down_rows,
+                                 shape.width / gate_up_rows + (shape.width % gate_up_rows != 0),
+                                 shape.columns / down_rows + (shape.columns % down_rows != 0),
+                                 options.prefetch_rows,
+                                 swiglu_limit};
+    const std::array phases{
+        detail::TeamPhase{round.gate_up_items * jobs.size(), fused_gate_up_item, &round},
+        detail::TeamPhase{round.down_items * jobs.size(), fused_down_item, &round}};
+    const auto most_items = std::max(phases[0].items, phases[1].items);
+    const detail::CanonicalFloatEnvironment environment;
+    detail::team_run(static_cast<unsigned>(std::min<std::size_t>(workers, most_items)), phases);
+}
+
+std::atomic<int>& default_kernel_state() {
+    static std::atomic<int> state{-1};
+    return state;
+}
+
+} // namespace
+
+CanonicalCpuKernel canonical_cpu_default_kernel() {
+    auto& state = default_kernel_state();
+    auto value  = state.load(std::memory_order_acquire);
+    if (value < 0) {
+        value        = detail::environment_flag("INFERNIX_DEEPSEEK_CPU_FUSED", false) ? 1 : 0;
+        int expected = -1;
+        if (!state.compare_exchange_strong(expected, value, std::memory_order_acq_rel)) {
+            value = expected;
+        }
+    }
+    return value ? CanonicalCpuKernel::fused : CanonicalCpuKernel::tile;
+}
+
+void set_canonical_cpu_default_kernel(CanonicalCpuKernel kernel) {
+    default_kernel_state().store(kernel == CanonicalCpuKernel::fused ? 1 : 0,
+                                 std::memory_order_release);
+}
+
+void canonical_experts_avx2(std::span<const CanonicalExpertJob> jobs, std::size_t tokens_t,
+                            float swiglu_limit, const CanonicalExpertOptions& options) {
+    if (jobs.empty()) { return; }
+    if (options.kernel != CanonicalCpuKernel::tile && options.kernel != CanonicalCpuKernel::fused) {
+        throw std::invalid_argument("canonical expert: unknown CPU kernel");
+    }
+    ExpertShape shape{};
+    for (std::size_t index = 0; index < jobs.size(); ++index) {
+        const auto& job     = jobs[index];
+        const auto current  = validate_expert(job.gate, job.up, job.down, job.input_tk,
+                                              job.output_tn, tokens_t, swiglu_limit,
+                                              options.workers);
+        if (index && (current.columns != shape.columns || current.width != shape.width)) {
+            throw std::invalid_argument("canonical experts of one call must share K and M");
+        }
+        shape                   = current;
+        const auto output_bytes = job.output_tn.size() * sizeof(float);
+        for (std::size_t other = 0; other < jobs.size(); ++other) {
+            if (other == index) { continue; }
+            const auto& peer = jobs[other];
+            if (overlaps(job.output_tn.data(), output_bytes, peer.output_tn.data(),
+                         peer.output_tn.size() * sizeof(float)) ||
+                overlaps(job.output_tn.data(), output_bytes, peer.input_tk.data(),
+                         peer.input_tk.size() * sizeof(std::uint16_t))) {
+                throw std::invalid_argument("canonical expert outputs must not alias other jobs");
+            }
+            for (const auto* weight : {&peer.gate, &peer.up, &peer.down}) {
+                const auto packed = packed_view(*weight);
+                if (overlaps(job.output_tn.data(), output_bytes, packed.data(), packed.size())) {
+                    throw std::invalid_argument("canonical expert outputs must not alias weights");
+                }
+            }
+        }
+    }
+    if (!canonical_projection_avx2_available()) {
+        throw std::runtime_error("canonical expert requires AVX2 and OS YMM state support");
+    }
+    if (options.kernel == CanonicalCpuKernel::fused) {
+        fused_experts(jobs, shape, tokens_t, swiglu_limit, options.workers);
+        return;
+    }
+    for (const auto& job : jobs) {
+        tile_expert(job.gate, job.up, job.down, job.input_tk, job.output_tn, tokens_t,
+                    swiglu_limit, options.workers, options.fast_blocks);
+    }
+}
+
+void canonical_expert_avx2(const Weight& gate, const Weight& up, const Weight& down,
+                           std::span<const std::uint16_t> input_tk, std::span<float> output_tn,
+                           std::size_t tokens_t, float swiglu_limit, unsigned workers,
+                           bool fast_blocks) {
+    const CanonicalExpertJob job{gate, up, down, input_tk, output_tn};
+    canonical_experts_avx2({&job, 1}, tokens_t, swiglu_limit,
+                           {workers, fast_blocks, canonical_cpu_default_kernel()});
 }
 
 } // namespace infernix::models::deepseek_v41::cpu

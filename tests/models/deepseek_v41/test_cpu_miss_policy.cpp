@@ -58,8 +58,33 @@ int main() {
         options.mode = CpuMissMode::cpu;
         CpuMissPolicy forced(options);
         require(forced.choose(100, 100, true, true).cpu);
-        options.workers = 7;
+        options.workers = cpu_miss_max_workers;
+        CpuMissPolicy widest(options);
+        options.workers = cpu_miss_max_workers + 1;
         rejects([&] { CpuMissPolicy invalid(options); });
+        options.workers = 1;
+        // Memory-bound model of the fused kernel: cost = bytes / bandwidth, refined by samples
+        // of the expert last passed to choose().
+        options.mode                  = CpuMissMode::automatic;
+        options.calibration_interval  = 0;
+        options.pcie_bytes_per_second = 23e9;
+        options.cpu_gflops            = 3;
+        options.cpu_bytes_per_second  = fused_cpu_bytes_per_second_prior(10);
+        require(options.cpu_bytes_per_second > 0 &&
+                fused_cpu_bytes_per_second_prior(11) >= fused_cpu_bytes_per_second_prior(6));
+        CpuMissPolicy bandwidth(options);
+        const auto memory = bandwidth.choose(8'330'000, 3ULL * 5120 * 2304, false, true);
+        require(std::abs(memory.cpu_seconds - 8'330'000 / options.cpu_bytes_per_second) < 1e-12);
+        require(memory.cpu == (memory.cpu_seconds < memory.upload_seconds * options.cpu_margin));
+        bandwidth.observe(3ULL * 5120 * 2304, 0.5e-3);
+        require(std::abs(bandwidth.cpu_bytes_per_second() - 8'330'000 / 0.5e-3) < 1e-3);
+        bandwidth.choose(10'000'000, 3ULL * 5120 * 2304, false, true);
+        bandwidth.observe(3ULL * 5120 * 2304, 10'000'000, 1e-3);
+        require(std::abs(bandwidth.cpu_bytes_per_second() -
+                         (0.8 * 8'330'000 / 0.5e-3 + 0.2 * 1e10)) < 1e-3);
+        options.cpu_bytes_per_second = -1;
+        rejects([&] { CpuMissPolicy invalid(options); });
+        options.cpu_bytes_per_second = 0;
         CpuLoadMeter load;
         require(load.observe(100, 200, 100) == 0);
         require(load.observe(150, 250, 150) == .5);

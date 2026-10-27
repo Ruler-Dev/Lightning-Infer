@@ -175,7 +175,8 @@ void projection_rejections() {
     invoke(format, weights, valid_input, valid_output, 1, 257, 1);
     invoke(format, weights, valid_input, valid_output, 1, 256, 0);
     invoke(format, weights, valid_input, valid_output, 1, 256, 1, 0);
-    invoke(format, weights, valid_input, valid_output, 1, 256, 1, 7);
+    invoke(format, weights, valid_input, valid_output, 1, 256, 1,
+           canonical_projection_max_workers + 1);
     invoke(format, {}, valid_input, valid_output, 1, 256, 1);
     invoke(format, weights.first(weights.size() - 1), valid_input, valid_output, 1, 256, 1);
     invoke(format, std::span(matrix.storage), valid_input, valid_output, 1, 256, 1);
@@ -337,7 +338,7 @@ void expert_rejections() {
     }
     invoke(valid, valid, valid, input, output, 0);
     invoke(valid, valid, valid, input, output, 1, 10, 0);
-    invoke(valid, valid, valid, input, output, 1, 10, 7);
+    invoke(valid, valid, valid, input, output, 1, 10, canonical_projection_max_workers + 1);
     invoke(valid, valid, valid, input, output, std::numeric_limits<std::size_t>::max());
     invoke(valid, valid, valid, std::span(input).first(255), output, 1);
     invoke(valid, valid, valid, input, std::span(output).first(255), 1);
@@ -398,7 +399,7 @@ unsigned positive_argument(const char* argument, unsigned maximum) {
     const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
     require(parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && value > 0 &&
                 value <= maximum,
-            "benchmark arguments: workers 1..6, iterations 1..20");
+            "benchmark arguments: workers 1..11, iterations 1..20");
     return value;
 }
 
@@ -453,7 +454,7 @@ int main(int argc, char** argv) {
             require((command == "--benchmark" || command == "--benchmark-fast") && argc <= 4,
                     "usage: test_canonical_projection "
                     "[--benchmark|--benchmark-fast [workers=1] [iterations=1]]");
-            const auto workers    = argc > 2 ? positive_argument(argv[2], 6) : 1;
+            const auto workers    = argc > 2 ? positive_argument(argv[2], canonical_projection_max_workers) : 1;
             const auto iterations = argc > 3 ? positive_argument(argv[3], 20) : 1;
             benchmark(workers, iterations, command == "--benchmark-fast");
             return 0;
