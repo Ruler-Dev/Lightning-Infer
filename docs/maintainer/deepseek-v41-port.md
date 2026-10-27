@@ -1744,6 +1744,20 @@ Frozen attention-only run `phase4-engine-profile-20261027-214534/engine.log`: th
 
 An explicit test-only diagnostic environment option `INFERNIX_DEEPSEEK_ATTENTION_DIAGNOSTIC=1` retains failed case metrics and `stage_failed` status but permits subsequent timing/PPL collection in the same initialized process. It cannot bypass malformed fixtures, nonfinite logits, resource/spill guards or the strict native FP64 archive baseline. Normal mode remains fail-fast. Diagnostic timings are not numerical qualification and must never justify promotion.
 
+### 2026-10-27 22:03 — relative FP32 model gate failed
+
+The isolated frozen attention build e49b6fbc passed all six native FP64 archived full-vocabulary records bitwise. Its partitioned FP32 route failed the relative gate at position 1: cumulative maximum absolute logit error 0.0707851648 > 0.05 and KL 6.5118687e-5 > 1e-5, with zero argmax mismatches and minimum reference margin 0.534416199. Evidence: external phase4-engine-profile-20261027-214534/engine.log. The normal fail-fast gate correctly stopped before PPL, greedy fixtures or the coding profile. FP32 remains opt-in and unqualified; primitive oracle passes do not supersede this model failure. An explicit diagnostic retry may retain FAIL while collecting the remaining metrics, never qualify or promote it.
+
+A private FP64 one-warp/CTA candidate preserves the original per-lane operations and row order, increasing H64/T1 scheduling from 16 to 64 CTAs. It is not connected to public dispatch; compilation and GPU bitidentity/performance are separate gates. The multi-column prefill and indexer-bound changes remain default-off pending their GPU and native full-model gates.
+
+### 2026-10-27 23:01 — diagnostic retry stopped at snapshot headroom
+
+External phase4-engine-profile-20261027-224531/engine.log passed all six archived native FP64 records bitwise both before and after the 257-token borrowed-MoE prefill. The initialized expert inventory covered 15,360 keys and read 132,262,128,512 logical source bytes. Its 618.675084-second initialization marker also includes constructor archive/warmup checks; it is not a pure SSD-fill time. Every reported 32-step qualification interval through 736 computed steps read zero expert source bytes.
+
+Partitioned FP32 remained a definite failure: WikiText progress at 320 positions reported maxabs 6.404265403747559, maximum KL 0.5691265321665293 and 12 argmax mismatches. The next snapshot refused allocation to preserve the host reserve (`DeepSeek snapshot: host reserve would be consumed`). No complete PPL, greedy sequence, coding curve or end-to-end speedup was produced. Do not label partial progress as full gate coverage. A separate 22:43 retry had stopped during allocation when a foreign CPU microbenchmark appeared; no foreign process was stopped.
+
+Pending harness changes release an obsolete snapshot before allocating its replacement, report allocation estimate/available/reserve bytes, and retain provisional PPL in progress events. Explicit diagnostic mode can report `stage_incomplete` on snapshot-capacity refusal and resume profiling after releasing diagnostic state; the normal gate remains fatal and no reserve or numerical threshold is relaxed. These changes require a new build and integrated execution. Private FP64 one-warp and FP64-partitioned candidates are also not promoted.
+
 
 
 
