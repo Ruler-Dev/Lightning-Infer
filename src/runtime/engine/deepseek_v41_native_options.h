@@ -115,6 +115,11 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
     if (environment("INFERNIX_DEEPSEEK_ENGRAM_HOT_BYTES")) {
         options.engram_hot_bytes = unsigned_value("INFERNIX_DEEPSEEK_ENGRAM_HOT_BYTES", 0);
     }
+    options.host_runtime_bytes = unsigned_value("INFERNIX_DEEPSEEK_HOST_RUNTIME_BYTES",
+                                                options.host_runtime_bytes);
+    if (options.host_runtime_bytes > (64ULL << 30)) {
+        throw std::invalid_argument("DeepSeek Host runtime allowance exceeds 64 GiB");
+    }
     options.prefill_headroom_bytes = engine.vram_headroom_bytes.value_or(1ULL << 30);
     options.prefill_scratch_bytes  = unsigned_value("INFERNIX_DEEPSEEK_PREFILL_SCRATCH_BYTES", 0);
     options.layer_walk_prefill     = flag("INFERNIX_DEEPSEEK_LAYER_WALK_PREFILL", true);

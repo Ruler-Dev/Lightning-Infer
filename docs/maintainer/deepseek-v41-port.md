@@ -1662,6 +1662,11 @@ Original GGUF header-only inventory identifies dense query_a[1280,5120] and kv[5
 - First 4 GiB-reserve run phase4-engine-profile-20261027-061148 failed before routing corpus/fill: cudaMallocHost memory-allocation error while allocating the second segment at the larger Host budget. The owned process exited and lock was released; no decode result exists.
 - Expert Host blocks now attempt pinned allocations <=8 GiB; only cudaErrorMemoryAllocation falls back to physically initialized pageable RAM, preserving the same shared Host ledger/reserve. Other CUDA errors still fail closed. Allocation ownership/move/free, fallback contents and bounds are tested without CUDA through injected allocators; pinned/pageable byte counters are explicit. Below-normal /4 build and all25 CPU tests PASS2.33s. GPU retry pending.
 
+### 2026-10-27 06:23 — physical RAM reserve versus runtime working set
+
+- Retry phase4-engine-profile-20261027-061700 allocated the larger pool, including one pageable8 GiB block. After pool allocation available physical RAM was4537868288B, but the first routing prefill reduced it to1.73 GiB. Main stopped only the owned fixture PID39104 immediately; no logits or throughput are reported. Lock released.
+- The shared ledger now accounts for a separate3 GiB Host runtime allowance (INFERNIX_DEEPSEEK_HOST_RUNTIME_BYTES), motivated by that first-use working-set delta; the user OS reserve remains4 GiB, not16. This allowance is configurable and not claimed to be an optimal final measurement. GPU guard samples actual free physical RAM every15s and stops immediately below the requested reserve, independently of logical allocation budgets. No spill/disk limits relaxed. Build/CPU25/25 PASS2.42s, Python guard/report19/19 PASS.
+
 
 
 

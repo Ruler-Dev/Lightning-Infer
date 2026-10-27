@@ -219,6 +219,12 @@ void sampling_and_contract() {
             "native receives total Host budget and per-device VRAM cap");
     require(native.experts.host_reserve_bytes == (4ULL << 30),
             "DeepSeek defaults to its separate 4 GiB RAM reserve");
+    require(native.host_runtime_bytes == (3ULL << 30),
+            "working-set allowance is separate from the 4 GiB OS reserve");
+    environment["INFERNIX_DEEPSEEK_HOST_RUNTIME_BYTES"] = "1024";
+    require(runtime::deepseek_v41_native_options(engine, read).host_runtime_bytes == 1024,
+            "runtime working-set allowance is configurable");
+    environment.erase("INFERNIX_DEEPSEEK_HOST_RUNTIME_BYTES");
     environment["INFERNIX_DEEPSEEK_RAM_RESERVE_BYTES"] = std::to_string(8ULL << 30);
     require(runtime::deepseek_v41_native_options(engine, read).experts.host_reserve_bytes ==
                 (8ULL << 30), "DeepSeek reserve is configurable without changing Qwen");

@@ -31,6 +31,7 @@ struct ProgramOptions {
     CpuMissOptions cpu_miss;
     std::vector<CpuMissOptions> segment_cpu_miss;
     std::optional<std::uint64_t> engram_hot_bytes;
+    std::uint64_t host_runtime_bytes     = 3ULL << 30;
     std::uint64_t prefill_scratch_bytes  = 0;
     std::uint64_t prefill_headroom_bytes = 1ULL << 30;
     bool profile                         = false;

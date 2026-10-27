@@ -1232,7 +1232,8 @@ struct Program::Impl {
                                         (EngramRows::row_bytes + 32) * engram_owners;
         const auto hot_total =
             options.engram_hot_bytes.value_or(std::min(host_usable / 64, expected_hot_bytes));
-        if (hot_total > host_usable || (hot_total && !engram_owners)) {
+        if (hot_total > host_usable || options.host_runtime_bytes > host_usable - hot_total ||
+            (hot_total && !engram_owners)) {
             throw std::invalid_argument(
                 "DeepSeek Engram hot-row budget exceeds shared Host ledger");
         }
@@ -1277,7 +1278,14 @@ struct Program::Impl {
                     {budgets[index].host_bytes, useful[index], budgets[index].host_auto});
             }
             const auto planned =
-                plan_expert_host_budgets(host_available - hot_total, reserve, requests);
+                plan_expert_host_budgets(host_available - hot_total - options.host_runtime_bytes,
+                                          reserve, requests);
+            if (options.profile) {
+                std::fprintf(stderr, "deepseek_host_ledger available=%llu reserve=%llu runtime_allowance=%llu\n",
+                    static_cast<unsigned long long>(host_available),
+                    static_cast<unsigned long long>(reserve),
+                    static_cast<unsigned long long>(options.host_runtime_bytes));
+            }
             for (std::size_t index = 0; index < devices.size(); ++index) {
                 budgets[index].host_planned_auto = budgets[index].host_auto;
                 budgets[index].host_auto         = false;
