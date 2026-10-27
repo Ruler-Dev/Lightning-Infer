@@ -1602,6 +1602,23 @@ Add INFERNIX_DEEPSEEK_PROFILE_ATTENTION_OPS=1 (native --profile-attention-ops), 
 
 Also print each actual prefill chunk plan (budget/fixed bytes/bytes per column/capacity) before execution. A six-token Engine request reporting max_chunk=5 does not by itself prove memory limits because the Engine may slice the last token separately. Do not change reserves or claim a planner bug until this telemetry and the call chain establish it. The 4K retry in phase4-engine-profile-20261027-042428 was stopped prudentially at 04:42:38 after high ongoing source I/O; no completed 4K decode/prefill rate is available. Warm short repeat reproduced 5.521545 tok/s with unchanged IDs.
 
+### 2026-10-27 05:00 — attention stream attribution qualified
+
+phase4-engine-profile-20261027-044925 finishes exit 0, one Engine/fill544.055 s, unchanged greedy IDs [11111,16,660,270] in both requests, context4100. Instrumented warm decode5.299404 tok/s, 0.566101 s/3intervals; this is not an A/B comparison against the uninstrumented5.52-5.53 tok/s runs. The profiler records expected120calls for each per-layer op (40layers x3decode),24indexer calls,12compressor calls and3candidate calls. Warm logical expert source reads0B, RAM-ready100%.
+
+Summed across devices, GPU stream ms/token: output_a7.018773;query_a6.436960;output_b6.260651;query_b5.680267;kv_projection4.161696 (dense total29.558347);sparse_mqa4.687787;input_norm2.205696;window_write1.854453;indexer_total1.202325;compressor0.506923. Indexer child scopes include weighted_relu_scores0.280352,topk0.085312,candidate0.013867 and must not be added again to indexer_total. Whole attention host wall44.217333ms/token. Stream events include host enqueue gaps; they do not establish pure kernel time. Primary measured attention target is dense projections/dispatch, not weighted ReLU alone. CPU misses0.198405s/122experts over3tokens (~1.626ms/expert); decode handoff0.032534s/7,200,000B.
+
+Observed planner capacities: PRO4000 9292->9273columns;5080 3348->3340columns (worker budget822,063,104->819,965,952B;fixed24,330,240B;238,208B/column). max_chunk5 on the short workload is the Engine's prefix-capture5+1 slicing, not a capacity bound. Independent source audit confirms auto pool reserves H+1GiB and the prefill planner retains H, leaving frame scratch rather than double-subtracting allocated memory. No headroom change is justified by this evidence. 4K remains unmeasured due to the prior prudent I/O stop; source/Engram/physical-process bytes need separate attribution.
+
+Original GGUF header-only inventory identifies dense query_a[1280,5120] and kv[512,5120] asQ8_0;query_b[32768,1280],output_a groups[1024,4096],output_b[5120,8192] asQ5_K. Dense-shape candidate qualification is a separate next gate; do not extrapolate expert-shape benchmarks.
+
+### 2026-10-27 05:14 — dense original-byte candidate gate
+
+- Extended the private exact register projection to Q8_0; public/Qwen dispatch remains unchanged. CPU suite 24/24 passes (2.73 s), including exhaustive signed-code/half-header host probes.
+- Both 70-SM devices pass 22 GPU cases: Q8 smoke T=1..6 plus five actual dense matrices at T=1 per device. All six dump groups are bit-identical across GPUs; independent FP64, baseline/public bitwise, graph replay, column seams, guards and original-byte preservation pass. Logs: external phase4-dense-20261027-051146 and -051211.
+- Candidate/baseline median ratios (PRO / 5080): Q8 query_a 0.214544 / 0.341785; Q8 KV 0.389509 / 0.354039; Q5 query_b 0.901832 / 0.883845; Q5 output_b 0.938568 / 0.927171. Q5 output_a-group 0.956793 / 1.001700 is not a reliable two-device win and is not selected. Seven paired alternating samples of 64 launches use warm reused weights; these are microseconds per projection, not end-to-end token rates.
+- Dense model dispatch is not promoted by this milestone; any integration stays DeepSeek-only, opt-in and limited to measured T=1 shapes.
+
 
 
 

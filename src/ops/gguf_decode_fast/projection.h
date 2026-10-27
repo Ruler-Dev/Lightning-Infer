@@ -13,12 +13,13 @@ namespace infernix::ops::detail {
  *
  * Returns false, without inspecting tensors or launching CUDA, for formats other
  * than GGUF_IQ1_M, GGUF_IQ2_XXS, GGUF_IQ2_XS, GGUF_IQ2_S, GGUF_IQ3_XXS,
- * GGUF_MXFP4 and GGUF_Q5_K. For a supported format, malformed views throw
+ * GGUF_MXFP4, GGUF_Q5_K and GGUF_Q8_0. For a supported format, malformed views throw
  * invalid_argument before launch; success enqueues the projection and returns true.
  * Original contiguous embedded-scale blocks, BF16 x[K,T], FP32 out[N,T], N,T>0,
- * K>0 divisible by the format block width (32 for MXFP4, otherwise 256).
+ * K>0 divisible by the format block width (32 for MXFP4 and Q8_0, otherwise 256).
  * x/out are contiguous and 16-byte aligned; qdata is at least 2-byte aligned
- * (4 for Q5_K) and contained in payload. MXFP4 retains its 17-byte block stride.
+ * (4 for Q5_K) and contained in payload. MXFP4 retains its 17-byte block stride;
+ * Q8_0 uses 34-byte blocks: a 2-byte FP16 scale followed by 32 signed int8 codes.
  * All three active ranges disjoint. Every positive T, including decode/verify 1..6.
  * No workspace, allocation, synchronization, repacking, activation quantization,
  * or state; caller owns device storage/lifetimes and current-device selection.

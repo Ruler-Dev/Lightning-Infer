@@ -93,6 +93,7 @@ std::string_view name(QType format) {
     case QType::GGUF_IQ3_XXS: return "IQ3_XXS";
     case QType::GGUF_MXFP4: return "MXFP4";
     case QType::GGUF_Q5_K: return "Q5_K";
+    case QType::GGUF_Q8_0: return "Q8_0";
     default: throw std::invalid_argument("unsupported test format");
     }
 }
@@ -205,6 +206,14 @@ std::vector<std::byte> blocks(QType format, Shape shape) {
             continue;
         }
         oracle::store_word(block, 0, delta);
+        if (format == QType::GGUF_Q8_0) {
+            if (shape.pattern == Pattern::Sweep) {
+                for (int column = 0; column < 32; ++column) {
+                    block[2 + column] = std::byte((index + 37 * column) & 255);
+                }
+            }
+            continue;
+        }
         if (format == QType::GGUF_Q5_K) {
             oracle::store_word(block, 2, shape.pattern == Pattern::Sweep
                 ? edge_scales[(index + 5) % 16] : 0x2000U | (random() & 0x83FFU));
@@ -580,6 +589,21 @@ void host_checks(std::span<const QType> formats) {
             }
         }
     }
+    std::array<std::byte, 34> q8{};
+    for (const unsigned bits : half_edges) {
+        oracle::store_word(q8, 0, bits);
+        for (unsigned packed = 0; packed < 256; ++packed) {
+            std::fill(q8.begin() + 2, q8.end(), std::byte(packed));
+            const int code = packed < 128 ? static_cast<int>(packed) : static_cast<int>(packed) - 256;
+            const auto expected = static_cast<float>(oracle::half_value(bits) * code);
+            for (int column = 0; column < 32; ++column) {
+                const auto actual = oracle::represented_weight(QType::GGUF_Q8_0, q8, column);
+                oracle::require(std::bit_cast<std::uint32_t>(actual) ==
+                                    std::bit_cast<std::uint32_t>(expected),
+                                "Q8_0 signed code and half-scale edge mismatch");
+            }
+        }
+    }
     std::array<std::byte, 176> q5{};
     oracle::store_word(q5, 0, 0x3C00);
     oracle::store_word(q5, 2, 0x4000);
@@ -778,7 +802,7 @@ int main(int argc, char** argv) {
             std::cout << "selected_cases=" << selected.size() << "; no CUDA calls\n";
             return 0;
         }
-        for (const auto format : {QType::BF16, QType::GGUF_Q8_0, QType::GGUF_IQ1_S, QType::GGUF_IQ4_NL}) {
+        for (const auto format : {QType::BF16, QType::GGUF_IQ1_S, QType::GGUF_IQ4_NL}) {
             Weight unsupported;
             unsupported.qtype = format;
             Tensor absent;

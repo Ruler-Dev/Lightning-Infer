@@ -33,7 +33,10 @@ __device__ __forceinline__ float decode_value(const unsigned char* source, int c
     const int group = column / 32;
     const int octet = (column / 8) % 4;
     const int component = column % 8;
-    if constexpr (Format == QType::GGUF_IQ1_M) {
+    if constexpr (Format == QType::GGUF_Q8_0) {
+        const auto* codes = reinterpret_cast<const std::int8_t*>(source + 2);
+        return __fmul_rn(half_value(wire_word(source)), static_cast<float>(codes[column]));
+    } else if constexpr (Format == QType::GGUF_IQ1_M) {
         const unsigned scale_bits = (wire_word(source + 48) >> 12) |
                                    ((wire_word(source + 50) >> 8) & 0xF0U) |
                                    ((wire_word(source + 52) >> 4) & 0xF00U) |
@@ -258,6 +261,7 @@ void validate(const Tensor& input, const Weight& weight, const Tensor& output) {
 bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight, Tensor& output,
                                cudaStream_t stream) {
     switch (weight.qtype) {
+    case QType::GGUF_Q8_0:
     case QType::GGUF_IQ1_M:
     case QType::GGUF_IQ2_XXS:
     case QType::GGUF_IQ2_XS:
@@ -309,6 +313,7 @@ bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight, Tensor&
             encoded, activations, result, weight.n, weight.k, jobs);
     };
     switch (weight.qtype) {
+    case QType::GGUF_Q8_0: launch.template operator()<QType::GGUF_Q8_0>(); break;
     case QType::GGUF_IQ1_M: launch.template operator()<QType::GGUF_IQ1_M>(); break;
     case QType::GGUF_IQ2_XXS: launch.template operator()<QType::GGUF_IQ2_XXS>(); break;
     case QType::GGUF_IQ2_XS: launch.template operator()<QType::GGUF_IQ2_XS>(); break;

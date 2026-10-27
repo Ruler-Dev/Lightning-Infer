@@ -262,3 +262,9 @@ October 27 integrated build checkpoint: standalone T=2..6 candidate and bounded 
 compile/link in phase4-speed-build-20261027.log. Host/inventory/empty-selection tests
 pass (3/3; combined selected CPU gate 23/23). CUDA correctness and speed still require
 the guarded GPU windows; no public dispatch or forward promotion occurred.
+
+## October 27 dense-attention candidate
+
+The measured attention profile identifies five dense projections as the main stream-time scopes. Original GGUF headers show query_a [1280,5120] and kv [512,5120] in Q8_0; query_b [32768,1280], each output_a group [1024,4096], and output_b [5120,8192] in Q5_K. Add Q8_0 to the private candidate and independent wire/FP64 oracle, preserving the existing 64-lane association, RN operations, graph/column seams and original-byte guards. Host probes cover signed codes and half-scale edges. Q8_0 uses 32 elements/34 bytes.
+
+This is not a public projection dispatch change. Original dense shapes on both GPUs must pass conformance and paired measurements before any model-only routing change. Expert-shape Q5_K results must not be extrapolated to these dense shapes.

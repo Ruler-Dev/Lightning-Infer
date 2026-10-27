@@ -21,7 +21,8 @@ namespace infernix::test::gguf_fast {
 
 inline constexpr std::array formats = {
     QType::GGUF_IQ1_M, QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS,
-    QType::GGUF_IQ2_S, QType::GGUF_IQ3_XXS, QType::GGUF_MXFP4, QType::GGUF_Q5_K};
+    QType::GGUF_IQ2_S, QType::GGUF_IQ3_XXS, QType::GGUF_MXFP4, QType::GGUF_Q5_K,
+    QType::GGUF_Q8_0};
 
 inline void require(bool condition, const char* message) {
     if (!condition) { throw std::runtime_error(message); }
@@ -83,6 +84,11 @@ inline float represented_weight(QType format, std::span<const std::byte> block, 
         const int code = packed_code < 128 ? int(packed_code) : int(packed_code) - 256;
         const double shifted = double(code) + (nibble & 8 ? -0.125 : 0.125);
         return static_cast<float>(half_value(scale_bits) * (2 * local + 1) * shifted);
+    }
+    if (format == QType::GGUF_Q8_0) {
+        const unsigned packed = byte(block, 2 + column);
+        const int code = packed < 128 ? static_cast<int>(packed) : static_cast<int>(packed) - 256;
+        return static_cast<float>(half_value(word(block, 0)) * code);
     }
     if (format == QType::GGUF_Q5_K) {
         unsigned scale;
