@@ -110,7 +110,8 @@ inline void qualify_deepseek_attention(models::deepseek_v41::Program& program,
             }
             reference_seconds += std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - started).count();
-            reference_state = end < ids.size() ? program.save_state() : State{};
+            reference_state = {};
+            if (end < ids.size()) { reference_state = program.save_state(); }
             restore(true, candidate_state);
             started = std::chrono::steady_clock::now();
             for (auto position = begin; position < end; ++position) {
@@ -122,11 +123,20 @@ inline void qualify_deepseek_attention(models::deepseek_v41::Program& program,
             }
             candidate_seconds += std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - started).count();
-            candidate_state = end < ids.size() ? program.save_state() : State{};
+            candidate_state = {};
+            if (end < ids.size()) { candidate_state = program.save_state(); }
             if (end % 64 == 0) {
-                emit({{"event", "teacher_progress"}, {"name", name}, {"positions", end},
-                      {"max_abs", metrics.max_abs}, {"max_kl", metrics.max_kl},
-                      {"greedy_mismatches", metrics.greedy_mismatches}});
+                Json event{{"event", "teacher_progress"}, {"name", name}, {"positions", end},
+                           {"max_abs", metrics.max_abs}, {"max_kl", metrics.max_kl},
+                           {"greedy_mismatches", metrics.greedy_mismatches}};
+                if (perplexity) {
+                    const auto scored = std::min(end, ids.size() - 1);
+                    event["partial"] = true;
+                    event["scored_tokens"] = scored;
+                    event["fp64_ppl_so_far"] = std::exp(reference_nll / scored);
+                    event["fp32_ppl_so_far"] = std::exp(candidate_nll / scored);
+                }
+                emit(event);
             }
         }
         const auto scored = ids.size() - 1;
@@ -204,7 +214,8 @@ inline void qualify_deepseek_attention(models::deepseek_v41::Program& program,
                 attention_ms[profile] +=
                     (program.stats().attention_seconds - before.attention_seconds) * 1000 / 255;
                 next_logits[profile] = std::move(logits);
-                prefix[profile] = begin < 248 ? program.save_state() : State{};
+                prefix[profile] = {};
+                if (begin < 248) { prefix[profile] = program.save_state(); }
             }
             if ((begin + 8) % 64 == 0) {
                 emit({{"event", "greedy_progress"}, {"name", name}, {"tokens", begin + 8},

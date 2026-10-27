@@ -1782,6 +1782,12 @@ phase4-attention-tiles-build-20261028-001754: Idle/2 build and28 CPU tests passe
 
 Default batch remainsOFF until the prepared native whole/irregular-chunk full-vocabulary gate runs. No8K/32K TTFT or new coding curve was produced: curve-only run232331 stopped during initial fill after C:active>=95% for180s. Do not repeat an identical fill or relax the guard; coordinate a throttled initialization first. FP32 remainsOFF after its measured relative model-gate failure. No projection.*, MoE, timed() or record_layer edits were made.
 
+### 2026-10-28 00:24 — diagnostic snapshot headroom recovery, compiled only
+
+The replacement teacher/greedy snapshots now release their obsolete payload before saving the next version. Teacher progress can report explicitly partial PPL values/scored-token counts; these do not imply completed coverage. Snapshot-capacity errors retain the4GiB reserve and include available/reserve/requested bytes. Only explicitly diagnostic attention qualification catches ProgramStateCapacityError, emits stage_incomplete/pass=false/full_coverage_not_implied=true, releases local diagnostic state and resets before subsequent profiling. Normal qualification still throws. External RAM/disk/process guards, structural/nonfinite failures and strict archived FP64 checks remain fatal.
+
+These harness changes compiled in the00:17 Idle/2 build with28 CPU regressions passing. Recovery after an actual native allocation refusal and complete PPL remain untested; do not infer a GPU/model pass from compilation. They are not a way to waive the failed FP32 gate, lower the reserve or bypass the disk stop.
+
 
 
 

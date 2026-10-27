@@ -171,8 +171,19 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
         if (profile_) { emit_deepseek_v41_profile(*native_, "prefill_attention_gate_finish"); }
     }
     if (const auto* gate = std::getenv("INFERNIX_DEEPSEEK_ATTENTION_GATE"); gate && *gate) {
-        qualify_deepseek_attention(*native_, gate, capacity_, vocab_size_, attention_fp32,
-                                   attention_diagnostic);
+        try {
+            qualify_deepseek_attention(*native_, gate, capacity_, vocab_size_, attention_fp32,
+                                       attention_diagnostic);
+        } catch (const models::deepseek_v41::ProgramStateCapacityError& error) {
+            if (!attention_diagnostic) { throw; }
+            const auto event = artifact::Json{
+                {"event", "stage_incomplete"}, {"pass", false}, {"diagnostic_only", true},
+                {"reason", error.what()}, {"full_coverage_not_implied", true}}.dump();
+            std::fprintf(stderr, "deepseek_attention_gate %s\n", event.c_str());
+            std::fflush(stderr);
+            native_->reset();
+            native_->set_attention_fp32(attention_fp32);
+        }
         if (profile_) { emit_deepseek_v41_profile(*native_, "attention_gate_finish"); }
     }
 }
