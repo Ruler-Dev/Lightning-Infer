@@ -82,7 +82,8 @@ struct ExpertResidency::Impl {
         }
         const auto host_staging = largest + scratch_bytes;
         if ((options.device_bytes && options.device_bytes < largest) ||
-            (options.host_bytes && options.host_bytes < host_staging)) {
+            (options.host_bytes && options.host_bytes < host_staging &&
+             !options.host_planned_auto)) {
             throw std::invalid_argument(
                 "DeepSeek residency: expert budget must cover landing frame");
         }
@@ -90,19 +91,45 @@ struct ExpertResidency::Impl {
             throw std::invalid_argument(
                 "DeepSeek residency: choose automatic or explicit host budget");
         }
+        std::vector<std::uint64_t> device_regions;
+        if (options.device_bytes) {
+            device_regions.push_back((options.device_bytes - largest) / 256 * 256);
+        }
+        if (!device_regions.empty() && device_regions[0] == 0) { device_regions.clear(); }
+        gpu_cache            = std::make_unique<ExpertClassCache>(sizes, device_regions);
+        resident             = DeviceBuffer(static_cast<std::size_t>(gpu_cache->capacity_bytes()));
+        staging              = DeviceBuffer(static_cast<std::size_t>(largest));
         const auto available = available_host_memory_bytes();
         if (available < options.host_reserve_bytes ||
             host_staging > available - options.host_reserve_bytes) {
             throw std::runtime_error("DeepSeek residency: staging consumes RAM reserve");
         }
-        auto regions =
-            plan_expert_host_blocks(available - host_staging, options.host_reserve_bytes,
-                                    options.host_bytes ? options.host_bytes - host_staging : 0,
-                                    options.host_auto, useful_bytes);
+        const bool automatic_host = options.host_auto || options.host_planned_auto;
+        const auto allocation_slack =
+            automatic_host
+                ? std::min<std::uint64_t>(128ULL << 20,
+                                          available - options.host_reserve_bytes - host_staging)
+                : 0;
+        auto regions = plan_expert_host_blocks(
+            available - host_staging - allocation_slack, options.host_reserve_bytes,
+            options.host_bytes ? options.host_bytes - host_staging : 0,
+            options.host_auto || options.host_planned_auto,
+            options.host_planned_auto
+                ? std::min(useful_bytes, options.host_bytes > host_staging
+                                             ? options.host_bytes - host_staging
+                                             : 0)
+                : useful_bytes);
         ring.resize(static_cast<std::size_t>(scratch_bytes));
         landing = std::make_unique<PinnedHostBuffer>(static_cast<std::size_t>(largest));
-        for (const auto bytes : regions) {
+        for (auto bytes : regions) {
             const auto available = available_host_memory_bytes();
+            if (automatic_host) {
+                const auto usable = available > options.host_reserve_bytes + allocation_slack
+                                        ? available - options.host_reserve_bytes - allocation_slack
+                                        : 0;
+                bytes             = std::min(bytes, usable) / 256 * 256;
+                if (!bytes) { break; }
+            }
             if (available < options.host_reserve_bytes ||
                 bytes > available - options.host_reserve_bytes) {
                 throw std::runtime_error("DeepSeek residency: RAM changed during pinned planning");
@@ -132,14 +159,6 @@ struct ExpertResidency::Impl {
                 return bytes;
             },
             options.prefetch ? options.prefetch_queue_capacity : 0);
-        regions.clear();
-        if (options.device_bytes) {
-            regions.push_back((options.device_bytes - largest) / 256 * 256);
-        }
-        if (!regions.empty() && regions[0] == 0) { regions.clear(); }
-        gpu_cache = std::make_unique<ExpertClassCache>(sizes, regions);
-        resident  = DeviceBuffer(static_cast<std::size_t>(gpu_cache->capacity_bytes()));
-        staging   = DeviceBuffer(static_cast<std::size_t>(largest));
         counters.host_capacity   = host_cache->stats().capacity_bytes;
         counters.device_capacity = gpu_cache->capacity_bytes();
         counters.landing_bytes   = largest;

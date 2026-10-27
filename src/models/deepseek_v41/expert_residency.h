@@ -15,6 +15,7 @@ struct ExpertCacheOptions {
     std::uint64_t device_bytes = 0, host_bytes = 0;
     std::uint64_t host_reserve_bytes        = 16ULL << 30;
     bool host_auto                          = false;
+    bool host_planned_auto                  = false;
     bool device_auto                        = false;
     bool prefetch                           = false;
     std::uint32_t prefetch_queue_capacity   = 32;

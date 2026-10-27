@@ -33,6 +33,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 #include <numbers>
 #include <stdexcept>
 
@@ -275,8 +276,32 @@ struct SegmentExecution {
                 options.experts.device_bytes = (free - reserve - frame_headroom) / 256 * 256;
                 options.experts.device_auto  = false;
             }
+            if (options.profile) {
+                std::fprintf(stderr,
+                             "expert_tier_plan device=%d host_budget=%llu automatic=%d "
+                             "free_host=%llu reserve=%llu device_budget=%llu engram_hot=%llu\n",
+                             device.device,
+                             static_cast<unsigned long long>(options.experts.host_bytes),
+                             options.experts.host_auto || options.experts.host_planned_auto,
+                             static_cast<unsigned long long>(available_host_memory_bytes()),
+                             static_cast<unsigned long long>(options.experts.host_reserve_bytes),
+                             static_cast<unsigned long long>(options.experts.device_bytes),
+                             static_cast<unsigned long long>(engram_workspace.hot_cache_bytes()));
+                std::fflush(stderr);
+            }
             residency = std::make_unique<ExpertResidency>(model.storage(), 0, c.num_hidden_layers,
                                                           c.num_experts, device, options.experts);
+            if (options.profile) {
+                const auto allocated = residency->stats();
+                std::fprintf(stderr,
+                             "expert_tier_allocated device=%d host_capacity=%llu "
+                             "device_capacity=%llu free_host=%llu\n",
+                             device.device,
+                             static_cast<unsigned long long>(allocated.host_capacity),
+                             static_cast<unsigned long long>(allocated.device_capacity),
+                             static_cast<unsigned long long>(available_host_memory_bytes()));
+                std::fflush(stderr);
+            }
         } else {
             expert_device = DeviceBuffer(largest + 512);
             expert_host.resize(largest);
@@ -1139,8 +1164,9 @@ struct Program::Impl {
             const auto planned =
                 plan_expert_host_budgets(host_available - hot_total, reserve, requests);
             for (std::size_t index = 0; index < devices.size(); ++index) {
-                budgets[index].host_auto  = false;
-                budgets[index].host_bytes = planned[index];
+                budgets[index].host_planned_auto = budgets[index].host_auto;
+                budgets[index].host_auto         = false;
+                budgets[index].host_bytes        = planned[index];
             }
         }
         const bool source_service =

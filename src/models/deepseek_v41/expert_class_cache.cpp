@@ -16,7 +16,9 @@ std::vector<std::uint64_t> plan_expert_host_blocks(std::uint64_t available, std:
     if (!automatic && requested > allowed) {
         throw std::invalid_argument("DeepSeek pinned RAM: requested budget consumes reserve");
     }
-    auto remaining = std::min(automatic ? allowed : requested, useful_bytes) / 256 * 256;
+    const auto budget =
+        automatic ? (requested ? std::min(allowed, requested) : allowed) : requested;
+    auto remaining = std::min(budget, useful_bytes) / 256 * 256;
     std::vector<std::uint64_t> blocks;
     while (remaining) {
         const auto bytes = std::min<std::uint64_t>(remaining, 8ULL << 30);

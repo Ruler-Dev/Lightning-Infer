@@ -1457,5 +1457,24 @@ phase4-engine-build-20261027-16g.log. This is a CPU/build checkpoint, not GPU
 qualification of the new initial fill, borrowed pools, layer-walk or public Engine.
 Qwen has GPU priority again; no process or production binary is changed.
 
+### Post-allocation RAM budget correction, 2026-10-27
+
+The first initialized split attempt loaded the 6.44 GB model in 4.179 s but
+stopped before its first token: the global automatic Host shares had become
+rigid limits before subsequent persistent CUDA allocations. No new perplexity
+or logit result was produced; the run released its GPU lock. Evidence:
+phase4-resident-20261027-005940/split.log.
+
+Automatically planned shares now remain soft upper bounds. Allocate resident
+GPU frames before measuring available Host RAM, shrink automatic Host shares
+against current availability with 128 MiB allocation slack, and recheck each
+at-most-8-GiB pinned block. Never grow a share or spend the 16 GiB PC reserve.
+Explicit user budgets remain strict. Profile diagnostics report the planned
+and allocated Host/device capacities plus actual available RAM per segment.
+Planner contraction/cap tests and all 15 selected CPU suites pass (1.35 s),
+with server/native/Engine smoke compilation in
+phase4-engine-build-20261027-final.log. This validates the source/planner, not
+successful real-size pinning or a new GPU forward; that retry remains required.
+
 
 

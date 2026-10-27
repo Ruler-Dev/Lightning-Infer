@@ -192,6 +192,12 @@ void randomized_original_bytes() {
 
 void validation() {
     using infernix::models::deepseek_v41::plan_expert_host_blocks;
+    require(plan_expert_host_blocks(24ULL << 30, 16ULL << 30, 12ULL << 30, true, 100ULL << 30) ==
+                std::vector<std::uint64_t>{8ULL << 30},
+            "automatic global share must shrink after CUDA allocations without consuming reserve");
+    require(plan_expert_host_blocks(48ULL << 30, 16ULL << 30, 12ULL << 30, true, 100ULL << 30) ==
+                std::vector<std::uint64_t>{8ULL << 30, 4ULL << 30},
+            "automatic global share must not grow beyond its original ledger allocation");
     const auto blocks = plan_expert_host_blocks(28ULL << 30, 8ULL << 30, 0, true, 100ULL << 30);
     require(blocks == std::vector<std::uint64_t>{8ULL << 30, 8ULL << 30, 4ULL << 30},
             "pinned RAM must use largest <=8 GiB blocks and keep reserve");
