@@ -77,6 +77,10 @@ void add_expert_stats(ExpertCacheStats& target, const ExpertCacheStats& source) 
     target.promotion_skipped += source.promotion_skipped;
     target.upload_budget_overrides += source.upload_budget_overrides;
     target.promotion_seconds += source.promotion_seconds;
+    target.demotion_bytes += source.demotion_bytes;
+    target.demotions += source.demotions;
+    target.demotion_denials += source.demotion_denials;
+    target.demotion_seconds += source.demotion_seconds;
 }
 
 Tensor matrix(void* pointer, DType dtype, int width) { return Tensor(pointer, dtype, {width, 1}); }
@@ -181,6 +185,8 @@ struct SegmentExecution {
     CpuLoadMeter cpu_load_meter;
     std::vector<std::uint64_t> expert_observed_uses;
     std::function<bool(std::uint32_t, std::uint32_t, const Tensor&, Tensor&)> remote_expert;
+    std::function<std::vector<std::uint8_t>(std::uint32_t, std::span<const std::int32_t>,
+                                             const Tensor&, Tensor&)> remote_expert_batch;
     std::vector<LayerState> layers;
     DeviceArena workspace;
     DeviceBuffer metadata{64}, frequency_window, frequency_compressed, expert_device, engram_device;
@@ -852,20 +858,40 @@ struct SegmentExecution {
         CUDA_CHECK(cudaMemcpy(chosen.data(), ids.data, chosen.size() * 4, cudaMemcpyDeviceToHost));
         if (residency) { residency->touch(layer, chosen); }
         route_prediction[layer] = chosen;
+        const bool batch_remote = options.batch_borrowed_decode &&
+                                  options.cpu_miss.mode != CpuMissMode::cpu && remote_expert_batch;
+        Tensor routed_batch;
+        std::vector<std::uint8_t> borrowed_routes;
+        if (batch_remote) {
+            for (const auto id : chosen) {
+                if (id < 0 || id >= static_cast<int>(c.num_experts)) {
+                    throw std::runtime_error("DeepSeek: routing selected invalid expert");
+                }
+            }
+            routed_batch = workspace.alloc(DType::FP32,
+                                           {int(c.hidden_size), int(c.top_k_experts)});
+            borrowed_routes = remote_expert_batch(layer, chosen, input, routed_batch);
+        }
+        int packed_index = 0;
         for (std::uint32_t route = 0; route < c.top_k_experts; ++route) {
             if (chosen[route] < 0 || chosen[route] >= static_cast<int>(c.num_experts)) {
                 throw std::runtime_error("DeepSeek: routing selected invalid expert");
             }
             const auto id     = static_cast<std::uint32_t>(chosen[route]);
-            const bool remote = options.cpu_miss.mode != CpuMissMode::cpu && remote_expert &&
-                                remote_expert(layer, id, input, routed);
+            const bool remote = batch_remote
+                                    ? borrowed_routes[route] != 0
+                                    : options.cpu_miss.mode != CpuMissMode::cpu && remote_expert &&
+                                          remote_expert(layer, id, input, routed);
             if (!remote && !execute_cpu_expert(layer, id, input, routed)) {
                 const auto block = expert(layer, id);
                 timed(counters.routed_compute_seconds,
                       [&] { block.execute(input, gate_up, activation, routed, stream()); });
             }
             const auto scale = matrix(static_cast<float*>(weights.data) + route, DType::FP32, 1);
-            ops::manifold_hc_post(routed, scale, one, 1, result, stream());
+            auto contribution = batch_remote && remote
+                                    ? routed_batch.slice(1, packed_index++, 1)
+                                    : routed;
+            ops::manifold_hc_post(contribution, scale, one, 1, result, stream());
         }
         ops::manifold_hc_post(result, coefficients.post, coefficients.comb, c.hc_mult, residual,
                               stream());
@@ -1358,6 +1384,14 @@ struct Program::Impl {
                                                           const Tensor& input, Tensor& output) {
                     return decode_borrowed_expert(owner, worker, layer, expert, input, output);
                 };
+                if (options.batch_borrowed_decode) {
+                    segments[owner]->remote_expert_batch =
+                        [this, owner, worker](std::uint32_t layer,
+                                              std::span<const std::int32_t> chosen,
+                                              const Tensor& input, Tensor& output) {
+                            return decode_borrowed_experts(owner, worker, layer, chosen, input, output);
+                        };
+                }
             }
         }
     }
@@ -1465,6 +1499,51 @@ struct Program::Impl {
         transfer(worker, owner, result.data, output.data, output.bytes(), HandoffKind::borrowed);
         ++source.counters.borrowed_decode_hits;
         return true;
+    }
+
+    std::vector<std::uint8_t> decode_borrowed_experts(
+        std::size_t owner, std::size_t worker, std::uint32_t layer,
+        std::span<const std::int32_t> chosen, const Tensor& input, Tensor& output) {
+        auto& source = *segments[owner];
+        auto& target = *segments[worker];
+        std::vector<std::uint8_t> handled(chosen.size(), 0);
+        if (!target.residency) { return handled; }
+        std::uint64_t hits = 0;
+        for (std::size_t route = 0; route < chosen.size(); ++route) {
+            const auto id = static_cast<std::uint32_t>(chosen[route]);
+            if (target.residency->device_resident(layer, id) &&
+                (!source.residency || !source.residency->device_resident(layer, id))) {
+                handled[route] = 1;
+                ++hits;
+            }
+        }
+        if (!hits) { return handled; }
+        const DeviceGuard restore(target.device.device);
+        target.device.bind_to_current_thread();
+        target.workspace.reset();
+        auto activation_input = target.alloc(DType::BF16, c.hidden_size);
+        auto gates            = target.alloc(DType::FP32, 2 * c.moe_intermediate_size);
+        auto activated        = target.alloc(DType::BF16, c.moe_intermediate_size);
+        auto results = target.workspace.alloc(DType::FP32,
+                                               {int(c.hidden_size), int(hits)});
+        CUDA_CHECK(cudaMemsetAsync(results.data, 0, results.bytes(), target.stream()));
+        transfer(owner, worker, input.data, activation_input.data, input.bytes(), HandoffKind::borrowed);
+        int packed_index = 0;
+        for (std::size_t route = 0; route < chosen.size(); ++route) {
+            if (!handled[route]) { continue; }
+            const std::array<std::int32_t, 1> used{chosen[route]};
+            target.residency->touch(layer, used);
+            const auto block = target.expert(layer, static_cast<std::uint32_t>(chosen[route]));
+            auto result = results.slice(1, packed_index++, 1);
+            target.timed(target.counters.routed_compute_seconds, [&] {
+                block.execute(activation_input, gates, activated, result, target.stream());
+            });
+        }
+        auto output_prefix = output.slice(1, 0, static_cast<int>(hits));
+        transfer(worker, owner, results.data, output_prefix.data, output_prefix.bytes(),
+                 HandoffKind::borrowed);
+        source.counters.borrowed_decode_hits += hits;
+        return handled;
     }
 
     void prompt_moe(std::size_t owner, std::size_t worker, std::uint32_t layer,

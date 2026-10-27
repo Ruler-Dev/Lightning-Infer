@@ -334,6 +334,53 @@ std::optional<ExpertPrefetch::Lease> ExpertPrefetch::load(std::uint32_t key,
     return lease;
 }
 
+bool ExpertPrefetch::store(std::uint32_t key, Writer writer,
+                            std::span<const std::uint32_t> protect, bool allow_eviction) {
+    auto& state = *impl_;
+    std::unique_lock lock(state.mutex);
+    state.rethrow();
+    state.check_key(key);
+    for (auto protected_key : protect) { state.check_key(protected_key); }
+    if (!writer) { throw std::invalid_argument("DeepSeek prefetch: missing writer"); }
+    if (state.pending(key)) {
+        ++state.counters.waits;
+        const auto start = Clock::now();
+        state.changed.wait(lock, [&] { return !state.pending(key) || state.error; });
+        state.counters.wait_seconds += elapsed(start);
+        state.rethrow();
+    }
+    if (const auto lease = state.cache.acquire(key)) {
+        state.cache.release(*lease);
+        return true;
+    }
+    const auto lease = state.cache.reserve(key, protect, allow_eviction);
+    if (!lease) { return false; }
+    ++state.demand_reads;
+    lock.unlock();
+    try {
+        writer(state.bytes(*lease));
+    } catch (...) {
+        lock.lock();
+        state.cache.cancel(*lease);
+        --state.demand_reads;
+        state.changed.notify_all();
+        throw;
+    }
+    lock.lock();
+    try {
+        state.cache.publish(*lease);
+    } catch (...) {
+        state.cache.cancel(*lease);
+        --state.demand_reads;
+        state.changed.notify_all();
+        throw;
+    }
+    state.cache.release(*lease);
+    --state.demand_reads;
+    state.changed.notify_all();
+    return true;
+}
+
 void ExpertPrefetch::read_into(std::uint32_t key, std::span<std::byte> destination) {
     auto& state = *impl_;
     {
@@ -373,10 +420,18 @@ bool ExpertPrefetch::copy_resident(std::uint32_t key, std::span<std::byte> desti
 }
 
 bool ExpertPrefetch::discard_ready(std::uint32_t key) {
-    drain();
-    std::lock_guard lock(impl_->mutex);
-    impl_->rethrow();
-    return impl_->cache.discard_ready(key);
+    auto& state = *impl_;
+    std::unique_lock lock(state.mutex);
+    state.rethrow();
+    state.check_key(key);
+    if (state.pending(key)) {
+        ++state.counters.waits;
+        const auto start = Clock::now();
+        state.changed.wait(lock, [&] { return !state.pending(key) || state.error; });
+        state.counters.wait_seconds += elapsed(start);
+        state.rethrow();
+    }
+    return state.cache.discard_ready(key);
 }
 
 std::span<std::byte> ExpertPrefetch::bytes(const Lease& lease) const { return impl_->bytes(lease); }

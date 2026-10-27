@@ -18,6 +18,7 @@ struct ExpertCacheOptions {
     bool host_planned_auto                  = false;
     bool device_auto                        = false;
     bool prefetch                           = false;
+    bool exclusive_tiers                    = false;
     std::uint32_t prefetch_queue_capacity   = 32;
     std::uint64_t promotion_bytes_per_round = 0;
     double promotion_seconds_per_round      = 0;
@@ -35,6 +36,8 @@ struct ExpertCacheStats {
     std::uint64_t prefetch_queued = 0, prefetch_loading = 0;
     std::uint64_t promotion_bytes = 0, promotion_skipped = 0;
     std::uint64_t upload_budget_overrides = 0;
+    std::uint64_t demotion_bytes = 0, demotions = 0, demotion_denials = 0;
+    double demotion_seconds = 0;
     double prefetch_wait_seconds = 0, promotion_seconds = 0;
     double source_seconds = 0, upload_seconds = 0, wait_seconds = 0;
 };
@@ -42,6 +45,8 @@ struct ExpertCacheStats {
 struct ExpertTierUsage {
     std::uint64_t device_capacity = 0, host_capacity = 0;
     std::vector<ExpertClassCache::ClassUsage> device, host;
+    std::uint64_t unique_keys = 0, unique_bytes = 0, duplicate_bytes = 0;
+    std::vector<std::uint32_t> resident_keys;
 };
 
 class ExpertResidency {

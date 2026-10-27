@@ -43,6 +43,7 @@ struct ProgramOptions {
     int prefill_moe_device               = -1;
     bool check_layer_finite              = true;
     bool reuse_borrowed_decode           = true;
+    bool batch_borrowed_decode           = false;
     std::vector<ExpertCacheOptions> segment_experts;
 };
 

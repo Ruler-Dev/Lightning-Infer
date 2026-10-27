@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <cstdio>
 #include <future>
 #include <mutex>
@@ -526,6 +527,341 @@ void warm_state_and_prediction_serials() {
             "stale prediction serial counted as a hit");
 }
 
+ExpertPrefetch::Writer original_writer(std::uint32_t key, std::uint64_t size, unsigned& calls) {
+    return [key, size, &calls](std::span<std::byte> target) {
+        require(target.size() == size, "writeback writer received wrong key size");
+        ++calls;
+        for (std::size_t offset = 0; offset < target.size(); ++offset) {
+            target[offset] = original(key, offset);
+        }
+    };
+}
+
+void writeback_original_and_validation() {
+    Reader reader;
+    reader.open();
+    std::array<std::byte, 24> memory{};
+    const std::array<std::uint64_t, 2> sizes{8, 16};
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch cache(sizes, buffers, reader.callback());
+    unsigned writes = 0;
+    require(cache.store(0, original_writer(0, 8, writes)) &&
+                cache.store(1, original_writer(1, 16, writes)), "writeback fill failed");
+    const auto filled = cache.stats();
+    require(writes == 2 && filled.used_bytes == 24 && filled.source_loads == 0 &&
+                filled.read_bytes == 0 && filled.reads == 0 && filled.source_seconds == 0 &&
+                filled.demand_requests == 0, "writeback counted source or demand I/O");
+    const auto first = cache.load(0), second = cache.load(1);
+    require(first && second, "written frames were not published");
+    verify(cache, *first);
+    verify(cache, *second);
+    require(cache.store(0, [](std::span<std::byte>) {
+        throw std::runtime_error("ready writeback invoked writer");
+    }), "ready leased writeback did not deduplicate");
+    rejects([&] { cache.store(0, {}); });
+    rejects([&] { cache.store(2, original_writer(2, 8, writes)); });
+    const std::array invalid{2U};
+    rejects([&] { cache.store(0, original_writer(0, 8, writes), invalid); });
+    rejects([&] { cache.discard_ready(2); });
+    cache.release(*first);
+    cache.release(*second);
+    require(reader.calls.empty() && writes == 2 && cache.stats().source_loads == 0 &&
+                cache.stats().read_bytes == 0, "writeback or validation read source");
+}
+
+void writeback_capacity_protection_and_eviction() {
+    Reader reader;
+    reader.open();
+    std::array<std::byte, 8> memory{}, output{};
+    const std::array<std::uint64_t, 3> sizes{8, 8, 16};
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch cache(sizes, buffers, reader.callback());
+    unsigned writes = 0;
+    require(cache.store(0, original_writer(0, 8, writes)), "initial writeback failed");
+    const auto held = cache.load(0);
+    require(held.has_value(), "written frame cannot be leased");
+    const std::array hot{1U}, protect{0U};
+    for (int round = 0; round < 8; ++round) { cache.touch(hot); }
+    require(!cache.store(1, original_writer(1, 8, writes)), "default writeback evicted");
+    require(!cache.store(1, original_writer(1, 8, writes), {}, true),
+            "writeback evicted a leased frame");
+    rejects([&] { cache.discard_ready(0); });
+    verify(cache, *held);
+    cache.release(*held);
+    require(!cache.store(1, original_writer(1, 8, writes), protect, true),
+            "writeback evicted a protected frame");
+    require(writes == 1, "failed reservation invoked writer");
+    require(cache.store(1, original_writer(1, 8, writes), {}, true),
+            "explicit writeback eviction failed");
+    require(!cache.copy_resident(0, output) && cache.copy_resident(1, output),
+            "writeback eviction retained wrong key");
+    for (std::size_t offset = 0; offset < output.size(); ++offset) {
+        require(output[offset] == original(1, offset), "evicted writeback changed bytes");
+    }
+    require(!cache.store(2, original_writer(2, 16, writes), {}, true),
+            "oversized writeback admitted");
+    ExpertPrefetch no_host(sizes, {}, reader.callback());
+    require(!no_host.store(0, original_writer(0, 8, writes)), "no-host writeback admitted");
+    require(writes == 2 && reader.calls.empty() && cache.stats().read_bytes == 0,
+            "capacity refusal invoked writer or source");
+}
+
+void writeback_failure_and_reuse() {
+    Reader reader;
+    reader.open();
+    std::array<std::byte, 8> memory{}, output{};
+    const std::array<std::uint64_t, 2> sizes{8, 8};
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch cache(sizes, buffers, reader.callback());
+    rejects([&] {
+        cache.store(0, [](std::span<std::byte> target) {
+            target.front() = std::byte{0xee};
+            throw std::runtime_error("synthetic writeback failure");
+        });
+    });
+    require(cache.stats().used_bytes == 0 && !cache.copy_resident(0, output),
+            "failed writer published or retained frame");
+    for (const auto& usage : cache.classes()) {
+        require(usage.loading == 0 && usage.readers == 0, "failed writer leaked ownership");
+    }
+    cache.drain();
+    cache.cancel();
+    unsigned writes = 0;
+    require(cache.store(1, original_writer(1, 8, writes)), "cancelled frame was not reusable");
+    require(cache.discard_ready(1) && !cache.discard_ready(1), "written frame discard failed");
+    require(cache.store(0, original_writer(0, 8, writes)), "failed key could not be retried");
+    const auto lease = cache.load(0);
+    require(lease.has_value(), "retried writer not published");
+    verify(cache, *lease);
+    cache.release(*lease);
+    require(reader.calls.empty() && cache.stats().source_loads == 0 &&
+                cache.stats().read_bytes == 0, "writeback recovery read source");
+}
+
+void writeback_pending_keys() {
+    Reader reader;
+    std::array<std::byte, 24> memory{};
+    const std::array<std::uint64_t, 3> sizes{8, 8, 8};
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch cache(sizes, buffers, reader.callback(), 3);
+    OpenOnExit cleanup{reader};
+    const std::array keys{0U, 1U, 2U};
+    cache.prefetch(keys);
+    reader.entered(1);
+    std::atomic<unsigned> writes{0};
+    const auto writer = [&](std::span<std::byte>) { ++writes; };
+    auto first = std::async(std::launch::async, [&] { return cache.store(0, writer); });
+    auto second = std::async(std::launch::async, [&] { return cache.store(1, writer); });
+    const bool waited = until([&] { return cache.stats().waits == 2; });
+    const bool unpublished = first.wait_for(0ms) != std::future_status::ready &&
+                             second.wait_for(0ms) != std::future_status::ready;
+    reader.allow_one();
+    reader.entered(2);
+    const bool first_finished = first.wait_for(2s) == std::future_status::ready;
+    reader.allow_one();
+    reader.entered(3);
+    const bool second_finished = second.wait_for(2s) == std::future_status::ready;
+    reader.open();
+    const bool first_stored = first.get(), second_stored = second.get();
+    cache.drain();
+    require(waited && unpublished && first_finished && second_finished && first_stored &&
+                second_stored && writes.load() == 0, "writeback did not wait only for its key");
+    require(reader.calls == std::vector<std::uint32_t>{0, 1, 2} &&
+                cache.stats().source_loads == 3 && cache.stats().read_bytes == 24,
+            "pending writeback issued duplicate source I/O");
+}
+
+void writeback_writer_ownership() {
+    Reader source, writer;
+    source.open();
+    std::array<std::byte, 16> memory{};
+    std::array<std::byte, 8> output{};
+    const std::array<std::uint64_t, 2> sizes{8, 8};
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch cache(sizes, buffers, source.callback());
+    OpenOnExit cleanup{writer};
+    auto stored = std::async(std::launch::async, [&] {
+        return cache.store(0, [&](std::span<std::byte> target) { writer.read(0, target); });
+    });
+    writer.entered(1);
+    const bool hidden = !cache.copy_resident(0, output);
+    bool busy = false;
+    try { cache.discard_ready(0); } catch (const std::logic_error&) { busy = true; }
+    auto drained = std::async(std::launch::async, [&] { cache.drain(); });
+    const bool drain_waited = drained.wait_for(20ms) != std::future_status::ready;
+    auto cancelled = std::async(std::launch::async, [&] { cache.cancel(); });
+    const bool cancel_waited = cancelled.wait_for(20ms) != std::future_status::ready;
+    writer.open();
+    const bool success = stored.get();
+    drained.get();
+    cancelled.get();
+    require(hidden && busy && drain_waited && cancel_waited && success,
+            "writer did not retain exclusive ownership or demand accounting");
+    const auto lease = cache.load(0);
+    require(lease.has_value(), "writer completion did not publish");
+    verify(cache, *lease);
+    cache.release(*lease);
+    require(source.calls.empty() && cache.stats().read_bytes == 0,
+            "writer transaction used source reader");
+}
+
+void discard_ready_key_locality() {
+    Reader reader;
+    std::array<std::byte, 24> memory{};
+    const std::array<std::uint64_t, 3> sizes{8, 8, 8};
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch cache(sizes, buffers, reader.callback(), 2);
+    OpenOnExit cleanup{reader};
+    unsigned writes = 0;
+    require(cache.store(2, original_writer(2, 8, writes)), "ready discard setup failed");
+    const std::array keys{0U, 1U};
+    cache.prefetch(keys);
+    reader.entered(1);
+    auto ready = std::async(std::launch::async, [&] { return cache.discard_ready(2); });
+    const bool ready_finished = ready.wait_for(2s) == std::future_status::ready;
+    auto active = std::async(std::launch::async, [&] { return cache.discard_ready(0); });
+    auto queued = std::async(std::launch::async, [&] { return cache.discard_ready(1); });
+    const bool waited = until([&] { return cache.stats().waits == 2; });
+    reader.allow_one();
+    reader.entered(2);
+    const bool active_finished = active.wait_for(2s) == std::future_status::ready;
+    reader.open();
+    const bool ready_removed = ready.get(), active_removed = active.get(), queued_removed = queued.get();
+    cache.drain();
+    require(ready_finished && waited && active_finished && ready_removed && active_removed &&
+                queued_removed && cache.stats().used_bytes == 0,
+            "discard drained unrelated keys or failed to wait for matching key");
+}
+
+void discard_ready_demand_busy() {
+    Reader reader;
+    std::array<std::byte, 16> memory{};
+    const std::array<std::uint64_t, 2> sizes{8, 8};
+    const std::array buffers{std::span<std::byte>(memory)};
+    ExpertPrefetch cache(sizes, buffers, reader.callback());
+    OpenOnExit cleanup{reader};
+    unsigned writes = 0;
+    require(cache.store(1, original_writer(1, 8, writes)), "demand discard setup failed");
+    auto demand = std::async(std::launch::async, [&] { return cache.load(0); });
+    reader.entered(1);
+    bool rejected = false;
+    try { cache.discard_ready(0); } catch (const std::logic_error&) { rejected = true; }
+    const bool unrelated_removed = cache.discard_ready(1);
+    reader.open();
+    const auto lease = demand.get();
+    require(rejected && unrelated_removed && lease.has_value(),
+            "discard waited for demand reader or removed its loading frame");
+    verify(cache, *lease);
+    cache.release(*lease);
+}
+
+void exclusive_writeback_exchange() {
+    const std::array<std::uint64_t, 8> frame_classes{8, 16, 24, 32, 40, 48, 56, 64};
+    for (const auto frame_bytes : frame_classes) {
+        Reader reader;
+        reader.open();
+        std::vector<std::byte> gpu_memory(2 * frame_bytes), host_memory(2 * frame_bytes);
+        std::vector<std::byte> stage(frame_bytes), copied(frame_bytes);
+        const std::array<std::uint64_t, 4> sizes{frame_bytes, frame_bytes, frame_bytes, frame_bytes};
+        const std::array gpu_regions{2 * frame_bytes};
+        const std::array host_regions{std::span<std::byte>(host_memory)};
+        infernix::models::deepseek_v41::ExpertClassCache gpu(sizes, gpu_regions);
+        ExpertPrefetch host(sizes, host_regions, reader.callback());
+        const auto gpu_bytes = [&](const ExpertPrefetch::Lease& lease) {
+            require(lease.region == 0, "simulated GPU lease region changed");
+            return std::span<std::byte>(gpu_memory).subspan(
+                static_cast<std::size_t>(lease.offset), static_cast<std::size_t>(lease.bytes));
+        };
+        unsigned writes = 0;
+        for (std::uint32_t key = 0; key < 2; ++key) {
+            const auto lease = gpu.reserve(key);
+            require(lease.has_value(), "simulated GPU fill failed");
+            auto bytes = gpu_bytes(*lease);
+            for (std::size_t offset = 0; offset < bytes.size(); ++offset) {
+                bytes[offset] = original(key, offset);
+            }
+            gpu.publish(*lease);
+            gpu.release(*lease);
+        }
+        require(host.store(2, original_writer(2, frame_bytes, writes)) &&
+                    host.store(3, original_writer(3, frame_bytes, writes)), "exclusive RAM fill failed");
+        const auto verify_union = [&] {
+            for (std::uint32_t key = 0; key < sizes.size(); ++key) {
+                if (const auto lease = gpu.acquire(key)) {
+                    const auto bytes = gpu_bytes(*lease);
+                    for (std::size_t offset = 0; offset < bytes.size(); ++offset) {
+                        require(bytes[offset] == original(key, offset), "GPU exchange changed bytes");
+                    }
+                    gpu.release(*lease);
+                    require(!host.copy_resident(key, copied), "GPU/RAM duplicate after exchange");
+                } else {
+                    require(host.copy_resident(key, copied), "exclusive union lost key");
+                    for (std::size_t offset = 0; offset < copied.size(); ++offset) {
+                        require(copied[offset] == original(key, offset), "RAM exchange changed bytes");
+                    }
+                }
+            }
+            require(gpu.used_bytes() == 2 * frame_bytes &&
+                        host.stats().used_bytes == 2 * frame_bytes, "exchange lost capacity");
+        };
+        std::uint32_t swaps = 0, refusals = 0, writebacks = 0;
+        const auto visit = [&](std::uint32_t key) {
+            const std::array selected{key};
+            gpu.touch(selected);
+            host.touch(selected);
+            if (const auto resident = gpu.acquire(key)) {
+                gpu.release(*resident);
+            } else {
+                const auto incoming = host.load(key, {}, false);
+                require(incoming.has_value(), "GPU miss was not resident in RAM");
+                const auto bytes = host.bytes(*incoming);
+                std::memcpy(stage.data(), bytes.data(), stage.size());
+                host.release(*incoming);
+                require(host.discard_ready(key), "incoming RAM frame was not released");
+                const auto destination = gpu.reserve(key, {}, true,
+                    [&](const ExpertPrefetch::Lease& victim) {
+                        return host.store(victim.key, [&](std::span<std::byte> target) {
+                            const auto source = gpu_bytes(victim);
+                            std::memcpy(target.data(), source.data(), target.size());
+                            ++writebacks;
+                        });
+                    });
+                if (destination) {
+                    const auto target = gpu_bytes(*destination);
+                    std::memcpy(target.data(), stage.data(), stage.size());
+                    gpu.publish(*destination);
+                    gpu.release(*destination);
+                    ++swaps;
+                } else {
+                    require(host.store(key, [&](std::span<std::byte> target) {
+                        std::memcpy(target.data(), stage.data(), target.size());
+                    }), "refused GPU reservation lost staged incoming");
+                    ++refusals;
+                }
+            }
+            verify_union();
+        };
+        verify_union();
+        const std::array residents{0U, 1U};
+        const std::array incoming{2U};
+        for (int round = 0; round < 8; ++round) { gpu.touch(residents); }
+        visit(2);
+        require(refusals == 1, "exchange did not exercise refusal restore");
+        for (int round = 0; round < 16; ++round) { gpu.touch(incoming); }
+        visit(2);
+        require(swaps == 1, "exchange did not exercise GPU victim writeback");
+        std::uint32_t random = 0x5eed1234U;
+        for (int round = 0; round < 2000; ++round) {
+            random = random * 1664525U + 1013904223U;
+            visit((random >> 16) & 3U);
+        }
+        const auto stats = host.stats();
+        require(writebacks == swaps && reader.calls.empty() && stats.source_loads == 0 &&
+                    stats.read_bytes == 0 && stats.reads == 0 && stats.source_seconds == 0,
+                "exclusive exchange issued source reads or lost victim writeback");
+    }
+}
+
 void multiple_borrowed_regions() {
     Reader reader;
     reader.open();
@@ -572,8 +908,16 @@ int main() {
         synchronous_error_and_validation();
         destructor_joins_reader();
         warm_state_and_prediction_serials();
+        writeback_original_and_validation();
+        writeback_capacity_protection_and_eviction();
+        writeback_failure_and_reuse();
+        writeback_pending_keys();
+        writeback_writer_ownership();
+        discard_ready_key_locality();
+        discard_ready_demand_busy();
+        exclusive_writeback_exchange();
         multiple_borrowed_regions();
-        std::puts("expert_prefetch=PASS groups=13 CUDA=none payload_IO=none");
+        std::puts("expert_prefetch=PASS groups=21 CUDA=none payload_IO=none");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "expert_prefetch=FAIL %s\n", error.what());

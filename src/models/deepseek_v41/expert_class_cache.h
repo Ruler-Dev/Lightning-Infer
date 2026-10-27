@@ -3,6 +3,7 @@
 #include "models/qwen4_exp/program/expert_cache/expert_cache.h"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <vector>
@@ -33,7 +34,8 @@ public:
     void touch(std::span<const std::uint32_t> keys);
     std::optional<Lease> acquire(std::uint32_t key);
     std::optional<Lease> reserve(std::uint32_t key, std::span<const std::uint32_t> protect = {},
-                                 bool allow_eviction = true);
+                                 bool allow_eviction = true,
+                                 const std::function<bool(const Lease&)>& before_eviction = {});
     void publish(const Lease& lease);
     void cancel(const Lease& lease);
     void release(const Lease& lease);

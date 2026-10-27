@@ -100,6 +100,7 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
     options.experts.device_bytes = unsigned_value("INFERNIX_DEEPSEEK_EXPERT_VRAM_BYTES", 0);
     options.experts.device_auto  = !environment("INFERNIX_DEEPSEEK_EXPERT_VRAM_BYTES").has_value();
     options.experts.prefetch     = flag("INFERNIX_DEEPSEEK_EXPERT_PREFETCH", true);
+    options.experts.exclusive_tiers = flag("INFERNIX_DEEPSEEK_EXCLUSIVE_TIERS", false);
     const auto queue             = unsigned_value("INFERNIX_DEEPSEEK_PREFETCH_QUEUE", 32);
     if (!queue || queue > UINT32_MAX) {
         throw std::invalid_argument("DeepSeek prefetch queue outside uint32 domain");
@@ -128,6 +129,7 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
     options.fast_experts           = flag("INFERNIX_DEEPSEEK_FAST_EXPERTS", false);
     options.fast_dense             = flag("INFERNIX_DEEPSEEK_FAST_DENSE", false);
     options.reuse_promotions       = flag("INFERNIX_DEEPSEEK_REUSE_PROMOTIONS", false);
+    options.batch_borrowed_decode = flag("INFERNIX_DEEPSEEK_BATCH_BORROWED_DECODE", false);
     if (const auto device = environment("INFERNIX_DEEPSEEK_PREFILL_MOE_DEVICE")) {
         int ordinal = -1;
         const auto result =

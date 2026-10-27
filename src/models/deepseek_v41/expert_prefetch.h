@@ -13,6 +13,7 @@ public:
     using Lease      = ExpertClassCache::Lease;
     using SavedState = ExpertClassCache::SavedState;
     using Reader     = std::function<std::uint64_t(std::uint32_t, std::span<std::byte>)>;
+    using Writer     = std::function<void(std::span<std::byte>)>;
 
     struct Stats {
         std::uint64_t submitted = 0, deduplicated = 0, dropped = 0, cancelled = 0;
@@ -33,6 +34,8 @@ public:
     void prefetch(std::span<const std::uint32_t> keys, std::span<const std::uint32_t> protect = {});
     std::optional<Lease> load(std::uint32_t key, std::span<const std::uint32_t> protect = {},
                               bool allow_eviction = true);
+    bool store(std::uint32_t key, Writer writer, std::span<const std::uint32_t> protect = {},
+               bool allow_eviction = false);
     void read_into(std::uint32_t key, std::span<std::byte> destination);
     bool copy_resident(std::uint32_t key, std::span<std::byte> destination);
     bool discard_ready(std::uint32_t key);

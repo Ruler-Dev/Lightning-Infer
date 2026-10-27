@@ -219,6 +219,15 @@ void sampling_and_contract() {
             "native receives total Host budget and per-device VRAM cap");
     require(native.experts.host_reserve_bytes == (4ULL << 30),
             "DeepSeek defaults to its separate 4 GiB RAM reserve");
+    require(!native.experts.exclusive_tiers && !native.batch_borrowed_decode,
+            "unqualified tier exchange and batching stay opt-in");
+    environment["INFERNIX_DEEPSEEK_EXCLUSIVE_TIERS"] = "1";
+    environment["INFERNIX_DEEPSEEK_BATCH_BORROWED_DECODE"] = "1";
+    const auto experimental = runtime::deepseek_v41_native_options(engine, read);
+    require(experimental.experts.exclusive_tiers && experimental.batch_borrowed_decode,
+            "experimental exact tier exchange and batching are configurable");
+    environment.erase("INFERNIX_DEEPSEEK_EXCLUSIVE_TIERS");
+    environment.erase("INFERNIX_DEEPSEEK_BATCH_BORROWED_DECODE");
     require(native.host_runtime_bytes == (3ULL << 30),
             "working-set allowance is separate from the 4 GiB OS reserve");
     environment["INFERNIX_DEEPSEEK_HOST_RUNTIME_BYTES"] = "1024";

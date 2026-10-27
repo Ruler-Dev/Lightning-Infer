@@ -250,6 +250,98 @@ struct ExpertResidency::Impl {
         return result;
     }
 
+    std::optional<std::array<Weight, 3>> load_exclusive(
+        std::uint32_t selected, const StoredExpert& record,
+        std::span<const std::uint32_t> protect, bool retain_only) {
+        const auto bytes = static_cast<std::size_t>(sizes[selected]);
+        const bool promotion_allowed = promotion_budget.admits(bytes);
+        auto destination = promotion_allowed ? gpu_cache->reserve(selected, protect, false)
+                                             : std::optional<ExpertClassCache::Lease>{};
+        std::optional<ExpertClassCache::Lease> host_lease;
+        try {
+            host_lease = host_cache->load(selected, protect);
+            if (retain_only && !destination && !host_lease) { return {}; }
+            ++counters.requests;
+            auto* landing_bytes = static_cast<std::byte*>(landing->data());
+            auto* source = host_lease ? host_cache->bytes(*host_lease).data() : landing_bytes;
+            if (!host_lease) { host_cache->read_into(selected, {source, bytes}); }
+            auto* target = destination ? static_cast<std::byte*>(resident.p) + destination->offset
+                                       : static_cast<std::byte*>(staging.p);
+            const auto started = Clock::now();
+            CUDA_CHECK(cudaMemcpyAsync(target, source, bytes, cudaMemcpyHostToDevice, device.stream));
+            device.synchronize();
+            const auto upload_seconds = elapsed(started);
+            counters.upload_seconds += upload_seconds;
+            counters.upload_bytes += bytes;
+            if (promotion_budget.admits(bytes)) {
+                promotion_budget.complete(bytes, upload_seconds);
+            } else {
+                ++counters.upload_budget_overrides;
+            }
+            if (host_lease) {
+                if (promotion_allowed && !destination) { std::memcpy(landing_bytes, source, bytes); }
+                host_cache->release(*host_lease);
+                host_lease.reset();
+            }
+            if (promotion_allowed) {
+                host_cache->discard_ready(selected);
+                if (!destination) {
+                    std::vector<std::uint32_t> copied_victims;
+                    try {
+                        destination = gpu_cache->reserve(selected, protect, true,
+                            [&](const ExpertClassCache::Lease& victim) {
+                                if (!promotion_budget.admits(victim.bytes)) { return false; }
+                                const bool stored = host_cache->store(victim.key,
+                                    [&](std::span<std::byte> output) {
+                                        const auto demotion_started = Clock::now();
+                                        CUDA_CHECK(cudaMemcpyAsync(output.data(),
+                                            static_cast<const std::byte*>(resident.p) + victim.offset,
+                                            output.size(), cudaMemcpyDeviceToHost, device.stream));
+                                        device.synchronize();
+                                        const auto seconds = elapsed(demotion_started);
+                                        counters.demotion_seconds += seconds;
+                                        counters.demotion_bytes += output.size();
+                                        ++counters.demotions;
+                                        promotion_budget.complete(output.size(), seconds);
+                                    });
+                                if (stored) { copied_victims.push_back(victim.key); }
+                                return stored;
+                            });
+                    } catch (...) {
+                        for (auto victim : copied_victims) { host_cache->discard_ready(victim); }
+                        throw;
+                    }
+                    if (destination) {
+                        target = static_cast<std::byte*>(resident.p) + destination->offset;
+                        CUDA_CHECK(cudaMemcpyAsync(target, staging.p, bytes,
+                                                   cudaMemcpyDeviceToDevice, device.stream));
+                        device.synchronize();
+                    } else {
+                        ++counters.demotion_denials;
+                        for (auto victim : copied_victims) { host_cache->discard_ready(victim); }
+                        host_cache->store(selected, [&](std::span<std::byte> output) {
+                            std::memcpy(output.data(), landing_bytes, bytes);
+                        }, protect, true);
+                    }
+                }
+            } else if (gpu_cache->capacity_bytes() >= bytes) {
+                ++counters.promotion_skipped;
+            }
+            if (destination) {
+                counters.promotion_bytes += bytes;
+                counters.promotion_seconds += upload_seconds;
+                gpu_cache->publish(*destination);
+                active = destination;
+            }
+            return weights(record, target);
+        } catch (...) {
+            cudaStreamSynchronize(device.stream);
+            if (host_lease) { host_cache->release(*host_lease); }
+            if (destination && !active) { gpu_cache->cancel(*destination); }
+            throw;
+        }
+    }
+
     std::optional<std::array<Weight, 3>> load(std::uint32_t layer, std::uint32_t expert,
                                               std::span<const std::uint32_t> protect = {},
                                               bool retain_only                       = false) {
@@ -265,6 +357,9 @@ struct ExpertResidency::Impl {
             ++counters.requests;
             ++counters.device_hits;
             return weights(record, static_cast<std::byte*>(resident.p) + hit->offset);
+        }
+        if (options.exclusive_tiers) {
+            return load_exclusive(selected, record, protect, retain_only);
         }
         const bool promotion_allowed = promotion_budget.admits(sizes[selected]);
         std::optional<ExpertClassCache::Lease> destination;
@@ -491,8 +586,22 @@ std::uint32_t ExpertResidency::warm_start(const ExpertClassCache::SavedState& st
 }
 
 ExpertTierUsage ExpertResidency::tier_usage() const {
-    return {impl_->counters.device_capacity, impl_->counters.host_capacity,
-            impl_->gpu_cache->classes(), impl_->host_cache->classes()};
+    ExpertTierUsage result{impl_->counters.device_capacity, impl_->counters.host_capacity,
+                           impl_->gpu_cache->classes(), impl_->host_cache->classes()};
+    std::vector<bool> seen(impl_->sizes.size());
+    for (const auto& state : {impl_->gpu_cache->saved_state(), impl_->host_cache->saved_state()}) {
+        for (auto key : state.ranked) {
+            if (seen[key]) {
+                result.duplicate_bytes += impl_->sizes[key];
+            } else {
+                seen[key] = true;
+                ++result.unique_keys;
+                result.resident_keys.push_back(key);
+                result.unique_bytes += impl_->sizes[key];
+            }
+        }
+    }
+    return result;
 }
 
 ExpertCacheStats ExpertResidency::stats() const {

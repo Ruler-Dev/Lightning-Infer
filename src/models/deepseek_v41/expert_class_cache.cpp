@@ -122,7 +122,8 @@ std::optional<ExpertClassCache::Lease> ExpertClassCache::acquire(std::uint32_t k
 
 std::optional<ExpertClassCache::Lease>
 ExpertClassCache::reserve(std::uint32_t key, std::span<const std::uint32_t> protect,
-                          bool allow_eviction) {
+                          bool allow_eviction,
+                          const std::function<bool(const Lease&)>& before_eviction) {
     check_key(key);
     for (auto protected_key : protect) { check_key(protected_key); }
     if (entries_[key].state != State::absent) { return {}; }
@@ -155,6 +156,14 @@ ExpertClassCache::reserve(std::uint32_t key, std::span<const std::uint32_t> prot
         }
     }
     if (!range) { return {}; }
+    if (before_eviction) {
+        for (auto victim : victims) {
+            const auto& entry = entries_[victim];
+            if (!before_eviction({victim, entry.region, entry.offset, sizes_[victim], entry.serial})) {
+                return {};
+            }
+        }
+    }
     for (auto victim : victims) {
         policy_.evict(victim);
         entries_[victim].state = State::absent;

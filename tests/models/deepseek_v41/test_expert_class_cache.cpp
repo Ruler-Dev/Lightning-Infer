@@ -229,6 +229,57 @@ void randomized_original_bytes() {
     for (const auto& reader : readers) { cache.release(reader); }
 }
 
+void eviction_writeback_is_transactional() {
+    const std::array<std::uint64_t, 4> sizes{8, 8, 16, 8};
+    const std::array<std::uint64_t, 1> regions{16};
+    ExpertClassCache cache(sizes, regions);
+    std::array<unsigned char, 16> bytes{};
+    for (auto key : {0U, 1U}) {
+        use(cache, key);
+        const auto lease = cache.reserve(key);
+        require(lease.has_value(), "writeback fixture fill");
+        std::fill_n(bytes.begin() + lease->offset, lease->bytes,
+                    static_cast<unsigned char>(key + 1));
+        cache.publish(*lease);
+        cache.release(*lease);
+    }
+    for (int count = 0; count < 6; ++count) { use(cache, 2); }
+    const auto before = cache.saved_state();
+    unsigned callbacks = 0;
+    const auto denied = cache.reserve(2, {}, true, [&](const ExpertClassCache::Lease& victim) {
+        ++callbacks;
+        require(bytes[victim.offset] == victim.key + 1, "victim overwritten before writeback");
+        return callbacks < 2;
+    });
+    require(!denied && callbacks == 2 && cache.used_bytes() == 16 &&
+                cache.saved_state().ranked == before.ranked,
+            "second writeback denial partially evicted GPU state");
+    rejects([&] {
+        cache.reserve(2, {}, true, [](const ExpertClassCache::Lease&) -> bool {
+            throw std::runtime_error("writeback failure");
+        });
+    });
+    require(cache.saved_state().ranked == before.ranked, "writeback exception evicted GPU state");
+    std::array<unsigned char, 16> written{};
+    callbacks = 0;
+    const auto admitted = cache.reserve(2, {}, true, [&](const ExpertClassCache::Lease& victim) {
+        std::copy_n(bytes.begin() + victim.offset, victim.bytes,
+                    written.begin() + victim.offset);
+        ++callbacks;
+        return true;
+    });
+    require(admitted && callbacks == 2 && written == bytes, "victim writeback incomplete");
+    cache.publish(*admitted);
+    cache.release(*admitted);
+    use(cache, 3);
+    const auto held = cache.acquire(2);
+    require(held && !cache.reserve(3, {}, true, [&](const auto&) {
+                throw std::runtime_error("leased frame offered to writeback");
+                return true;
+            }), "writeback evicted a leased frame");
+    cache.release(*held);
+}
+
 void validation() {
     using infernix::models::deepseek_v41::plan_expert_host_blocks;
     require(plan_expert_host_blocks(24ULL << 30, 16ULL << 30, 12ULL << 30, true, 100ULL << 30) ==
@@ -271,6 +322,7 @@ int main() {
         initial_tier_fill();
         budgets_and_lifetimes();
         failed_admission_is_atomic();
+        eviction_writeback_is_transactional();
         warm_and_segment_state();
         randomized_original_bytes();
         validation();

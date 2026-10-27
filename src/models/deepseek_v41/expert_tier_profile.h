@@ -10,6 +10,11 @@ namespace infernix::models::deepseek_v41 {
 inline void emit_expert_tier_profile(std::span<const ExpertTierUsage> segments) {
     for (std::size_t segment = 0; segment < segments.size(); ++segment) {
         const auto& usage = segments[segment];
+        std::fprintf(stderr,
+                     "deepseek_expert_coverage segment=%zu unique_keys=%llu unique_bytes=%llu duplicate_bytes=%llu\n",
+                     segment, static_cast<unsigned long long>(usage.unique_keys),
+                     static_cast<unsigned long long>(usage.unique_bytes),
+                     static_cast<unsigned long long>(usage.duplicate_bytes));
         const std::array tiers{std::span<const ExpertClassCache::ClassUsage>(usage.device),
                                std::span<const ExpertClassCache::ClassUsage>(usage.host)};
         const std::array capacities{usage.device_capacity, usage.host_capacity};
