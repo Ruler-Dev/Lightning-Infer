@@ -26,6 +26,7 @@ void require_name(std::string_view name) {
 std::string role_name(ChatRole role) {
     switch (role) {
     case ChatRole::System:
+    case ChatRole::Developer:
         return "system";
     case ChatRole::User:
         return "user";
@@ -33,15 +34,22 @@ std::string role_name(ChatRole role) {
         return "assistant";
     case ChatRole::Tool:
         return "tool";
-    case ChatRole::Developer:
-        break;
     }
-    throw std::invalid_argument("DeepSeek developer/unknown role is not verified");
+    throw std::invalid_argument("unknown DeepSeek chat role");
 }
 
 } // namespace
 
 ReasoningMode resolve_reasoning(const ChatRenderOptions& options) {
+    if (options.reasoning_effort_budget) {
+        if (options.reasoning_effort || *options.reasoning_effort_budget < 1 ||
+            *options.reasoning_effort_budget > 100 ||
+            (options.enable_thinking && !*options.enable_thinking)) {
+            throw std::invalid_argument("DeepSeek numeric reasoning effort requires thinking, "
+                                        "range 1-100, and no enum effort");
+        }
+        return {true, *options.reasoning_effort_budget};
+    }
     if (!options.reasoning_effort) {
         return options.enable_thinking.value_or(true) ? ReasoningMode{}
                                                       : ReasoningMode{false, std::nullopt};
@@ -55,12 +63,15 @@ ReasoningMode resolve_reasoning(const ChatRenderOptions& options) {
         return {false, std::nullopt};
     case ReasoningEffort::Low:
         return {true, 50};
+    case ReasoningEffort::Medium:
+        return {true, 62};
     case ReasoningEffort::High:
         return {true, 75};
     case ReasoningEffort::Max:
         return {true, 100};
     default:
-        throw std::invalid_argument("verified DeepSeek template accepts only low/high/max");
+        throw std::invalid_argument(
+            "DeepSeek supports none/low/medium/high/max or numeric effort 1-100");
     }
 }
 
@@ -77,22 +88,24 @@ Json make_chat_context(std::span<const ChatMessage> messages,
                  {"eos_token", std::string(kEos)},
                  {"messages", Json::array()},
                  {"enable_thinking", mode.enabled},
-                 {"preserve_thinking", options.preserve_thinking},
+                 {"drop_thinking", !options.preserve_thinking},
                  {"add_generation_prompt", options.add_generation_prompt},
                  {"tools", Json::array()}};
-    if (mode.enabled && options.reasoning_effort) {
-        context["reasoning_effort"] = reasoning_effort_name(*options.reasoning_effort);
-    }
+    if (mode.budget) { context["reasoning_effort"] = *mode.budget; }
     for (const auto& message : messages) {
         std::string content;
+        Json content_blocks = Json::array();
         for (const auto& part : message.parts) {
             if (part.kind != MessagePartKind::Text) {
                 throw std::invalid_argument("DeepSeek media serialization is not verified");
             }
             content += part.text;
+            content_blocks.push_back({{"type", "text"}, {"text", part.text}});
         }
         Json encoded{{"role", role_name(message.role)},
-                     {"content", std::move(content)},
+                     {"content", message.role == ChatRole::User || message.role == ChatRole::Tool
+                                     ? std::move(content_blocks)
+                                     : Json(std::move(content))},
                      {"reasoning_content", message.reasoning_content},
                      {"tool_call_id", message.tool_call_id},
                      {"tool_calls", Json::array()}};
@@ -140,14 +153,16 @@ RenderedChat render_chat(const text::JinjaTemplate& chat_template,
     const Json context = make_chat_context(messages, tokenizer_config_json, options);
     const std::array<std::string, 2> controls{"bos_token", "eos_token"};
     text::TemplateRenderOptions render_options;
-    render_options.timestamp         = 0;
-    render_options.control_variables = controls;
+    render_options.timestamp               = 0;
+    render_options.control_variables       = controls;
+    render_options.enable_dict_constructor = true;
     RenderedChat rendered;
     rendered.output = chat_template.render(context, render_options);
     if (options.add_generation_prompt && !messages.empty()) {
-        const auto role              = messages.back().role;
-        const bool opens             = role == ChatRole::User || role == ChatRole::Tool ||
-                                       (role == ChatRole::System && messages.size() > 1);
+        const auto role = messages.back().role;
+        const bool opens =
+            role == ChatRole::User || role == ChatRole::Tool ||
+            ((role == ChatRole::System || role == ChatRole::Developer) && messages.size() > 1);
         rendered.starts_in_reasoning = opens && context.at("enable_thinking").get<bool>() &&
                                        rendered.output.text.ends_with("<｜Assistant｜><think>");
     }

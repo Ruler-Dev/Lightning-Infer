@@ -23,7 +23,8 @@ struct ResolvedPromptSemantics {
 };
 
 ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& req,
-                                                 const ServeOptions& server);
+                                                 const ServeOptions& server,
+                                                 bool allow_numeric_effort = false);
 
 infernix::PromptInput to_prompt_input(const GenerationRequest& req,
                                     const ResolvedPromptSemantics& semantics,

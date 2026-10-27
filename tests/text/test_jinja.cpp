@@ -83,6 +83,37 @@ int language_semantics() {
     return failures;
 }
 
+int dictionary_constructor() {
+    infernix::text::TemplateRenderOptions options;
+    options.enable_dict_constructor = true;
+    const JinjaTemplate compiled(
+        "{% set copied=dict(source, b='new', c=3) %}{{ copied|tojson }}|{{ source|tojson }}|"
+        "{{ dict([['x', 1]], y=2)|tojson }}|{{ dict()|tojson }}",
+        "dict-test");
+    int failures = check(compiled.render({{"source", {{"a", 1}, {"b", "old"}}}}, options).text ==
+                             "{\"a\": 1, \"b\": \"new\", \"c\": 3}|{\"a\": 1, \"b\": \"old\"}|"
+                             "{\"x\": 1, \"y\": 2}|{}",
+                         "dictionary constructor copy/order/override mismatch");
+    try {
+        (void)compiled.render({{"source", Json::object()}});
+        failures += check(false, "dictionary constructor leaked into default renderer");
+    } catch (const std::invalid_argument&) {}
+    for (const char* source : {"{{ dict({}, {}) }}", "{{ dict([['x']]) }}", "{{ dict(3) }}"}) {
+        try {
+            (void)JinjaTemplate(source, "dict-error-test").render(Json::object(), options);
+            failures += check(false, "dictionary constructor accepted malformed input");
+        } catch (const std::invalid_argument&) {}
+    }
+    const std::vector<infernix::text::TemplateInputRegion> regions{{"/source/text", 7}};
+    options.regions   = regions;
+    const auto copied = JinjaTemplate("{{ dict(source).text }}", "dict-origin-test")
+                            .render({{"source", {{"text", "hello"}}}}, options);
+    failures += check(copied.text == "hello" && copied.regions.size() == 1 &&
+                          copied.regions[0].tag == 7 && copied.literal_spans.size() == 1,
+                      "dictionary constructor lost text origins");
+    return failures;
+}
+
 int origins_and_requests() {
     const JinjaTemplate compiled(
         "{% filter upper %}{{ text|trim }}{% endfilter %}|{{ tool|tojson }}", "shared-test");
@@ -249,9 +280,9 @@ int literal_content() {
             std::cerr << "literal-content text mismatch: " << item.source << '\n';
             ++failures;
         }
-        failures +=
-            check(!infernix::text::overlaps(output.literal_spans, 0, start.size()) &&
-                      !infernix::text::overlaps(output.literal_spans, output.text.size() - end.size(),
+        failures += check(!infernix::text::overlaps(output.literal_spans, 0, start.size()) &&
+                              !infernix::text::overlaps(output.literal_spans,
+                                                        output.text.size() - end.size(),
                                               output.text.size()),
                   "input content shielded surrounding template controls");
         for (auto pos = output.text.find(pad); pos != std::string::npos;
@@ -311,8 +342,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     try {
-        const int failures =
-            language_semantics() + origins_and_requests() + trim_semantics() + literal_content();
+        const int failures = language_semantics() + dictionary_constructor() +
+                             origins_and_requests() + trim_semantics() + literal_content();
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -1476,5 +1476,38 @@ with server/native/Engine smoke compilation in
 phase4-engine-build-20261027-final.log. This validates the source/planner, not
 successful real-size pinning or a new GPU forward; that retry remains required.
 
+### ISTA frontend and serving CPU gate, 2026-10-27
+
+Chat now follows the external 2026-10-25 ISTA template: thinking defaults on,
+Medium maps to 62, developer maps to system, preserve_thinking is the inverse
+of drop_thinking, and tool-result ordering is performed by that template.
+Numeric effort 1--100 is supported through chat_template_kwargs.reasoning_effort
+(integer or canonical numeric string). The wire top-level effort remains the
+existing named enum; no Qwen wire semantics are widened. GenerationService enables
+numeric kwargs only for DeepseekV41ForCausalLM, for generation and token counting.
+Empty kwargs objects from ordinary serving translation are accepted.
+
+The real template uses dict(mapping, keyword=value), previously absent from the
+interpreter. TemplateRenderOptions enables that constructor only for DeepSeek;
+default rendering is unchanged. Tests cover shallow copy, ordered override,
+key/value pairs, malformed input and text-origin/literal-span preservation.
+
+The existing artifact has tokenizer resources and authoritative EOS=1 metadata,
+but no generation_config.json. Use the validated component EOS in that case and
+the engine's declared SamplingPreset defaults; these are not asserted to be an
+official release sampling preset. Never fall back to the old embedded template.
+The new artifact frontend CPU test reads metadata/tokenizer resources only, not
+model weights: actual artifact + ISTA rendering + serving translation succeed
+(35 chat tokens, 5 raw tokens, BOS=0/EOS=1), including numeric effort and default
+empty kwargs. No CUDA initialization is involved.
+
+Build/CPU evidence: phase4-engine-build-20261027-serving-final.log, all 20 selected
+CPU suites pass in 2.02 s, including unchanged Qwen template and OpenAI/Anthropic
+schema regressions; 118 independent ISTA byte cases also pass. An earlier Python
+oracle run failed on Windows cp1252 pipe encoding; rerunning with PYTHONUTF8=1
+passes, without changing Windows settings or unrelated tests. Server/public Engine
+GPU execution, resident pinning and full phase-4 numerical gates remain separate.
+
+
 
 

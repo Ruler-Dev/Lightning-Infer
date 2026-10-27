@@ -1682,3 +1682,23 @@ responses. Infernix does not execute tools or enforce tool-argument schemas thro
 
 Prompt-token usage includes chat-template and expanded media tokens. Generated-token usage comes
 from accepted output token IDs, including a stop token whose decoded text may be withheld.
+
+## DeepSeek V4.1 branch status
+
+The isolated DeepSeek branch requires the external
+chat_template-ista-20261025.jinja via --chat-template; the old embedded shard
+template is never selected. Thinking defaults on. Named medium effort maps to 62;
+chat_template_kwargs.reasoning_effort accepts an integer 1--100 (or canonical
+numeric string) for this architecture only. Do not combine that numeric option
+with a named effort or disabled thinking. Top-level protocol effort fields retain
+the existing named enum. Developer messages map to system, preserve_thinking maps
+to the template's inverse drop_thinking, and tool results follow template order.
+
+CPU tests cover real artifact tokenization, template rendering and serving
+translation, including ordinary empty kwargs. GPU serving and resident split
+execution are not yet qualified. Vision/mmproj remains a later required phase;
+media inputs are explicitly rejected rather than silently treated as text. See
+[the DeepSeek port ledger](maintainer/deepseek-v41-port.md) for exact evidence and
+remaining gates. Windows experiment binaries belong only in bin-ds41, never the
+production Qwen bin directory.
+

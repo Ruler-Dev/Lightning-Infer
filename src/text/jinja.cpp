@@ -94,7 +94,42 @@ TemplateOutput JinjaTemplate::render(const nlohmann::ordered_json& input,
     try {
         jinja::context context(impl_->source);
         context.current_time = options.timestamp;
-        std::size_t steps    = 0;
+        if (options.enable_dict_constructor) {
+            context.set_val("dict",
+                            jinja::mk_val<jinja::value_func>(
+                                "dict", [](const jinja::func_args& arguments) -> jinja::value {
+                                    auto result     = jinja::mk_val<jinja::value_object>();
+                                    bool has_source = false;
+                                    for (const auto& argument : arguments.get_args()) {
+                                        if (jinja::is_val<jinja::value_kwarg>(argument)) {
+                                            const auto keyword =
+                                                jinja::cast_val<jinja::value_kwarg>(argument);
+                                            result->insert(keyword->key, keyword->val);
+                                            continue;
+                                        }
+                                        if (has_source) {
+                                            throw std::invalid_argument("dict accepts one source");
+                                        }
+                                        has_source = true;
+                                        if (jinja::is_val<jinja::value_object>(argument)) {
+                                            for (const auto& item : argument->as_ordered_object()) {
+                                                result->insert(item.first, item.second);
+                                            }
+                                        } else {
+                                            for (const auto& pair : argument->as_array()) {
+                                                const auto& items = pair->as_array();
+                                                if (items.size() != 2) {
+                                                    throw std::invalid_argument(
+                                                        "dict requires key/value pairs");
+                                                }
+                                                result->insert(items[0], items[1]);
+                                            }
+                                        }
+                                    }
+                                    return result;
+                                }));
+        }
+        std::size_t steps = 0;
         if (options.checkpoint) {
             context.checkpoint = [&] {
                 if ((++steps & 255) != 0) return;

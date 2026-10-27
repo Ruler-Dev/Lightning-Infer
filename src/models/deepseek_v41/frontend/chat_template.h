@@ -21,6 +21,7 @@ struct ChatRenderOptions {
     bool add_generation_prompt = true;
     std::optional<bool> enable_thinking;
     std::optional<ReasoningEffort> reasoning_effort;
+    std::optional<int> reasoning_effort_budget;
     bool preserve_thinking = false;
     std::vector<std::string> tool_jsons;
 };

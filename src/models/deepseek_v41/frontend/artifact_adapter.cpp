@@ -34,7 +34,16 @@ Frontend make_artifact_frontend(const std::filesystem::path& path, std::uint32_t
     };
     const auto tokenizer_json     = resource("tokenizer.json");
     options.tokenizer_config_json = resource("tokenizer_config.json");
-    const auto generation_json    = resource("generation_config.json");
+    auto generation_json          = resource("generation_config.json", false);
+    if (generation_json.empty()) {
+        const auto& config = reader.directory().component("text").config;
+        if (!config.contains("eos_token_id")) {
+            throw std::invalid_argument(
+                "DeepSeek artifact has no generation config or EOS metadata");
+        }
+        generation_json =
+            nlohmann::ordered_json{{"eos_token_id", config.at("eos_token_id")}}.dump();
+    }
     auto tokenizer = std::make_shared<const frontend::Tokenizer>(frontend::TokenizerResources{
         tokenizer_json, options.tokenizer_config_json, generation_json});
     if (!tokenizer->deepseek_pipeline() || !tokenizer->has_exact_token_domain(vocab_size)) {

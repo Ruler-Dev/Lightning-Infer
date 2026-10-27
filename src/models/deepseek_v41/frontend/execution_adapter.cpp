@@ -1,6 +1,7 @@
 #include "models/deepseek_v41/frontend/execution_adapter.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <limits>
 #include <stdexcept>
@@ -91,13 +92,43 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             "the old embedded shard template is not used");
     }
     if (input.options.continuation != PromptContinuationMode::NewAssistantTurn ||
-        !input.options.chat_template_kwargs_json.empty() || input.options.add_vision_id) {
-        throw std::invalid_argument(
-            "DeepSeek continuation/template kwargs/vision are not qualified");
+        input.options.add_vision_id) {
+        throw std::invalid_argument("DeepSeek continuation/vision are not qualified");
     }
     frontend::ChatRenderOptions render_options;
-    render_options.enable_thinking   = input.options.enable_thinking;
-    render_options.reasoning_effort  = input.options.reasoning_effort;
+    render_options.enable_thinking  = input.options.enable_thinking;
+    render_options.reasoning_effort = input.options.reasoning_effort;
+    if (!input.options.chat_template_kwargs_json.empty()) {
+        const auto kwargs = nlohmann::ordered_json::parse(input.options.chat_template_kwargs_json);
+        if (!kwargs.is_object() || kwargs.size() > 1 ||
+            (!kwargs.empty() && !kwargs.contains("reasoning_effort"))) {
+            throw std::invalid_argument(
+                "DeepSeek template kwargs support only numeric reasoning_effort");
+        }
+        if (!kwargs.empty()) {
+            const auto& effort = kwargs.at("reasoning_effort");
+            int budget         = 0;
+            if (effort.is_number_integer()) {
+                if (effort < 1 || effort > 100) {
+                    throw std::invalid_argument("DeepSeek reasoning_effort must be in range 1-100");
+                }
+                budget = effort.get<int>();
+            } else if (effort.is_string()) {
+                const auto& value = effort.get_ref<const std::string&>();
+                const auto parsed =
+                    std::from_chars(value.data(), value.data() + value.size(), budget);
+                if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
+                    value != std::to_string(budget) || budget < 1 || budget > 100) {
+                    throw std::invalid_argument(
+                        "DeepSeek reasoning_effort must be a canonical integer in range 1-100");
+                }
+            } else {
+                throw std::invalid_argument(
+                    "DeepSeek reasoning_effort must be an integer or numeric string");
+            }
+            render_options.reasoning_effort_budget = budget;
+        }
+    }
     render_options.preserve_thinking = input.options.preserve_thinking.value_or(false);
     render_options.tool_jsons        = std::move(input.options.tool_jsons);
     for (const auto& schema : render_options.tool_jsons) {

@@ -50,11 +50,14 @@ ChatRole role_of(const std::string& role) {
     if (role == "user") { return ChatRole::User; }
     if (role == "assistant") { return ChatRole::Assistant; }
     if (role == "tool") { return ChatRole::Tool; }
+    if (role == "developer") { return ChatRole::Developer; }
     throw std::runtime_error("unknown fixture role");
 }
 
 ReasoningEffort effort_of(const std::string& effort) {
     if (effort == "low") { return ReasoningEffort::Low; }
+    if (effort == "medium") { return ReasoningEffort::Medium; }
+    if (effort == "none") { return ReasoningEffort::None; }
     if (effort == "high") { return ReasoningEffort::High; }
     if (effort == "max") { return ReasoningEffort::Max; }
     throw std::runtime_error("unknown fixture effort");
@@ -69,13 +72,13 @@ void check_reasoning() {
             "thinking off has no budget");
     options.enable_thinking.reset();
     for (const auto [effort, budget] :
-         {std::pair{ReasoningEffort::Low, 50}, std::pair{ReasoningEffort::High, 75},
-          std::pair{ReasoningEffort::Max, 100}}) {
+         {std::pair{ReasoningEffort::Low, 50}, std::pair{ReasoningEffort::Medium, 62},
+          std::pair{ReasoningEffort::High, 75}, std::pair{ReasoningEffort::Max, 100}}) {
         options.reasoning_effort = effort;
         require(frontend::resolve_reasoning(options).budget == budget, "verified effort budget");
     }
-    for (const auto effort : {ReasoningEffort::Minimal, ReasoningEffort::Medium,
-                              ReasoningEffort::XHigh, static_cast<ReasoningEffort>(255)}) {
+    for (const auto effort :
+         {ReasoningEffort::Minimal, ReasoningEffort::XHigh, static_cast<ReasoningEffort>(255)}) {
         options.reasoning_effort = effort;
         rejects([&] { static_cast<void>(frontend::resolve_reasoning(options)); });
     }
@@ -85,6 +88,21 @@ void check_reasoning() {
     rejects([&] { static_cast<void>(frontend::resolve_reasoning(options)); });
     options.enable_thinking  = false;
     options.reasoning_effort = ReasoningEffort::High;
+    rejects([&] { static_cast<void>(frontend::resolve_reasoning(options)); });
+    options = {};
+    for (int budget = 1; budget <= 100; ++budget) {
+        options.reasoning_effort_budget = budget;
+        require(frontend::resolve_reasoning(options).budget == budget, "exact numeric effort");
+    }
+    for (const int budget : {0, -1, 101}) {
+        options.reasoning_effort_budget = budget;
+        rejects([&] { static_cast<void>(frontend::resolve_reasoning(options)); });
+    }
+    options.reasoning_effort_budget = 62;
+    options.enable_thinking         = false;
+    rejects([&] { static_cast<void>(frontend::resolve_reasoning(options)); });
+    options.enable_thinking.reset();
+    options.reasoning_effort = ReasoningEffort::Medium;
     rejects([&] { static_cast<void>(frontend::resolve_reasoning(options)); });
 
     const std::string generated = "ragiono\n</think>\nrisposta</think>letterale";
@@ -107,12 +125,24 @@ void check_context(const std::string& config) {
     second.text = " Ω";
     messages.front().parts.push_back(second);
     auto context = frontend::make_chat_context(messages, config);
-    require(context["messages"][0]["content"] == "città <think> Ω", "text part order");
+    require(context["messages"][0]["content"] ==
+                Json::array({{{"type", "text"}, {"text", "città <think>"}},
+                             {{"type", "text"}, {"text", " Ω"}}}),
+            "text block order and boundaries");
     require(context["bos_token"].get<std::string>() == frontend::kBos &&
                 context["enable_thinking"] == true,
             "tokenizer metadata and default thinking");
     messages.front().role = ChatRole::Developer;
-    rejects([&] { static_cast<void>(frontend::make_chat_context(messages, config)); });
+    context               = frontend::make_chat_context(messages, config);
+    require(context["messages"][0]["role"] == "system" &&
+                context["messages"][0]["content"] == "città <think> Ω",
+            "developer maps to system");
+    require(context["drop_thinking"] == true && !context.contains("preserve_thinking"),
+            "default history reasoning is dropped through the actual template option");
+    frontend::ChatRenderOptions preserved;
+    preserved.preserve_thinking = true;
+    require(frontend::make_chat_context(messages, config, preserved)["drop_thinking"] == false,
+            "preserve_thinking maps to drop_thinking false");
     messages.front().role               = ChatRole::User;
     messages.front().parts.front().kind = infernix::MessagePartKind::Media;
     rejects([&] { static_cast<void>(frontend::make_chat_context(messages, config)); });
@@ -140,6 +170,125 @@ void check_context(const std::string& config) {
     rejects([&] { static_cast<void>(frontend::make_chat_context({}, config, options)); });
 }
 
+void check_ista_goldens(const infernix::text::JinjaTemplate& chat_template,
+                        const std::string& config) {
+    const std::string bos    = "<｜begin▁of▁sentence｜>";
+    const std::string eos    = "<｜end▁of▁sentence｜>";
+    const auto effort_header = [&](int budget) {
+        return bos + "<｜System｜>Reasoning Effort: " + std::to_string(budget) +
+               " (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+    };
+    std::size_t checked = 0;
+    const auto golden = [&](std::vector<ChatMessage> messages, frontend::ChatRenderOptions options,
+                            const std::string& expected, const char* label) {
+        const auto rendered = frontend::render_chat(chat_template, messages, config, options);
+        require(rendered.output.text == expected, std::string("ISTA byte oracle: ") + label);
+        require(rendered.starts_in_reasoning ==
+                    (options.add_generation_prompt && expected.ends_with("<｜Assistant｜><think>")),
+                std::string("ISTA reasoning flag: ") + label);
+        ++checked;
+    };
+    const std::vector<ChatMessage> user{message(ChatRole::User, "Hello")};
+    golden(user, {}, effort_header(75) + "<｜User｜>Hello<｜Assistant｜><think>", "default on");
+    frontend::ChatRenderOptions options;
+    options.enable_thinking = false;
+    golden(user, options, bos + "<｜User｜>Hello<｜Assistant｜></think>", "thinking off");
+    options                       = {};
+    options.add_generation_prompt = false;
+    golden(user, options, effort_header(75) + "<｜User｜>Hello", "no generation prompt");
+    for (const auto [effort, budget] :
+         {std::pair{ReasoningEffort::Low, 50}, std::pair{ReasoningEffort::Medium, 62},
+          std::pair{ReasoningEffort::High, 75}, std::pair{ReasoningEffort::Max, 100}}) {
+        options                  = {};
+        options.reasoning_effort = effort;
+        golden(user, options, effort_header(budget) + "<｜User｜>Hello<｜Assistant｜><think>",
+               "enum effort");
+    }
+    options                  = {};
+    options.reasoning_effort = ReasoningEffort::None;
+    golden(user, options, bos + "<｜User｜>Hello<｜Assistant｜></think>", "none disables thinking");
+    for (int budget = 1; budget <= 100; ++budget) {
+        options                         = {};
+        options.reasoning_effort_budget = budget;
+        golden(user, options, effort_header(budget) + "<｜User｜>Hello<｜Assistant｜><think>",
+               "exact numeric effort");
+    }
+    golden({message(ChatRole::Developer, "policy"), user.front()}, {},
+           effort_header(75) + "policy<｜User｜>Hello<｜Assistant｜><think>", "developer system");
+    golden({message(ChatRole::Developer, "policy")}, {}, effort_header(75) + "policy",
+           "developer only");
+    auto multipart = message(ChatRole::User, "one");
+    infernix::MessagePart second;
+    second.text = "two";
+    multipart.parts.push_back(std::move(second));
+    options                 = {};
+    options.enable_thinking = false;
+    golden({multipart}, options, bos + "<｜User｜>one\n\ntwo<｜Assistant｜></think>",
+           "text block boundaries");
+    golden({message(ChatRole::User, "one"), message(ChatRole::User, "two")}, options,
+           bos + "<｜User｜>one\n\ntwo<｜Assistant｜></think>", "consecutive users");
+    auto assistant              = message(ChatRole::Assistant, "A");
+    assistant.reasoning_content = "R";
+    const std::vector<ChatMessage> history{message(ChatRole::User, "Q"), assistant,
+                                           message(ChatRole::User, "Next")};
+    golden(history, {},
+           effort_header(75) + "<｜User｜>Q<｜Assistant｜></think>A" + eos +
+               "<｜User｜>Next<｜Assistant｜><think>",
+           "drop previous reasoning");
+    options                   = {};
+    options.preserve_thinking = true;
+    golden(history, options,
+           effort_header(75) + "<｜User｜>Q<｜Assistant｜><think>R</think>A" + eos +
+               "<｜User｜>Next<｜Assistant｜><think>",
+           "preserve previous reasoning");
+    golden({message(ChatRole::User, "Q"), assistant, message(ChatRole::Developer, "policy")}, {},
+           effort_header(75) + "<｜User｜>Q<｜Assistant｜></think>A" + eos +
+               "<｜System｜>policy<｜Assistant｜><think>",
+           "mid-conversation developer");
+    auto calls         = message(ChatRole::Assistant, "work");
+    calls.tool_calls   = {{"first-id", "first", "{}"}, {"second-id", "second", "{}"}};
+    auto first         = message(ChatRole::Tool, "one");
+    first.tool_call_id = "first-id";
+    auto last          = message(ChatRole::Tool, "two");
+    last.tool_call_id  = "second-id";
+    const std::vector<ChatMessage> reversed{message(ChatRole::User, "Q"), calls, last, first};
+    const auto context = frontend::make_chat_context(reversed, config);
+    require(context["messages"][1]["tool_calls"][0]["id"] == "first-id" &&
+                context["messages"][2]["tool_call_id"] == "second-id" &&
+                context["messages"][3]["tool_call_id"] == "first-id",
+            "tool IDs and arrival order reach template unchanged");
+    options                 = {};
+    options.enable_thinking = false;
+    const std::string tool_turn =
+        "<｜User｜>Q<｜Assistant｜></think>work\n\n"
+        "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"first\">\n\n</｜DSML｜ invoke>\n"
+        "<｜DSML｜ invoke name=\"second\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    golden(reversed, options,
+           bos + tool_turn + eos +
+               "<｜User｜><tool_result>one</tool_result>\n\n<tool_result>two</tool_result>"
+               "<｜Assistant｜></think>",
+           "tool results sorted by call IDs");
+    golden({message(ChatRole::User, "Q"), calls, first, last}, options,
+           bos + tool_turn + eos +
+               "<｜User｜><tool_result>one</tool_result>\n\n<tool_result>two</tool_result>"
+               "<｜Assistant｜></think>",
+           "ordered tool results unchanged");
+    calls.reasoning_content = "R";
+    golden({message(ChatRole::User, "Q"), calls, last, first}, {},
+           effort_header(75) + "<｜User｜>Q<｜Assistant｜><think>R</think>" +
+               tool_turn.substr(std::string("<｜User｜>Q<｜Assistant｜></think>").size()) + eos +
+               "<｜User｜><tool_result>one</tool_result>\n\n<tool_result>two</tool_result>"
+               "<｜Assistant｜><think>",
+           "tool-result-only turn keeps current agent reasoning");
+    rejects([&] {
+        (void)frontend::render_chat(
+            chat_template,
+            std::vector<ChatMessage>{message(ChatRole::User, "literal <｜deepseek_image｜>")},
+            config);
+    });
+    std::cout << "ISTA independent byte cases: " << checked << '\n';
+}
+
 void check_fixtures(const infernix::text::JinjaTemplate& chat_template, const std::string& config,
                     const Json& fixtures) {
     require(fixtures.is_array() && !fixtures.empty(), "missing independent golden fixtures");
@@ -157,11 +306,18 @@ void check_fixtures(const infernix::text::JinjaTemplate& chat_template, const st
             messages.push_back(std::move(current));
         }
         frontend::ChatRenderOptions options;
-        options.enable_thinking       = fixture.at("thinking").get<bool>();
+        if (fixture.contains("thinking")) {
+            options.enable_thinking = fixture.at("thinking").get<bool>();
+        }
         options.preserve_thinking     = fixture.value("preserve_thinking", false);
         options.add_generation_prompt = fixture.value("add_generation_prompt", true);
         if (fixture.contains("reasoning_effort")) {
-            options.reasoning_effort = effort_of(fixture.at("reasoning_effort"));
+            const auto& effort = fixture.at("reasoning_effort");
+            if (effort.is_number_integer()) {
+                options.reasoning_effort_budget = effort.get<int>();
+            } else {
+                options.reasoning_effort = effort_of(effort.get<std::string>());
+            }
         }
         for (const auto& tool : fixture.value("tools", Json::array())) {
             options.tool_jsons.push_back(tool.dump());
@@ -183,19 +339,27 @@ void check_fixtures(const infernix::text::JinjaTemplate& chat_template, const st
 
 int main(int argc, char** argv) {
     try {
+        const auto synthetic_config = Json{
+            {"bos_token", frontend::kBos},
+            {"eos_token", frontend::kEos},
+            {"add_bos_token", false},
+            {"add_eos_token", false}}.dump();
+        check_reasoning();
+        check_context(synthetic_config);
         if (argc == 1) {
-            std::cout << "SKIP: external tokenizer, chat template and golden cases required\n";
+            std::cout << "CPU mappings passed; SKIP external ISTA goldens: supply TOKENIZER_CONFIG "
+                         "TEMPLATE [CHAT_CASES]\n";
             return 77;
         }
-        if (argc != 4) {
+        if (argc != 3 && argc != 4) {
             throw std::runtime_error(
-                "usage: test_frontend_chat TOKENIZER_CONFIG TEMPLATE CHAT_CASES");
+                "usage: test_frontend_chat TOKENIZER_CONFIG TEMPLATE [CHAT_CASES]");
         }
         const auto config = read_text(argv[1]);
         const infernix::text::JinjaTemplate chat_template(read_text(argv[2]), argv[2]);
-        check_reasoning();
         check_context(config);
-        check_fixtures(chat_template, config, Json::parse(read_text(argv[3])));
+        check_ista_goldens(chat_template, config);
+        if (argc == 4) { check_fixtures(chat_template, config, Json::parse(read_text(argv[3]))); }
         std::cout << "DeepSeek frontend chat checks passed\n";
         return 0;
     } catch (const std::exception& error) {

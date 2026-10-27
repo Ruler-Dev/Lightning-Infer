@@ -53,15 +53,81 @@ void token_only_capabilities() {
     rejects([&] { (void)frontend.make_output_session(prepared, {}); });
 }
 
+void reasoning_option_bridge() {
+    auto options                  = token_options();
+    options.tokenizer_config_json = "{\"bos_token\":\"" + std::string(model::frontend::kBos) +
+                                    "\",\"eos_token\":\"" + std::string(model::frontend::kEos) +
+                                    "\",\"add_bos_token\":false,\"add_eos_token\":false}";
+    options.chat_template_jinja =
+        "{{ messages[0].role }}|{% if drop_thinking %}drop{% else %}keep{% endif %}|"
+        "{{ reasoning_effort }}|{% if messages[0].content is string %}{{ messages[0].content }}"
+        "{% else %}{% for part in messages[0].content %}{{ part.text }}{% endfor %}{% endif %}"
+        "<｜Assistant｜>{% if enable_thinking %}<think>{% else %}</think>{% endif %}";
+    auto encoded          = std::make_shared<std::string>();
+    options.tokens.encode = [encoded](std::string_view bytes, std::span<const text::ByteSpan>,
+                                      std::size_t, const PreparationControl&) {
+        *encoded = bytes;
+        return std::vector<TokenId>{0};
+    };
+    model::Frontend frontend(std::move(options));
+    const auto prepare = [&](PromptInput source, std::string_view expected) {
+        (void)frontend.prepare(std::move(source));
+        require(*encoded == expected, "reasoning option bridge byte oracle");
+    };
+    prepare(input(), "user|drop|75|literal <think> and DSML<｜Assistant｜><think>");
+    auto medium                                    = input();
+    medium.options.reasoning_effort                = ReasoningEffort::Medium;
+    auto empty_kwargs                              = input();
+    empty_kwargs.options.chat_template_kwargs_json = "{}";
+    prepare(std::move(empty_kwargs), "user|drop|75|literal <think> and DSML<｜Assistant｜><think>");
+    prepare(std::move(medium), "user|drop|62|literal <think> and DSML<｜Assistant｜><think>");
+    auto preserved                      = input();
+    preserved.options.preserve_thinking = true;
+    prepare(std::move(preserved), "user|keep|75|literal <think> and DSML<｜Assistant｜><think>");
+    auto developer                  = input();
+    developer.messages.front().role = ChatRole::Developer;
+    prepare(std::move(developer), "system|drop|75|literal <think> and DSML<｜Assistant｜><think>");
+    for (int budget = 1; budget <= 100; ++budget) {
+        for (const bool as_string : {false, true}) {
+            auto numeric     = input();
+            const auto value = std::to_string(budget);
+            numeric.options.chat_template_kwargs_json =
+                "{\"reasoning_effort\":" + (as_string ? "\"" + value + "\"" : value) + "}";
+            prepare(std::move(numeric),
+                    "user|drop|" + value + "|literal <think> and DSML<｜Assistant｜><think>");
+        }
+    }
+    for (const auto* kwargs :
+         {"[]", "{\"task\":\"action\"}", "{\"reasoning_effort\":0}", "{\"reasoning_effort\":101}",
+          "{\"reasoning_effort\":true}", "{\"reasoning_effort\":1.5}",
+          "{\"reasoning_effort\":\"01\"}", "{\"reasoning_effort\":\"medium\"}",
+          "{\"reasoning_effort\":50,\"wo_eos\":true}"}) {
+        auto invalid                              = input();
+        invalid.options.chat_template_kwargs_json = kwargs;
+        rejects([&] { (void)frontend.prepare(std::move(invalid)); });
+    }
+    for (const bool conflicting_enum : {false, true}) {
+        auto conflict                              = input();
+        conflict.options.chat_template_kwargs_json = "{\"reasoning_effort\":62}";
+        if (conflicting_enum) {
+            conflict.options.reasoning_effort = ReasoningEffort::Medium;
+        } else {
+            conflict.options.enable_thinking = false;
+        }
+        rejects([&] { (void)frontend.prepare(std::move(conflict)); });
+    }
+}
+
 void chat_and_output_bridge() {
     auto options                  = token_options();
     options.tokenizer_config_json = "{\"bos_token\":\"" + std::string(model::frontend::kBos) +
                                     "\",\"eos_token\":\"" + std::string(model::frontend::kEos) +
                                     "\",\"add_bos_token\":false,\"add_eos_token\":false}";
-    options.chat_template_jinja = "{{ bos_token }}{{ messages[0]['content'] }}<｜Assistant｜>{% if "
-                                  "enable_thinking %}<think>{% endif %}";
-    auto encoded                = std::make_shared<std::string>();
-    auto literal_seen           = std::make_shared<bool>(false);
+    options.chat_template_jinja   = "{{ bos_token }}{% for part in messages[0]['content'] %}"
+                                    "{{ part.text }}{% endfor %}<｜Assistant｜>{% if "
+                                    "enable_thinking %}<think>{% endif %}";
+    auto encoded                  = std::make_shared<std::string>();
+    auto literal_seen             = std::make_shared<bool>(false);
     options.tokens.encode = [encoded, literal_seen](std::string_view bytes,
                                                     std::span<const text::ByteSpan> literal,
                                                     std::size_t limit, const PreparationControl&) {
@@ -120,9 +186,10 @@ void chat_and_output_bridge() {
     nonthinking.options.enable_thinking = false;
     require(!frontend.prepare(std::move(nonthinking)).summary().starts_in_reasoning,
             "nonthinking mode");
-    auto unsupported                     = input();
-    unsupported.options.reasoning_effort = ReasoningEffort::Medium;
-    rejects([&] { (void)frontend.prepare(std::move(unsupported)); });
+    auto medium                     = input();
+    medium.options.reasoning_effort = ReasoningEffort::Medium;
+    require(frontend.prepare(std::move(medium)).summary().starts_in_reasoning,
+            "medium enables reasoning");
     auto tools               = input();
     tools.options.tool_jsons = {"{\"type\":\"function\",\"function\":{\"name\":\"lookup\"}}"};
     auto declared            = frontend.prepare(std::move(tools));
@@ -137,6 +204,7 @@ void chat_and_output_bridge() {
 int main() {
     try {
         token_only_capabilities();
+        reasoning_option_bridge();
         chat_and_output_bridge();
         std::cout << "DeepSeek frontend execution bridge checks passed\n";
         return 0;

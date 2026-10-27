@@ -31,6 +31,48 @@ ServeOptions parse(std::vector<std::string> arguments) {
 
 int main() {
     int failures       = 0;
+    for (int budget = 1; budget <= 100; ++budget) {
+        for (const bool as_string : {false, true}) {
+            GenerationRequest numeric;
+            const auto value = std::to_string(budget);
+            numeric.chat_template_kwargs_json =
+                "{\"reasoning_effort\":" + (as_string ? "\"" + value + "\"" : value) + "}";
+            ServeOptions server;
+            server.enable_thinking = false;
+            const auto resolved    = resolve_prompt_semantics(numeric, server, true);
+            failures += check(resolved.enable_thinking == true && !resolved.reasoning_effort &&
+                                  resolved.chat_template_kwargs_json ==
+                                      "{\"reasoning_effort\":" + value + "}",
+                              "DeepSeek numeric effort did not survive serving translation");
+            bool rejected = false;
+            try {
+                (void)resolve_prompt_semantics(numeric, server);
+            } catch (const ApiException&) { rejected = true; }
+            failures += check(rejected, "numeric effort changed default Qwen serving semantics");
+        }
+    }
+    for (const char* value : {"0", "101", "1.5", "true", "\"01\"", "\"101\""}) {
+        GenerationRequest invalid;
+        invalid.chat_template_kwargs_json = "{\"reasoning_effort\":" + std::string(value) + "}";
+        bool rejected                     = false;
+        try {
+            (void)resolve_prompt_semantics(invalid, ServeOptions{}, true);
+        } catch (const ApiException&) { rejected = true; }
+        failures += check(rejected, "DeepSeek serving accepted an invalid numeric effort");
+    }
+    for (const bool enum_conflict : {false, true}) {
+        GenerationRequest invalid;
+        invalid.chat_template_kwargs_json = "{\"reasoning_effort\":62}";
+        if (enum_conflict)
+            invalid.reasoning_effort = RequestedReasoningEffort::Medium;
+        else
+            invalid.enable_thinking = false;
+        bool rejected = false;
+        try {
+            (void)resolve_prompt_semantics(invalid, ServeOptions{}, true);
+        } catch (const ApiException&) { rejected = true; }
+        failures += check(rejected, "DeepSeek serving accepted conflicting effort settings");
+    }
     failures += check(parse({"infernix-serve", "model.ninfer"}).rope_yarn_factor == 1.0F,
                       "serving YaRN must default off");
     for (const auto* factor : {"1", "2.5", "4"}) {

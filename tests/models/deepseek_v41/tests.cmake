@@ -18,6 +18,10 @@ infernix_add_test(infernix_deepseek_v41_engine_generation_test
   LIBRARIES infernix_engine)
 set_tests_properties(infernix_deepseek_v41_engine_generation_test PROPERTIES
   LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 1800)
+infernix_add_test(infernix_deepseek_v41_artifact_frontend_cpu_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_artifact_frontend_cpu.cpp"
+  LIBRARIES infernix_model_runtime infernix_serve)
+set_tests_properties(infernix_deepseek_v41_artifact_frontend_cpu_test PROPERTIES SKIP_RETURN_CODE 77)
 infernix_add_test(infernix_deepseek_v41_frontend_execution_adapter_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_frontend_execution_adapter.cpp"
   LIBRARIES infernix_model_runtime)

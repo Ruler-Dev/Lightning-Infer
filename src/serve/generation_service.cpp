@@ -408,7 +408,8 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     PreparedRequest prepared;
     prepared.constraint_param               = request.constraint_param;
     for (const auto& tool : request.tools) prepared.tool_schema_params.push_back(tool.schema_param);
-    const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
+    const ResolvedPromptSemantics semantics = resolve_prompt_semantics(
+        request, options_, engine_->load_summary().architecture == "DeepseekV41ForCausalLM");
     infernix::RequestOptions request_options  = to_request_options(
         request, options_, semantics, cache_participation == CacheParticipation::ReadWrite);
     request_options.ngram_session = request.ngram_session;
@@ -493,7 +494,8 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
     const std::shared_ptr<RequestLifetime> lifetime = acquire_lifetime(
         count_capacity_, DeadlinePolicy::ClientPendingTimeout, "token count queue is full");
     const Clock::time_point deadline        = lifetime->deadline;
-    const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
+    const ResolvedPromptSemantics semantics = resolve_prompt_semantics(
+        request, options_, engine_->load_summary().architecture == "DeepseekV41ForCausalLM");
     try {
         std::size_t remaining_media_bytes =
             std::min(options_.max_request_bytes, infernix::kMaximumPromptMediaBytes);

@@ -43,6 +43,7 @@ struct TemplateRenderOptions {
     std::span<const TemplateInputRegion> regions;
     // Only engine-supplied token variables opt out of ordinary input-string handling.
     std::span<const std::string> control_variables;
+    bool enable_dict_constructor = false;
 };
 
 struct TemplateOutput {
