@@ -1715,6 +1715,12 @@ Original GGUF header-only inventory identifies dense query_a[1280,5120] and kv[5
 - GPU leases lasted 4.4+5.7 s of test execution, then released. Two unrelated Idle/2 builds were active: the primitive-only runner now explicitly allows only Idle-priority build processes with a verified cmake --build --parallel 2 ancestor. Unknown ancestry, non-Idle processes and ambiguous/larger parallelism still block; native/full-model policy remains strict. Python guard checks 24/24 pass plus one profile-report test. C: had one 99.8%-active /21.5 MB/s sample during the other builds, not a sustained 180-s violation; no model payload was read by this test.
 - Next hypothesis, recorded before testing: an opt-in FP32 CTA partitions the same row list over eight warps and exactly merges partial online softmax sums. This changes only FP32 accumulation order, not visibility, selected candidates or the attention formula. Expected reduction of the serial row dependency is 4-8x versus serial FP32; retain only after unchanged oracle and relative-gate criteria. No speedup is claimed yet for that candidate.
 
+### 2026-10-27 20:56 — opt-in partitioned FP32 primitive
+
+- phase4-attention-ops-20261027-205456 passed all 102 cases/device on both GPUs with the same independent oracle and unchanged tolerance, including graph replay, batch/column identity and input/output guards. FP64 baseline and lane0 remain bit-identical. The production FP32 opt-in now uses eight contiguous row partitions per head CTA, followed by a stable merge of partial maxima, denominators and weighted sums. The sink is included once. No allocation, no new workspace, no candidate pruning or approximation; serial FP32 remains a private test control.
+- D512/H64/T1/W128/K512,128 valid compressed rows, baseline/serial-FP32/partitioned-FP32 medians: PRO951.90/208.75/86.61 us; 5080816.17/185.27/74.99 us. At512 valid rows: PRO2260.65/433.96/86.81 us; 50801941.02/384.90/75.32 us. About26x versus FP64 at the full selected set and5x versus serial FP32. At low visibility with the same K512 capacity, the first partition still serially covers up to80 real window rows; bounding the caller's known padding suffix is the next exact optimization, not yet measured.
+- Idle/2 build and26 CPU tests pass. GPU executions4.1+3.0s, shared lock released. FP32 remains disabled by default: none of these primitive results substitutes for the complete relative model gate, PPL delta or integrated coding curve. No integrated before/after number is claimed.
+
 
 
 

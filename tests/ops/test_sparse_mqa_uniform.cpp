@@ -13,7 +13,7 @@ namespace {
 
 constexpr int profile_count = 5;
 constexpr std::array<const char*, profile_count> names{
-    "baseline", "candidate-baseline", "lane0", "fp32", "fp32-candidate"};
+    "baseline", "candidate-baseline", "lane0", "fp32-partitioned", "fp32-serial"};
 std::array<double, profile_count> worst_ratio{};
 std::array<std::size_t, profile_count> failures{};
 int case_count = 0;
@@ -415,18 +415,18 @@ void benchmark(Spec spec, const std::chrono::steady_clock::time_point& deadline)
     qualify(device);
     Stream stream;
     Events events;
-    constexpr std::array<int, 3> measured{0, 2, 3};
+    constexpr std::array<int, 4> measured{0, 2, 4, 3};
     constexpr int rounds = 3, launches = 6;
-    std::array<std::array<double, rounds>, 3> samples{};
+    std::array<std::array<double, rounds>, 4> samples{};
     for (const int profile : measured) {
         for (int warmup = 0; warmup < 2; ++warmup) { device.launch(profile, stream.value); }
     }
     cuda_synchronize(stream.value);
     for (int round = 0; round < rounds; ++round) {
-        for (int order = 0; order < 3; ++order) {
+        for (int order = 0; order < 4; ++order) {
             require(std::chrono::steady_clock::now() < deadline,
                     "MQA benchmark exceeded bounded 30-second device budget");
-            const int index = (round + order) % 3;
+            const int index = (round + order) % 4;
             cuda_check(cudaEventRecord(events.begin, stream.value), "record MQA start");
             for (int launch = 0; launch < launches; ++launch) {
                 device.launch(measured[index], stream.value);
@@ -439,17 +439,17 @@ void benchmark(Spec spec, const std::chrono::steady_clock::time_point& deadline)
             samples[index][round] = double(milliseconds) * 1000 / launches;
         }
     }
-    std::array<double, 3> median{};
-    for (int index = 0; index < 3; ++index) {
+    std::array<double, 4> median{};
+    for (int index = 0; index < 4; ++index) {
         std::sort(samples[index].begin(), samples[index].end());
         median[index] = samples[index][rounds / 2];
     }
     std::printf("TIMING D=512 H=64 T=1 W=%d ring=%d K=%d C=%d position=%d valid=%d "
-                "baseline_us=%.6f lane0_us=%.6f fp32_us=%.6f "
+                "baseline_us=%.6f lane0_us=%.6f fp32_serial_us=%.6f fp32_us=%.6f "
                 "ratio_lane0/baseline=%.6f ratio_fp32/baseline=%.6f\n",
                 spec.window_size, spec.ring, spec.selected_count, spec.compressed_rows,
-                spec.position, spec.valid, median[0], median[1], median[2],
-                median[1] / median[0], median[2] / median[0]);
+                spec.position, spec.valid, median[0], median[1], median[2], median[3],
+                median[1] / median[0], median[3] / median[0]);
     device.verify_inputs();
 }
 
