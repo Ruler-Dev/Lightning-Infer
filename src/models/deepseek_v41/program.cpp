@@ -44,6 +44,8 @@ void add_expert_stats(ExpertCacheStats& target, const ExpertCacheStats& source) 
     target.requests += source.requests;
     target.device_hits += source.device_hits;
     target.host_hits += source.host_hits;
+    target.host_requests += source.host_requests;
+    target.host_ready_hits += source.host_ready_hits;
     target.source_loads += source.source_loads;
     target.read_bytes += source.read_bytes;
     target.upload_bytes += source.upload_bytes;

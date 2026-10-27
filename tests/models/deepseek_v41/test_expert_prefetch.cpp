@@ -75,6 +75,9 @@ void peer_host_and_initial_fill() {
             "RAM peer copy counted as SSD traffic");
     require(worker.copy_resident(0, output) && output == owner_bytes,
             "peer copy changed original bytes");
+    require(worker.stats().demand_requests == 1 && worker.stats().ready_hits == 0 &&
+                owner.stats().demand_requests == 2 && owner.stats().ready_hits == 0,
+            "peer copies contaminated demand RAM hit rate");
     rejects([&] { worker.copy_resident(0, std::span<std::byte>(output).first(7)); });
 }
 
@@ -211,6 +214,8 @@ void completion_dedupe_and_bounds() {
     const auto complete = cache.stats();
     require(complete.submitted == 2 && complete.deduplicated == 3 && complete.dropped == 1,
             "prefetch admission counters");
+    require(complete.demand_requests == 2 && complete.ready_hits == 1,
+            "waiting on SSD prefetch counted as an already-ready RAM hit");
     require(complete.reads == 2 && complete.source_loads == 2 && complete.read_bytes == 24 &&
                 complete.hits == 2 && complete.waits == 1 && complete.misses == 0,
             "prefetch consumption or read counters");
@@ -541,6 +546,8 @@ void multiple_borrowed_regions() {
     cache.release(*second);
     require(cache.stats().capacity_bytes == 24 && cache.stats().used_bytes == 24,
             "borrowed region budget changed");
+    require(cache.stats().demand_requests == 3 && cache.stats().ready_hits == 2,
+            "RAM hit rate must count demand only, not peer copies or reader waits");
     const auto classes = cache.classes();
     require(classes.size() == 3 && classes[0].frame_bytes == 8 && classes[0].ready == 1 &&
                 classes[0].ready_bytes == 8 && classes[0].loading == 0 &&

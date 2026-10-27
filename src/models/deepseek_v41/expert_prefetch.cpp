@@ -286,7 +286,9 @@ std::optional<ExpertPrefetch::Lease> ExpertPrefetch::load(std::uint32_t key,
     state.rethrow();
     state.check_key(key);
     for (auto protected_key : protect) { state.check_key(protected_key); }
-    if (state.pending(key)) {
+    ++state.counters.demand_requests;
+    const bool waited = state.pending(key);
+    if (waited) {
         ++state.counters.waits;
         const auto start = Clock::now();
         state.changed.wait(lock, [&] { return !state.pending(key) || state.error; });
@@ -295,6 +297,7 @@ std::optional<ExpertPrefetch::Lease> ExpertPrefetch::load(std::uint32_t key,
     }
     if (auto lease = state.cache.acquire(key)) {
         ++state.counters.host_hits;
+        state.counters.ready_hits += !waited;
         if (!state.predicted.empty() && state.predicted[key] == lease->serial) {
             ++state.counters.hits;
             state.predicted[key] = 0;

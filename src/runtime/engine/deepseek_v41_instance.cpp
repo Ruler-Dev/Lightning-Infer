@@ -6,6 +6,7 @@
 #include "models/deepseek_v41/frontend/artifact_adapter.h"
 #include "runtime/engine/deepseek_v41_options.h"
 #include "runtime/engine/deepseek_v41_score.h"
+#include "runtime/engine/deepseek_v41_profile.h"
 #include "runtime/engine/deepseek_v41_native_options.h"
 #include "models/qwen4_exp/program/expert_cache/expert_state.h"
 #include "runtime/engine/device_set.h"
@@ -66,6 +67,7 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
             stderr, "deepseek_initial_fill keys=%u read_bytes=%llu seconds=%.6f\n", initialized,
             static_cast<unsigned long long>(native_->expert_read_bytes()),
             std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_started).count());
+        emit_deepseek_v41_profile(*native_, "initial");
     }
 }
 

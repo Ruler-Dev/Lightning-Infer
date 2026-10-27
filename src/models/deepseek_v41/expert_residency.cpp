@@ -471,6 +471,8 @@ ExpertCacheStats ExpertResidency::stats() const {
     const auto host              = impl_->host_cache->stats();
     auto result                  = impl_->counters;
     result.host_hits             = host.host_hits;
+    result.host_requests         = host.demand_requests;
+    result.host_ready_hits       = host.ready_hits;
     result.source_loads          = host.source_loads;
     result.read_bytes            = host.read_bytes;
     result.source_seconds        = host.source_seconds;

@@ -1538,6 +1538,22 @@ Harness validates four short/4K turns (context4104) and ten prefix turns (contex
 without CUDA. Evidence: phase4-speed-build-20261027.log. GPU execution, real pinning,
 new split logits, throughput, code PPL512 and kernel speed remain unqualified here.
 
+### Per-phase profile accounting, 2026-10-27
+
+Profile-enabled Engine runs now emit cumulative snapshots after initialization,
+prefill and request completion, plus monotonic decode-only expert source byte
+checkpoints after each computed decode step. This separates fill/prefill from
+decode I/O without changing model arithmetic. Phase scopes remain overlapping.
+RAM hit rates have explicit demand/ready counters: a ready hit excludes peer
+copy accesses and demand that waited for pending SSD prefetch. Existing CPU
+barrier/peer tests verify these cases. Neither diagnostic work nor counter locks
+are added when profiling is disabled. The external report differences snapshots
+per turn, keeps physical SSD traffic separate, and uses N-1 decode intervals.
+
+Server/native/profile rebuild passes; all 23 selected CPU suites pass in 1.80 s
+(phase4-speed-hit-build-20261027.log). Synthetic report/checkpoint parser gate
+passes without CUDA. GPU correctness and throughput are still pending.
+
 
 
 

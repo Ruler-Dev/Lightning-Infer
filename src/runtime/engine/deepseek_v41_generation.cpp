@@ -37,6 +37,7 @@ struct DeepSeekV41Program::Generation {
     std::uint32_t frontier    = 0;
     std::uint32_t reused      = 0;
     std::uint32_t generated   = 0;
+    std::uint64_t profile_decode_tokens = 0, profile_decode_bytes = 0;
     std::vector<std::uint32_t> frequencies;
     std::mt19937_64 random;
     std::array<TokenId, 1> sampled{};
@@ -237,7 +238,10 @@ contract::PrefillProgress DeepSeekV41Program::advance_prefill(contract::Sequence
         } catch (const std::bad_alloc&) {
         } catch (const native::ProgramStateCapacityError&) {}
     }
-    if (progress.complete) { progress.pending.emplace(sample_pending(logits)); }
+    if (progress.complete) {
+        progress.pending.emplace(sample_pending(logits));
+        if (profile_) { emit_deepseek_v41_profile(*native_, "prefill"); }
+    }
     progress.timing = recorder.finish();
     state.timings.prefill_seconds += progress.timing.elapsed_ns() * 1e-9;
     if (progress.pending) { progress.pending->timing_ = progress.timing; }
@@ -257,7 +261,18 @@ DeepSeekV41Program::decode(std::span<const contract::SequenceHandle> sequences,
         throw std::logic_error("DeepSeek invalid decode transaction");
     }
     ExecutionTimingRecorder recorder(ExecutionTimingPhase::Submit, failed);
+    const auto read_before = profile_ ? native_->expert_read_bytes() : 0;
     auto logits   = native_->step(state.sampled[0]);
+    if (profile_) {
+        state.profile_decode_bytes += native_->expert_read_bytes() - read_before;
+        ++state.profile_decode_tokens;
+        std::fprintf(stderr,
+                     "expert_decode_read_bytes=%llu decode_tokens=%llu request=%llu\n",
+                     static_cast<unsigned long long>(state.profile_decode_bytes),
+                     static_cast<unsigned long long>(state.profile_decode_tokens),
+                     static_cast<unsigned long long>(state.epoch));
+        std::fflush(stderr);
+    }
     auto batch    = sample_pending(logits);
     batch.timing_ = recorder.finish();
     state.timings.decode_seconds += batch.timing_.elapsed_ns() * 1e-9;

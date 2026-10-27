@@ -18,6 +18,7 @@ public:
         std::uint64_t submitted = 0, deduplicated = 0, dropped = 0, cancelled = 0;
         std::uint64_t hits = 0, misses = 0, reads = 0, waits = 0, errors = 0;
         std::uint64_t source_loads = 0, read_bytes = 0, host_hits = 0;
+        std::uint64_t demand_requests = 0, ready_hits = 0;
         std::uint64_t queued = 0, loading = 0, used_bytes = 0, capacity_bytes = 0;
         double source_seconds = 0, wait_seconds = 0;
     };
