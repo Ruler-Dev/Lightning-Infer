@@ -470,7 +470,10 @@ struct ExpertResidency::Impl {
             auto* landing_bytes = static_cast<std::byte*>(landing->data());
             const bool from_device = !host_cache->contains(selected) && peers.copy_device &&
                                      peers.copy_device(layer, expert, {landing_bytes, bytes});
-            if (!from_device) { host_lease = host_cache->load(selected, protect, false); }
+            if (!from_device) {
+                const bool peer_resident = peers.ready && peers.ready(layer, expert);
+                host_lease = host_cache->load(selected, protect, !peer_resident && !retain_only);
+            }
             if (retain_only && !destination && !host_lease && !from_device) { return {}; }
             ++counters.requests;
             auto* source = host_lease ? host_cache->bytes(*host_lease).data() : landing_bytes;

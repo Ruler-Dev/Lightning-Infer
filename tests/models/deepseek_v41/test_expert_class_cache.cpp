@@ -105,6 +105,43 @@ void initial_tier_fill() {
     require(cache.reserve(1).has_value(), "runtime adaptive replacement was disabled");
 }
 
+void initial_peer_tier_fill() {
+    using infernix::models::deepseek_v41::expert_initial_state;
+    using infernix::models::deepseek_v41::fill_initial_expert_tiers;
+    const std::array<std::uint64_t, 4> sizes{8, 8, 8, 8};
+    const std::array<std::uint64_t, 1> capacity{8};
+    std::array<ExpertClassCache, 2> caches{
+        ExpertClassCache(sizes, capacity), ExpertClassCache(sizes, capacity)};
+    ExpertClassCache::SavedState profile;
+    profile.counts = {1, 20, 30, 2};
+    const auto state = expert_initial_state(profile, 2, 2);
+    std::array<bool, 2> seeded{};
+    std::vector<std::uint32_t> visited;
+    const auto loaded = fill_initial_expert_tiers(
+        state, caches.size(),
+        [&](std::size_t segment) {
+            caches[segment].seed_counts(state, 64);
+            seeded[segment] = true;
+        },
+        [&](std::uint32_t key) -> std::uint32_t {
+            require(seeded[0] && seeded[1], "peer fill began before all caches were seeded");
+            visited.push_back(key);
+            const auto owner = key / 2;
+            for (auto target : {owner, 1U - owner}) {
+                if (auto lease = caches[target].reserve(key, {}, false)) {
+                    caches[target].publish(*lease);
+                    caches[target].release(*lease);
+                    return 1;
+                }
+            }
+            return 0;
+        });
+    require(loaded == 2 && visited == state.ranked, "global initial fill priority changed");
+    require(caches[0].saved_state().ranked == std::vector<std::uint32_t>{1} &&
+                caches[1].saved_state().ranked == std::vector<std::uint32_t>{2},
+            "cold owner overflow displaced hotter peer experts");
+}
+
 void budgets_and_lifetimes() {
     const std::array<std::uint64_t, 5> sizes{8, 8, 16, 24, 24};
     const std::array<std::uint64_t, 1> capacity{32};
@@ -525,6 +562,7 @@ int main() {
     try {
         host_block_fallback();
         initial_tier_fill();
+        initial_peer_tier_fill();
         budgets_and_lifetimes();
         failed_admission_is_atomic();
         eviction_writeback_is_transactional();

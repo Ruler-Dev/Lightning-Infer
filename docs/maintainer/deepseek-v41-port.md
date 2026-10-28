@@ -1788,6 +1788,81 @@ The replacement teacher/greedy snapshots now release their obsolete payload befo
 
 These harness changes compiled in the00:17 Idle/2 build with28 CPU regressions passing. Recovery after an actual native allocation refusal and complete PPL remain untested; do not infer a GPU/model pass from compilation. They are not a way to waive the failed FP32 gate, lower the reserve or bypass the disk stop.
 
+### 2026-10-28 ? reviewed residency repair and measured coding-2k ABBA
+
+The reviewed Claude commits d25ef079, 75cfbc5f, daeb52f4, 91f83811 and f74c95e1
+are integrated on `deepseek`; the r2 WIP is not integrated. The two review fixes
+preserve the earliest multi-segment finite error and explicit global CPU bandwidth
+overrides. Initial residency now seeds every peer before loading, fills globally
+ranked experts in frequency order, and permits score-checked RAM admission for
+hot experts absent from every peer. Peer-resident keys and retain-only probes do
+not evict a local RAM resident merely to duplicate existing bytes.
+
+The successful configuration leaves a physical 4 GiB reserve and sets
+`INFERNIX_DEEPSEEK_HOST_RUNTIME_BYTES=4294967296`, rather than the unsuccessful
+8 GiB runtime allowance. This assigns another 4 GiB to expert storage without
+lowering the physical reserve. It is an explicit measured recipe, not a change
+to the generic Program default. Common settings for both variants are:
+
+```text
+INFERNIX_NUMERICS_SMS=70
+INFERNIX_DEEPSEEK_PROFILE=1
+INFERNIX_DEEPSEEK_PROFILE_COUNTERS=1
+INFERNIX_DEEPSEEK_FAST_EXPERTS=1
+INFERNIX_DEEPSEEK_FAST_DENSE=1
+INFERNIX_DEEPSEEK_CPU_FAST_BLOCKS=1
+INFERNIX_DEEPSEEK_HOST_RUNTIME_BYTES=4294967296
+INFERNIX_DEEPSEEK_ATTENTION_FP32=0
+INFERNIX_DEEPSEEK_ATTENTION_PREFILL_BATCH=1
+INFERNIX_DEEPSEEK_EXCLUSIVE_TIERS=1
+INFERNIX_DEEPSEEK_REUSE_PROMOTIONS=1
+INFERNIX_DEEPSEEK_BATCH_BORROWED_DECODE=1
+INFERNIX_DEEPSEEK_PREFILL_MOE_DEVICE=1
+INFERNIX_DEEPSEEK_EXPERT_PREFETCH=0
+INFERNIX_DEEPSEEK_PROMOTION_BYTES_0=1
+INFERNIX_DEEPSEEK_PROMOTION_BYTES_1=1
+INFERNIX_DEEPSEEK_PROMOTION_SECONDS_0=0
+INFERNIX_DEEPSEEK_PROMOTION_SECONDS_1=0
+INFERNIX_DEEPSEEK_TRANSACTIONAL_EXCHANGE=0
+INFERNIX_DEEPSEEK_PREFILL_FREEZE=0
+INFERNIX_DEEPSEEK_BACKGROUND_PROMOTIONS=0
+```
+
+A uses `CPU_FUSED=0`, `CPU_WORKERS=6`, `DECODE_PIPELINE=0`; B uses
+`CPU_FUSED=1`, `CPU_WORKERS=10`, `DECODE_PIPELINE=1`. A one-byte promotion
+budget cannot admit an expert; zero means unlimited, not disabled.
+
+One process, one initial fill, K24 split across the RTX PRO 4000 Blackwell and
+RTX 5080, full coding-2k workload, order A/B/B/A, prefix states retained. Rates
+are decode intervals divided by summed wall time, excluding prefill and the
+unmeasured gate-short turn. Last turns means diff plus test-log in the last
+pass of each variant. All component values below are milliseconds per interval.
+
+| Variant | Mean tok/s | Last turns tok/s | Attention | CPU experts | GPU experts | Upload | Writeback | Other | Gate |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| A | 2.1731 | 2.3353 | 123.9514 | 240.1987 | 14.3850 | 0 | 0 | 81.6421 | PASS |
+| B | 4.8376 | 4.7688 | 119.2932 | 55.1982 | 14.7619 | 0 | 0 | 17.4607 | PASS |
+
+These are instrumented speeds: A uses host-sync profiling and B uses event
+profiling. Event and CPU spans can overlap. Other is wall time minus the five
+displayed components, not an independently measured exclusive scope.
+
+All generated-ID arrays match across the four passes. The archived bitwise gate
+passes 30 records over startup and four reloads. Each variant covers 484 measured
+decode intervals. Mean expert source reads are 1,589,214 bytes/interval for A
+and zero for B. The maximum observed interval is 63,229,952 bytes (60.3008 MiB),
+below the unchanged 64 MiB cap. Minimum sampled free RAM is 5,396,983,808 bytes
+(5.0263 GiB; 81 samples). The initial fill reads 128,471,195,808 bytes in
+553.831 seconds; the complete lease takes about 21 minutes, below 40 minutes.
+
+Evidence: `F:/infernix-deepseek-run-logs/bench-20261028-170553/` contains the
+command, native log, canonical IDs and reports. The adjacent
+`speed-abba-20261028-prompt-admission-console.log` contains resource sampling.
+Earlier spill-stopped attempts remain adverse evidence. Thirteen targeted CPU
+tests pass, including finite-error order, bandwidth precedence, peer seed order
+and original-byte RAM admission. No FP32 attention or speculative decode is
+used. The next measured bottleneck is FP64 attention at 119.2932 ms/interval.
+
 
 
 

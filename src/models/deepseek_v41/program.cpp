@@ -3480,21 +3480,31 @@ std::uint32_t Program::initialize_experts(const ExpertClassCache::SavedState& pr
     }
     const auto ranked =
         expert_initial_state(profile, impl_->c.num_hidden_layers, impl_->c.num_experts);
-    std::uint32_t loaded = 0;
     for (const auto& segment : impl_->segments) {
         if (!segment->residency) {
             throw std::logic_error("DeepSeek: initial expert fill requires residency");
         }
-        auto local = ranked;
-        std::erase_if(local.ranked, [&](std::uint32_t key) {
-            const auto layer = key / impl_->c.num_experts;
-            return layer < segment->ownership.begin || layer >= segment->ownership.end;
-        });
-        loaded += segment->residency->warm_start(local, 64,
-                                                 static_cast<std::uint32_t>(local.ranked.size()),
-                                                 !preserve_live_counts);
     }
-    return loaded;
+    ExpertClassCache::SavedState single;
+    single.ranked.resize(1);
+    return fill_initial_expert_tiers(
+        ranked, impl_->segments.size(),
+        [&](std::size_t index) {
+            impl_->segments[index]->residency->warm_start(ranked, 64, 0,
+                                                         !preserve_live_counts);
+        },
+        [&](std::uint32_t key) {
+            const auto layer = key / impl_->c.num_experts;
+            const auto owner = std::find_if(
+                impl_->segments.begin(), impl_->segments.end(), [&](const auto& segment) {
+                    return layer >= segment->ownership.begin && layer < segment->ownership.end;
+                });
+            if (owner == impl_->segments.end()) {
+                throw std::logic_error("DeepSeek: initial expert has no owning segment");
+            }
+            single.ranked[0] = key;
+            return (*owner)->residency->warm_start(single, 64, 1, false);
+        });
 }
 
 std::uint32_t Program::warm_start_experts(const ExpertClassCache::SavedState& state,

@@ -8,6 +8,16 @@
 
 namespace infernix::models::deepseek_v41 {
 
+template <class SeedSegment, class LoadKey>
+std::uint32_t fill_initial_expert_tiers(const ExpertClassCache::SavedState& state,
+                                      std::size_t segments, SeedSegment&& seed_segment,
+                                      LoadKey&& load_key) {
+    for (std::size_t segment = 0; segment < segments; ++segment) { seed_segment(segment); }
+    std::uint32_t loaded = 0;
+    for (auto key : state.ranked) { loaded += load_key(key); }
+    return loaded;
+}
+
 inline ExpertClassCache::SavedState
 expert_initial_state(const ExpertClassCache::SavedState& profile, std::uint32_t layers,
                      std::uint32_t experts) {

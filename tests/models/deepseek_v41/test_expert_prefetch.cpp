@@ -43,6 +43,38 @@ std::byte original(std::uint32_t key, std::size_t offset) {
     return std::byte((key * 31 + offset * 7 + 19) % 256);
 }
 
+void hot_prompt_miss_admission() {
+    const std::array<std::uint64_t, 2> sizes{8, 8};
+    std::array<std::byte, 8> resident{}, output{};
+    const std::array regions{std::span<std::byte>(resident)};
+    unsigned reads = 0;
+    ExpertPrefetch cache(sizes, regions, [&](std::uint32_t key, std::span<std::byte> bytes) {
+        ++reads;
+        for (std::size_t offset = 0; offset < bytes.size(); ++offset) {
+            bytes[offset] = original(key, offset);
+        }
+        return bytes.size();
+    });
+    const auto initial = cache.load(0, {}, false);
+    require(initial.has_value(), "initial residency missing");
+    cache.release(*initial);
+    const std::array hot{1U};
+    for (int round = 0; round < 8; ++round) { cache.touch(hot); }
+    require(!cache.load(1, {}, false), "fixed fill unexpectedly replaced a resident");
+    const auto admitted = cache.load(1, {}, true);
+    require(admitted.has_value(), "hot prompt miss was not admitted to RAM");
+    cache.release(*admitted);
+    require(cache.copy_resident(1, output) && !cache.copy_resident(0, output),
+            "hot prompt miss did not replace the cold resident");
+    const auto repeated = cache.load(1, {}, true);
+    require(repeated.has_value() && reads == 2 && cache.stats().read_bytes == 16,
+            "repeated prompt expert reread the source");
+    for (std::size_t offset = 0; offset < output.size(); ++offset) {
+        require(output[offset] == original(1, offset), "admission changed original bytes");
+    }
+    cache.release(*repeated);
+}
+
 void peer_host_and_initial_fill() {
     const std::array<std::uint64_t, 2> sizes{8, 8};
     std::array<std::byte, 8> owner_bytes{}, worker_bytes{}, output{};
@@ -1807,6 +1839,7 @@ void multiple_borrowed_regions() {
 int main() {
     try {
         peer_host_and_initial_fill();
+        hot_prompt_miss_admission();
         disabled_and_no_host_tier();
         completion_dedupe_and_bounds();
         loading_and_held_ownership();
@@ -1834,7 +1867,7 @@ int main() {
         settled_lookup_waits_for_pending();
         transactional_exchange_simulation();
         background_mover_simulation();
-        std::puts("expert_prefetch=PASS groups=28 CUDA=none payload_IO=none");
+        std::puts("expert_prefetch=PASS groups=29 CUDA=none payload_IO=none");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "expert_prefetch=FAIL %s\n", error.what());
