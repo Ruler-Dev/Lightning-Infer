@@ -294,6 +294,90 @@ void sampling_and_contract() {
     rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
 }
 
+void fused_bandwidth_options() {
+    namespace native = models::deepseek_v41;
+    EngineOptions engine;
+    engine.devices = {0, 1};
+    std::map<std::string, std::string> environment;
+    const auto read = [&](std::string_view name) -> std::optional<std::string> {
+        const auto found = environment.find(std::string(name));
+        return found == environment.end() ? std::nullopt : std::optional(found->second);
+    };
+    const auto parse = [&] { return runtime::deepseek_v41_native_options(engine, read); };
+    const auto defaults = parse();
+    require(!defaults.cpu_miss.fused_kernel && defaults.cpu_miss.cpu_bytes_per_second == 0 &&
+                defaults.segment_cpu_miss.size() == 2,
+            "fused bandwidth remains opt-in");
+    for (const auto& segment : defaults.segment_cpu_miss) {
+        require(!segment.fused_kernel && segment.cpu_bytes_per_second == 0,
+                "default segments retain the FLOP model");
+    }
+
+    environment["INFERNIX_DEEPSEEK_CPU_FUSED"] = "1";
+    environment["INFERNIX_DEEPSEEK_CPU_WORKERS"] = "6";
+    environment["INFERNIX_DEEPSEEK_CPU_WORKERS_1"] = "10";
+    const auto measured = parse();
+    require(measured.cpu_miss.cpu_bytes_per_second == native::fused_cpu_bytes_per_second_prior(6) &&
+                measured.segment_cpu_miss[0].cpu_bytes_per_second ==
+                    native::fused_cpu_bytes_per_second_prior(6) &&
+                measured.segment_cpu_miss[1].cpu_bytes_per_second ==
+                    native::fused_cpu_bytes_per_second_prior(10),
+            "absent overrides retain worker-specific fused priors");
+
+    environment["INFERNIX_DEEPSEEK_CPU_BYTES_PER_SECOND"] = "13250000000";
+    const auto global = parse();
+    require(global.cpu_miss.fused_kernel && global.cpu_miss.cpu_bytes_per_second == 13.25e9,
+            "explicit global fused bandwidth is retained");
+    for (const auto& segment : global.segment_cpu_miss) {
+        require(segment.fused_kernel && segment.cpu_bytes_per_second == 13.25e9,
+                "global bandwidth reaches every segment despite different worker counts");
+    }
+
+    environment["INFERNIX_DEEPSEEK_CPU_BYTES_PER_SECOND_1"] = "7000000000";
+    const auto segment_override = parse();
+    require(segment_override.cpu_miss.cpu_bytes_per_second == 13.25e9 &&
+                segment_override.segment_cpu_miss[0].cpu_bytes_per_second == 13.25e9 &&
+                segment_override.segment_cpu_miss[1].cpu_bytes_per_second == 7e9,
+            "segment bandwidth overrides take precedence only on that segment");
+    environment["INFERNIX_DEEPSEEK_CPU_BYTES_PER_SECOND"] = "11750000000";
+    const auto reloaded = parse();
+    require(reloaded.segment_cpu_miss[0].cpu_bytes_per_second == 11.75e9 &&
+                reloaded.segment_cpu_miss[1].cpu_bytes_per_second == 7e9,
+            "reparsed global bandwidth changes propagate without replacing segment overrides");
+
+    environment["INFERNIX_DEEPSEEK_CPU_BYTES_PER_SECOND"] = "0";
+    environment.erase("INFERNIX_DEEPSEEK_CPU_BYTES_PER_SECOND_1");
+    const auto zero = parse();
+    require(zero.cpu_miss.cpu_bytes_per_second == 0 &&
+                zero.segment_cpu_miss[0].cpu_bytes_per_second == 0 &&
+                zero.segment_cpu_miss[1].cpu_bytes_per_second == 0,
+            "explicit zero preserves the FLOP model even with fused execution enabled");
+    environment.erase("INFERNIX_DEEPSEEK_CPU_BYTES_PER_SECOND");
+    environment["INFERNIX_DEEPSEEK_CPU_BYTES_PER_SECOND_0"] = "0";
+    const auto segment_zero = parse();
+    require(segment_zero.segment_cpu_miss[0].cpu_bytes_per_second == 0 &&
+                segment_zero.segment_cpu_miss[1].cpu_bytes_per_second ==
+                    native::fused_cpu_bytes_per_second_prior(10),
+            "explicit segment zero does not disable the other segment's prior");
+    environment.erase("INFERNIX_DEEPSEEK_CPU_BYTES_PER_SECOND_0");
+    environment["INFERNIX_DEEPSEEK_CPU_FUSED"] = "0";
+    environment["INFERNIX_DEEPSEEK_CPU_BYTES_PER_SECOND"] = "13250000000";
+    const auto unfused = parse();
+    require(!unfused.cpu_miss.fused_kernel &&
+                unfused.segment_cpu_miss[0].cpu_bytes_per_second == 13.25e9 &&
+                unfused.segment_cpu_miss[1].cpu_bytes_per_second == 13.25e9,
+            "unfused explicit bandwidth behaviour is unchanged");
+    environment["INFERNIX_DEEPSEEK_CPU_FUSED"] = "1";
+    for (const auto* invalid : {"-1", "nan", "inf"}) {
+        environment["INFERNIX_DEEPSEEK_CPU_BYTES_PER_SECOND"] = invalid;
+        rejects([&] { (void)parse(); });
+        environment["INFERNIX_DEEPSEEK_CPU_BYTES_PER_SECOND"] = "13250000000";
+        environment["INFERNIX_DEEPSEEK_CPU_BYTES_PER_SECOND_1"] = invalid;
+        rejects([&] { (void)parse(); });
+        environment.erase("INFERNIX_DEEPSEEK_CPU_BYTES_PER_SECOND_1");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -314,6 +398,7 @@ int main() {
         score_boundaries();
         options_and_dispatch();
         sampling_and_contract();
+        fused_bandwidth_options();
         std::cout << "DeepSeek Engine adapter CPU checks passed\n";
         return 0;
     } catch (const std::exception& error) {

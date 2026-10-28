@@ -92,7 +92,8 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         }
         cpu.workers              = static_cast<std::uint32_t>(workers);
         cpu.calibration_interval = static_cast<std::uint32_t>(calibration);
-        if (cpu.fused_kernel && !environment(key("CPU_BYTES_PER_SECOND"))) {
+        if (cpu.fused_kernel && !environment(key("CPU_BYTES_PER_SECOND")) &&
+            !environment("INFERNIX_DEEPSEEK_CPU_BYTES_PER_SECOND")) {
             cpu.cpu_bytes_per_second = native::fused_cpu_bytes_per_second_prior(cpu.workers);
         }
         return cpu;

@@ -2,6 +2,7 @@
 #include "models/deepseek_v41/gguf_relocation.h"
 #include "models/deepseek_v41/expert_initial_state.h"
 #include "models/deepseek_v41/expert_reuse_policy.h"
+#include "models/deepseek_v41/finite_guard.h"
 
 #include "core/read_only_file.h"
 #include "core/handoff.h"
@@ -595,8 +596,8 @@ struct SegmentExecution {
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         }
         if (layer != std::numeric_limits<std::int32_t>::max()) {
-            throw std::runtime_error("DeepSeek: nonfinite residual at layer " +
-                                     std::to_string(layer));
+            throw detail::NonfiniteResidual("DeepSeek: nonfinite residual at layer " +
+                                            std::to_string(layer));
         }
     }
 
@@ -2828,19 +2829,7 @@ struct Program::Impl {
     // there first). Segments are inspected in layer order.
     template <typename Function>
     auto guard_finite(Function&& function) {
-        for (auto& segment : segments) {
-            segment->finite_armed = segment->finite_readback = false;
-        }
-        try {
-            return std::forward<Function>(function)();
-        } catch (...) {
-            for (auto& segment : segments) { segment->scope_events.discard(); }
-            std::string message;
-            for (auto& segment : segments) {
-                if (segment->finite_failure(message)) { throw std::runtime_error(message); }
-            }
-            throw;
-        }
+        return detail::guard_finite(segments, std::forward<Function>(function));
     }
 
     struct StepSnapshot {
