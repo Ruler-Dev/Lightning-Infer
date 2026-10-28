@@ -43,7 +43,8 @@ public:
     PrefixStateCache(const PrefixStateCache&) = delete;
     PrefixStateCache& operator=(const PrefixStateCache&) = delete;
 
-    bool capture(std::span<const std::int32_t> tokens, const State& state) {
+    bool capture(std::span<const std::int32_t> tokens, const State& state,
+                 std::uint64_t domain = 0) {
         if (!max_entries_ || !max_bytes_ || !valid_tokens(tokens) ||
             state.position() != tokens.size() || !state.bytes() ||
             last_handle_ == (std::numeric_limits<std::uint64_t>::max)()) {
@@ -56,13 +57,15 @@ public:
             return false;
         }
         prepared->tokens.assign(tokens.begin(), tokens.end());
+        prepared->domain    = domain;
         prepared->path = hash_path(tokens);
         prepared->charge = *charge;
         const auto frontier = static_cast<std::uint32_t>(tokens.size());
         const LookupBase base{tokens, prepared->path, {frontier}};
         for (const auto handle : index_.matches(*this, base)) {
             const auto found = entries_.find(handle);
-            if (found != entries_.end() && found->second->tokens == prepared->tokens) {
+            if (found != entries_.end() && found->second->domain == domain &&
+                found->second->tokens == prepared->tokens) {
                 return false;
             }
         }
@@ -94,22 +97,28 @@ public:
         return true;
     }
 
-    [[nodiscard]] std::optional<Match> lookup(std::span<const std::int32_t> prompt) {
+    [[nodiscard]] std::optional<Match> lookup(std::span<const std::int32_t> prompt,
+                                              std::uint64_t domain = 0) {
         if (prompt.size() <= 1 || !valid_tokens(prompt) || entries_.empty()) {
             increment(stats_.misses);
             return std::nullopt;
         }
         std::uint32_t frontier = 0;
         for (const auto& [handle, entry] : entries_) {
+            if (entry->domain != domain) { continue; }
             frontier = (std::max)(frontier, static_cast<std::uint32_t>(entry->tokens.size()));
         }
         frontier = (std::min)(frontier, static_cast<std::uint32_t>(prompt.size() - 1));
+        if (!frontier) {
+            increment(stats_.misses);
+            return std::nullopt;
+        }
         const auto path = hash_path(prompt.first(frontier));
         const LookupBase base{prompt, path, {frontier}};
         auto best = entries_.end();
         for (const auto handle : index_.matches(*this, base)) {
             const auto found = entries_.find(handle);
-            if (found == entries_.end()) { continue; }
+            if (found == entries_.end() || found->second->domain != domain) { continue; }
             const auto& tokens = found->second->tokens;
             if (tokens.size() > frontier ||
                 !std::equal(tokens.begin(), tokens.end(), prompt.begin())) {
@@ -144,6 +153,7 @@ private:
     struct Entry {
         explicit Entry(const State& protected_state) : state(protected_state) {}
         State state;
+        std::uint64_t domain = 0;
         std::vector<std::int32_t> tokens;
         std::vector<std::uint64_t> path;
         std::uint64_t charge = 0;

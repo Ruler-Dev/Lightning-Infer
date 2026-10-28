@@ -19,6 +19,8 @@
 #include "models/deepseek_v41/prefill_plan.h"
 #include "models/deepseek_v41/prefill_memory.h"
 #include "ops/gguf_decode_fast/projection.h"
+#include "ops/gguf_decode_fast/gemv_v2.h"
+#include "ops/sparse_mqa/candidate.h"
 #include "infernix/ops/block_float_round.h"
 #include "infernix/ops/cast.h"
 #include "infernix/ops/embedding.h"
@@ -272,6 +274,7 @@ struct ProgramState::Impl {
     const Model* model     = nullptr;
     std::uint32_t capacity = 0, position = 0;
     bool attention_fp32 = false;
+    bool attention_fp64_partitioned = false;
     std::uint64_t payload_bytes = 0;
     std::vector<Segment> segments;
 };
@@ -676,6 +679,14 @@ struct SegmentExecution {
 
     void project(const Tensor& input, const std::string& name, Tensor& out) {
         const auto& weight = model.weight(name);
+        if (options.gemv_v2_mode &&
+            (name.ends_with("/attention/query_a") || name.ends_with("/attention/query_b") ||
+             name.ends_with("/attention/kv") || name.ends_with("/attention/output_b")) &&
+            ops::detail::try_gguf_gemv_v2(
+                input, weight, out, stream(),
+                static_cast<ops::detail::GemvV2Mode>(options.gemv_v2_mode))) {
+            return;
+        }
         if (options.fast_dense && input.dtype == DType::BF16 && input.ne[1] == 1) {
             const bool query_a = name.ends_with("/attention/query_a") &&
                                  weight.qtype == QType::GGUF_Q8_0 && weight.n == 1280 &&
@@ -690,7 +701,7 @@ struct SegmentExecution {
                                   weight.qtype == QType::GGUF_Q5_K && weight.n == 5120 &&
                                   weight.k == 8192;
             if ((query_a || kv || query_b || output_b) &&
-                ops::detail::try_gguf_projection_fp32(input, weight, out, stream())) {
+                ops::detail::try_gguf_projection_fp32(input, weight, out, stream(), false)) {
                 return;
             }
         }
@@ -932,12 +943,38 @@ struct SegmentExecution {
         const auto& whole     = model.weight(attention + "output_a");
         const int group_width = c.num_attention_heads * c.head_dim / c.o_groups;
         attention_ops.measure("output_a", stream(), [&] {
+            if (options.gemv_v2_mode && c.o_groups <= 8) {
+                std::array<Weight, 8> weights;
+                std::array<Tensor, 8> inputs;
+                std::array<Tensor, 8> outputs;
+                std::array<ops::detail::GgufGemvProblem, 8> problems;
+                for (std::uint32_t group = 0; group < c.o_groups; ++group) {
+                    auto& part           = weights[group];
+                    part                 = whole;
+                    const auto row_bytes = whole.payload_bytes / whole.n;
+                    part.qdata           = static_cast<const std::byte*>(whole.qdata) +
+                                           group * c.o_lora_rank * row_bytes;
+                    part.n = part.shape[0] = part.padded_shape[0] = c.o_lora_rank;
+                    inputs[group] =
+                        Tensor(static_cast<std::uint16_t*>(output.data) + group * group_width,
+                               DType::BF16, {group_width, 1});
+                    outputs[group] =
+                        matrix(static_cast<float*>(latent.data) + group * c.o_lora_rank,
+                               DType::FP32, c.o_lora_rank);
+                    problems[group] = {&part, &inputs[group], &outputs[group]};
+                }
+                if (ops::detail::try_gguf_gemv_v2_grouped(
+                        std::span(problems).first(c.o_groups), stream(),
+                        static_cast<ops::detail::GemvV2Mode>(options.gemv_v2_mode))) {
+                    return;
+                }
+            }
             if (options.fast_dense && c.o_groups == 8 && group_width == 4096 &&
                 c.o_lora_rank == 1024) {
                 auto grouped = output.reshape({4096, 8});
                 auto result  = latent.reshape({1024, 8});
                 if (ops::detail::try_gguf_grouped_projection_fp32(grouped, whole, result, 8,
-                                                                 stream())) {
+                                                                  stream(), false)) {
                     return;
                 }
             }
@@ -993,6 +1030,14 @@ struct SegmentExecution {
         auto shaped_output = output.reshape(
             {static_cast<int>(c.head_dim), static_cast<int>(c.num_attention_heads), 1});
         attention_ops.measure("sparse_mqa", stream(), [&] {
+            if (options.attention_fp64_partitioned) {
+                ops::detail::sparse_mqa_candidate(
+                    false, shaped_query, window, position, sequence, vector(attention + "sinks"),
+                    c.sliding_window, selected_count ? &latents : nullptr,
+                    selected_count ? &selected_rows : nullptr, 1 / std::sqrt(float(c.head_dim)),
+                    shaped_output, stream(), false, false, false, true);
+                return;
+            }
             ops::sparse_mqa(shaped_query, window, position, sequence, vector(attention + "sinks"),
                             c.sliding_window, selected_count ? &latents : nullptr,
                             selected_count ? &selected_rows : nullptr,
@@ -1179,8 +1224,9 @@ struct SegmentExecution {
              result = alloc(DType::FP32, c.hidden_size), routed = alloc(DType::FP32, c.hidden_size);
         const ExpertBlock shared(model.weight(moe + "shared_gate"), model.weight(moe + "shared_up"),
                                  model.weight(moe + "shared_down"), c.swiglu_limit, options.fast_experts);
-        timed(counters.shared_expert_seconds,
-              [&] { shared.execute(input, gate_up, activation, result, stream()); });
+        timed(counters.shared_expert_seconds, [&] {
+            shared.execute(input, gate_up, activation, result, stream(), options.gemv_v2_mode);
+        });
         device.synchronize();
         counters.host_syncs += 2;
         std::vector<std::int32_t> chosen(c.top_k_experts);
@@ -1213,8 +1259,10 @@ struct SegmentExecution {
                                           remote_expert(layer, id, input, routed);
             if (!remote && !execute_cpu_expert(layer, id, input, routed)) {
                 const auto block = expert(layer, id);
-                timed(counters.routed_compute_seconds,
-                      [&] { block.execute(input, gate_up, activation, routed, stream()); });
+                timed(counters.routed_compute_seconds, [&] {
+                    block.execute(input, gate_up, activation, routed, stream(),
+                                  options.gemv_v2_mode);
+                });
             }
             const auto scale = matrix(static_cast<float*>(weights.data) + route, DType::FP32, 1);
             auto contribution = batch_remote && remote
@@ -1268,8 +1316,9 @@ struct SegmentExecution {
         if (pinned) { CUDA_CHECK(cudaEventRecord(route_event, stream())); }
         const ExpertBlock shared(model.weight(moe + "shared_gate"), model.weight(moe + "shared_up"),
                                  model.weight(moe + "shared_down"), c.swiglu_limit, options.fast_experts);
-        timed(counters.shared_expert_seconds,
-              [&] { shared.execute(input, gate_up, activation, result, stream()); });
+        timed(counters.shared_expert_seconds, [&] {
+            shared.execute(input, gate_up, activation, result, stream(), options.gemv_v2_mode);
+        });
         std::vector<std::int32_t> chosen(top_k);
         if (async) {
             device.flush();
@@ -1324,8 +1373,10 @@ struct SegmentExecution {
                                                        remote_expert(layer, id, input, routed);
                 if (!remote && !execute_cpu_expert(layer, id, input, routed)) {
                     const auto block = expert(layer, id);
-                    timed(counters.routed_compute_seconds,
-                          [&] { block.execute(input, gate_up, activation, routed, stream()); });
+                    timed(counters.routed_compute_seconds, [&] {
+                        block.execute(input, gate_up, activation, routed, stream(),
+                                      options.gemv_v2_mode);
+                    });
                 }
                 const auto scale =
                     matrix(static_cast<float*>(weights.data) + route, DType::FP32, 1);
@@ -1367,8 +1418,9 @@ struct SegmentExecution {
         const auto run_gpu = [&](std::uint32_t route) {
             const auto block = expert(layer, static_cast<std::uint32_t>(chosen[route]));
             auto slot        = column(route);
-            timed(counters.routed_compute_seconds,
-                  [&] { block.execute(input, gate_up, activation, slot, stream()); });
+            timed(counters.routed_compute_seconds, [&] {
+                block.execute(input, gate_up, activation, slot, stream(), options.gemv_v2_mode);
+            });
             done[route] = 1;
         };
         const auto work = cpu_expert_work(input);
@@ -1831,8 +1883,10 @@ struct SegmentExecution {
                           DType::FP32, {int(c.hidden_size), int(count)});
             auto gate_batch       = gate_up.slice(1, 0, count);
             auto activation_batch = activation.slice(1, 0, count);
-            timed(counters.shared_expert_seconds,
-                  [&] { shared.execute(batch, gate_batch, activation_batch, result, stream()); });
+            timed(counters.shared_expert_seconds, [&] {
+                shared.execute(batch, gate_batch, activation_batch, result, stream(),
+                               options.gemv_v2_mode);
+            });
         }
         auto* cache = borrowed ? borrowed : residency.get();
         if (cache) {
@@ -1863,8 +1917,10 @@ struct SegmentExecution {
                 auto gates       = gate_up.slice(1, 0, static_cast<int>(count));
                 auto activations = activation.slice(1, 0, static_cast<int>(count));
                 auto result      = output.slice(1, 0, static_cast<int>(count));
-                timed(counters.routed_compute_seconds,
-                      [&] { block.execute(batch, gates, activations, result, stream()); });
+                timed(counters.routed_compute_seconds, [&] {
+                    block.execute(batch, gates, activations, result, stream(),
+                                  options.gemv_v2_mode);
+                });
                 for (std::size_t row = 0; row < count; ++row) {
                     const auto job = jobs[begin + row];
                     const auto target =
@@ -1931,7 +1987,8 @@ struct SegmentExecution {
             auto gate_batch       = tiles.gate_up.slice(1, 0, count);
             auto activation_batch = tiles.activation.slice(1, 0, count);
             timed(counters.shared_expert_seconds, [&] {
-                shared.execute(batch, gate_batch, activation_batch, result_batch, stream());
+                shared.execute(batch, gate_batch, activation_batch, result_batch, stream(),
+                               options.gemv_v2_mode);
             });
         }
     }
@@ -1965,8 +2022,10 @@ struct SegmentExecution {
                 auto gates       = tiles.gate_up.slice(1, 0, static_cast<int>(count));
                 auto activations = tiles.activation.slice(1, 0, static_cast<int>(count));
                 auto result      = tiles.output.slice(1, 0, static_cast<int>(count));
-                timed(counters.routed_compute_seconds,
-                      [&] { block.execute(batch, gates, activations, result, stream()); });
+                timed(counters.routed_compute_seconds, [&] {
+                    block.execute(batch, gates, activations, result, stream(),
+                                  options.gemv_v2_mode);
+                });
                 for (std::size_t row = 0; row < count; ++row) {
                     const auto job  = jobs[begin + row];
                     const auto slot = placement.slot[std::size_t(job.column) * c.top_k_experts +
@@ -2238,6 +2297,10 @@ struct Program::Impl {
     Impl(const Model& source, std::span<DeviceContext* const> devices, std::uint32_t context,
          Trace trace, Audit audit, ProgramOptions execution_options)
         : model(source), c(source.config()), capacity(context), options(execution_options) {
+        if (options.gemv_v2_mode > 2 ||
+            (options.attention_fp32 && options.attention_fp64_partitioned)) {
+            throw std::invalid_argument("DeepSeek Program: invalid experimental kernel options");
+        }
         if (devices.size() != model.segments().size() || devices.empty() ||
             (!options.segment_experts.empty() &&
              options.segment_experts.size() != devices.size()) ||
@@ -2587,7 +2650,8 @@ struct Program::Impl {
         target.residency->touch(layer, used);
         const auto block = target.expert(layer, id);
         target.timed(target.counters.routed_compute_seconds, [&] {
-            block.execute(activation_input, gates, activated, result, target.stream());
+            block.execute(activation_input, gates, activated, result, target.stream(),
+                          target.options.gemv_v2_mode);
         });
         transfer(worker, owner, result.data, output.data, output.bytes(), HandoffKind::borrowed);
         ++source.counters.borrowed_decode_hits;
@@ -2648,7 +2712,8 @@ struct Program::Impl {
             const auto block = target.expert(layer, static_cast<std::uint32_t>(chosen[route]));
             auto result = results.slice(1, packed_index++, 1);
             target.timed(target.counters.routed_compute_seconds, [&] {
-                block.execute(activation_input, gates, activated, result, target.stream());
+                block.execute(activation_input, gates, activated, result, target.stream(),
+                              target.options.gemv_v2_mode);
             });
         }
         auto output_prefix = output.slice(1, 0, static_cast<int>(hits));
@@ -3009,7 +3074,15 @@ Program::~Program() = default;
 
 void Program::reset() { impl_->reset(); }
 
+std::uint32_t Program::attention_profile() const noexcept {
+    return (impl_->options.attention_fp32 ? 1U : 0U) |
+           (impl_->options.attention_fp64_partitioned ? 2U : 0U);
+}
+
 void Program::set_attention_fp32(bool enabled) {
+    if (enabled && impl_->options.attention_fp64_partitioned) {
+        throw std::invalid_argument("DeepSeek FP32 and partitioned FP64 attention are exclusive");
+    }
     if (impl_->next || impl_->poisoned) {
         throw std::logic_error("DeepSeek precision change requires reset");
     }
@@ -3144,6 +3217,7 @@ ProgramState Program::save_state() const {
     state->model           = &impl_->model;
     state->capacity        = impl_->capacity;
     state->attention_fp32  = impl_->options.attention_fp32;
+    state->attention_fp64_partitioned = impl_->options.attention_fp64_partitioned;
     state->position        = impl_->next;
     std::uint64_t estimate = sizeof(ProgramState::Impl) + 65536;
     state->payload_bytes   = estimate;
@@ -3226,6 +3300,7 @@ void Program::restore_state(const ProgramState& state) {
     const auto* saved = state.impl_.get();
     if (!saved || saved->model != &impl_->model || saved->capacity != impl_->capacity ||
         saved->attention_fp32 != impl_->options.attention_fp32 ||
+        saved->attention_fp64_partitioned != impl_->options.attention_fp64_partitioned ||
         saved->segments.size() != impl_->segments.size() || !saved->position ||
         saved->position > impl_->capacity) {
         throw std::invalid_argument("DeepSeek snapshot: incompatible model/segments/context");
@@ -3540,6 +3615,15 @@ std::uint32_t Program::warm_start_experts(const ExpertClassCache::SavedState& st
 // `apply` below and list its key there. All checks run before the first mutation.
 void Program::update_runtime_options(const ProgramOptions& requested) {
     auto& impl = *impl_;
+    if (impl.next &&
+        requested.attention_fp64_partitioned != impl.options.attention_fp64_partitioned) {
+        throw std::logic_error("DeepSeek attention profile change requires reset");
+    }
+    if (requested.gemv_v2_mode > 2 ||
+        (impl.options.attention_fp32 && requested.attention_fp64_partitioned)) {
+        throw std::invalid_argument(
+            "DeepSeek runtime options: invalid experimental kernel options");
+    }
     if (impl.poisoned) {
         throw std::logic_error("DeepSeek runtime options: reset required after failed execution");
     }
@@ -3577,6 +3661,8 @@ void Program::update_runtime_options(const ProgramOptions& requested) {
         target.profile               = requested.profile || target.profile_attention_ops;
         target.fast_experts          = requested.fast_experts;
         target.fast_dense            = requested.fast_dense;
+        target.gemv_v2_mode               = requested.gemv_v2_mode;
+        target.attention_fp64_partitioned = requested.attention_fp64_partitioned;
         target.reuse_promotions      = requested.reuse_promotions;
         target.check_layer_finite    = requested.check_layer_finite;
         target.batch_borrowed_decode = requested.batch_borrowed_decode;

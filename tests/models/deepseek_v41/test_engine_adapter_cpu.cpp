@@ -220,6 +220,30 @@ void sampling_and_contract() {
     require(native.experts.host_reserve_bytes == (4ULL << 30),
             "DeepSeek defaults to its separate 4 GiB RAM reserve");
     require(!native.attention_fp32, "FP32 attention remains experimental");
+    require(!native.attention_fp64_partitioned && native.gemv_v2_mode == 0,
+            "partitioned FP64 and GEMV v2 remain disabled by default");
+    environment["INFERNIX_DEEPSEEK_ATTENTION_FP64_PARTITIONED"] = "1";
+    environment["INFERNIX_DEEPSEEK_GEMV_V2"]                    = "1";
+    const auto kernels = runtime::deepseek_v41_native_options(engine, read);
+    require(kernels.attention_fp64_partitioned && kernels.gemv_v2_mode == 1,
+            "qualified kernel candidates can be selected independently of fast flags");
+    require(
+        runtime::deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_ATTENTION_FP64_PARTITIONED") &&
+            runtime::deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_GEMV_V2") &&
+            !runtime::deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_GEMV_V2_0"),
+        "kernel candidates are process-request options without segment suffixes");
+    environment["INFERNIX_DEEPSEEK_GEMV_V2"] = "2";
+    require(runtime::deepseek_v41_native_options(engine, read).gemv_v2_mode == 2,
+            "plain GEMV v2 mode is preserved");
+    environment["INFERNIX_DEEPSEEK_GEMV_V2"] = "3";
+    rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
+    environment.erase("INFERNIX_DEEPSEEK_GEMV_V2");
+    environment["INFERNIX_DEEPSEEK_ATTENTION_FP32"] = "1";
+    rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
+    environment.erase("INFERNIX_DEEPSEEK_ATTENTION_FP32");
+    environment["INFERNIX_DEEPSEEK_ATTENTION_FP64_PARTITIONED"] = "2";
+    rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
+    environment.erase("INFERNIX_DEEPSEEK_ATTENTION_FP64_PARTITIONED");
     require(!native.attention_prefill_batch, "batched attention remains experimental");
     environment["INFERNIX_DEEPSEEK_ATTENTION_PREFILL_BATCH"] = "1";
     require(runtime::deepseek_v41_native_options(engine, read).attention_prefill_batch,

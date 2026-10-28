@@ -172,7 +172,17 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
     options.profile = flag("INFERNIX_DEEPSEEK_PROFILE", false) || options.profile_attention_ops;
     options.fast_experts           = flag("INFERNIX_DEEPSEEK_FAST_EXPERTS", false);
     options.fast_dense             = flag("INFERNIX_DEEPSEEK_FAST_DENSE", false);
+    const auto gemv_v2_mode        = unsigned_value("INFERNIX_DEEPSEEK_GEMV_V2", 0);
+    if (gemv_v2_mode > 2) {
+        throw std::invalid_argument("DeepSeek GEMV v2 mode must be 0, 1 or 2");
+    }
+    options.gemv_v2_mode = static_cast<std::uint32_t>(gemv_v2_mode);
+    options.attention_fp64_partitioned =
+        flag("INFERNIX_DEEPSEEK_ATTENTION_FP64_PARTITIONED", false);
     options.attention_fp32 = flag("INFERNIX_DEEPSEEK_ATTENTION_FP32", false);
+    if (options.attention_fp32 && options.attention_fp64_partitioned) {
+        throw std::invalid_argument("DeepSeek FP32 and partitioned FP64 attention are exclusive");
+    }
     options.attention_prefill_batch = flag("INFERNIX_DEEPSEEK_ATTENTION_PREFILL_BATCH", false);
     options.reuse_promotions       = flag("INFERNIX_DEEPSEEK_REUSE_PROMOTIONS", false);
     options.batch_borrowed_decode = flag("INFERNIX_DEEPSEEK_BATCH_BORROWED_DECODE", false);
@@ -261,9 +271,10 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
     if (!key.starts_with(prefix)) { return false; }
     key.remove_prefix(prefix.size());
     // CPU_FUSED (WP1) is process-wide; update_runtime_options sets the CPU library default.
-    static constexpr std::array<std::string_view, 8> global{
-        "PROFILE",          "PROFILE_COUNTERS",      "FAST_EXPERTS",       "FAST_DENSE",
-        "REUSE_PROMOTIONS", "BATCH_BORROWED_DECODE", "CHECK_LAYER_FINITE", "CPU_FUSED"};
+    static constexpr std::array<std::string_view, 10> global{
+        "PROFILE",          "PROFILE_COUNTERS",          "FAST_EXPERTS",       "FAST_DENSE",
+        "REUSE_PROMOTIONS", "BATCH_BORROWED_DECODE",     "CHECK_LAYER_FINITE", "CPU_FUSED",
+        "GEMV_V2",          "ATTENTION_FP64_PARTITIONED"};
     static constexpr std::array<std::string_view, 10> per_segment{
         "CPU_MISS",   "CPU_WORKERS", "CPU_FAST_BLOCKS",          "CPU_GFLOPS",           "GPU_GFLOPS",
         "CPU_LOAD",   "CPU_MARGIN",  "CPU_CALIBRATION_INTERVAL", "PCIE_BYTES_PER_SECOND",

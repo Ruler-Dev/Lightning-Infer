@@ -46,7 +46,8 @@ namespace infernix::ops::detail {
  * routes its 8 groups to one v2 launch in that case.
  */
 [[nodiscard]] bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight,
-                                           Tensor& output, cudaStream_t stream);
+                                            Tensor& output, cudaStream_t stream,
+                                            bool use_gemv_v2 = true);
 
 /**
  * Private, unqualified DeepSeek output_a T=1 candidate, never selected by public
@@ -62,6 +63,6 @@ namespace infernix::ops::detail {
  * state or synchronization; explicit-stream graph capture/replay supported.
  */
 [[nodiscard]] bool try_gguf_grouped_projection_fp32(const Tensor& input, const Weight& weight,
-                                                   Tensor& output, int groups, cudaStream_t stream);
-
+                                                    Tensor& output, int groups, cudaStream_t stream,
+                                                    bool use_gemv_v2 = true);
 }

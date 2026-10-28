@@ -316,6 +316,9 @@ void DeepSeekV41Program::reload_runtime_options(const std::string& token) {
         gate_ids  = artifact::Json::parse(input).get<std::vector<std::int32_t>>();
         reference = logits;
     }
+    const auto attention_profile = (parsed.options.attention_fp32 ? 1U : 0U) |
+                                   (parsed.options.attention_fp64_partitioned ? 2U : 0U);
+    if (attention_profile != native_->attention_profile()) { native_->reset(); }
     native_->update_runtime_options(parsed.options);
     profile_counters_ = parsed.profile_counters;
     profile_          = parsed.options.profile || profile_counters_;

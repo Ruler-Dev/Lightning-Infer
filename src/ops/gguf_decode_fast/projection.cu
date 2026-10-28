@@ -260,7 +260,7 @@ void validate(const Tensor& input, const Weight& weight, const Tensor& output) {
 }
 
 bool try_gguf_grouped_projection_fp32(const Tensor& input, const Weight& weight, Tensor& output,
-                                      int groups, cudaStream_t stream) {
+                                      int groups, cudaStream_t stream, bool use_gemv_v2) {
     if (weight.qtype != QType::GGUF_Q5_K) { return false; }
     require(groups == 8 && weight.n == 8 * 1024 && weight.k == 4096,
             "grouped output_a requires groups=8, weight [8192,4096]");
@@ -278,7 +278,7 @@ bool try_gguf_grouped_projection_fp32(const Tensor& input, const Weight& weight,
     require(disjoint(packed, range(input.data, std::uint64_t(4096) * 8 * 2)) &&
                 disjoint(packed, range(output.data, std::uint64_t(1024) * 8 * 4)),
             "entire grouped weight must be disjoint from activations and output");
-    if (gguf_gemv_v2_mode() != GemvV2Mode::Off) {
+    if (use_gemv_v2 && gguf_gemv_v2_mode() != GemvV2Mode::Off) {
         // GEMV v2: the 8 groups as 8 problems of one launch (bitwise the per-group results).
         const std::size_t group_bytes = std::size_t(1024) * (4096 / block.elements) * block.bytes;
         Weight parts[8];
@@ -309,7 +309,7 @@ bool try_gguf_grouped_projection_fp32(const Tensor& input, const Weight& weight,
 }
 
 bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight, Tensor& output,
-                               cudaStream_t stream) {
+                              cudaStream_t stream, bool use_gemv_v2) {
     switch (weight.qtype) {
     case QType::GGUF_Q8_0:
     case QType::GGUF_IQ1_M:
@@ -324,7 +324,7 @@ bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight, Tensor&
     validate(input, weight, output);
     // GEMV v2 (INFERNIX_DEEPSEEK_GEMV_V2): bitwise-identical T=1 path for IQ2_XXS, IQ2_XS,
     // IQ1_M, Q5_K and Q8_0; anything it does not serve keeps the kernels below.
-    if (input.ne[1] == 1 && gguf_gemv_v2_mode() != GemvV2Mode::Off &&
+    if (use_gemv_v2 && input.ne[1] == 1 && gguf_gemv_v2_mode() != GemvV2Mode::Off &&
         try_gguf_gemv_v2(input, weight, output, stream)) {
         return true;
     }
@@ -386,5 +386,4 @@ bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight, Tensor&
     }
     return true;
 }
-
 }

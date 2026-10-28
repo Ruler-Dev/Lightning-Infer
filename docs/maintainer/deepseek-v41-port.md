@@ -1863,6 +1863,165 @@ tests pass, including finite-error order, bandwidth precedence, peer seed order
 and original-byte RAM admission. No FP32 attention or speculative decode is
 used. The next measured bottleneck is FP64 attention at 119.2932 ms/interval.
 
+## October 28 opt-in attention/GEMV wiring: interrupted B/C/D/D/C/B
+
+The reviewed-fix commit is `e035353b`; residency and the complete A/B evidence
+above are secured by `ca98df25`. The original paused stash `64dbaa7` remains
+untouched. Its tracked/untracked tree union is also preserved as WIP commit
+`95c412d8` on `deepseek-paused-20261028`, without applying it to this branch.
+
+The new model-only options default OFF: `ATTENTION_FP64_PARTITIONED=1` selects
+the existing private double-partitioned sparse MQA candidate for decode;
+`GEMV_V2=1/2` selects fused/plain original-block T=1 projections. Expert gate/up
+are grouped before unchanged SwiGLU and down; attention query_a/query_b/kv,
+grouped output_a and output_b are wired. Unsupported operands keep their prior
+path. Explicit per-Program selection bypasses the legacy process-wide selector.
+FP32 remains OFF; batched prefill attention is unchanged. Snapshot compatibility
+records the attention profile, live state resets before profile changes, and
+prefix lookup/capture use separate profile namespaces under the same shared
+512 MiB and eight-entry limits. Different profiles cannot reuse each other's
+numerical state, even if tested BF16 outputs happen to match.
+
+The selected build and 14 CPU tests pass, including namespace collision,
+empty-domain, shared-budget and retention cases. The external harness passes
+25 CPU/mock tests. One GPU lease starts at 18:13:04, with six preliminary GPU
+gates: attention, original-byte GEMV v2 and integrated expert composition on
+each device. All pass. Attention requires both 111-case success and zero
+partitioned/public BF16 differences; GEMV requires zero mismatches. Expert
+composition checks modes off/fused/plain, fast off/on, eager/graph and fallbacks.
+These results do not establish universal bitidentity for reordered doubles.
+
+The same lease performs exactly one expert fill and starts the requested full
+coding-2k B/C/D/D/C/B sequence. A newly detected external process,
+`EpicOnlineServicesInstallHelper.exe` (PID 52432), makes the guard stop the
+last B during its final test-log turn. No external process is killed and no
+second fill is launched. The canonical report is therefore `complete=false`,
+with overall gate `NOT_EVALUATED`; this is NOT a validated final comparison.
+The earlier complete A/B result remains the reliable baseline evidence.
+
+The following are observations from completed passes only, not a replacement
+for the failed completion criterion. B uses pass 0 only (242 intervals); C
+uses passes 1 and 4, and D uses passes 2 and 3 (484 intervals each). The partial
+last B is excluded rather than pooling a different turn mix. Rates divide
+intervals by summed decode wall time. Last turns means diff plus test-log in
+the last completed pass of that variant. Components are ms/interval; Other
+is wall minus attention/CPU/GPU/upload/writeback, with overlapping spans.
+
+| Variant | Mean tok/s | Last turns tok/s | Attention | CPU | GPU | Other | Gate evidence |
+|---|---:|---:|---:|---:|---:|---:|---|
+| B, one complete pass | 4.8843 | 4.8512 | 119.2047 | 53.6309 | 14.5163 | 17.3842 | Archived PASS; final B incomplete |
+| C, two complete passes | 7.9086 | 7.8958 | 42.5649 | 53.1736 | 14.1212 | 16.5842 | Archived PASS; overall run NOT_EVALUATED |
+| D, two complete passes | 8.7228 | 8.6091 | 34.1693 | 51.6607 | 7.2943 | 21.5173 | Archived PASS; overall run NOT_EVALUATED |
+
+All 42 startup/reload archived records pass bitwise. Exact generated-ID arrays
+match for every completed turn, including the 29 published turns; the final
+B test-log turn has no completion record. Decode expert source reads and the
+maximum monitored spill interval are both zero bytes/token. Upload/writeback
+are zero in the completed measurements. Minimum sampled free physical RAM is
+6,353,022,976 bytes (5.9167 GiB, 95 samples), above 4 GiB. The single initial
+fill reads 132,262,128,512 bytes in 616.734 seconds. Logs and temporary output
+stay on the verified HDD; no production executable, launcher or model changes.
+The observed next bottleneck in D is CPU experts at 51.6607 ms/token.
+
+Evidence: `F:/infernix-deepseek-run-logs/bench-20261028-181304/` and adjacent
+`speed-bcddcb-20261028-console.log`; CPU/build logs are in that HDD root.
+The hard 40-minute lease, 4 GiB reserve, unchanged 64 MiB/token cap and owned
+process cleanup remain enforced. The lease ends after about 25 minutes due
+to interference, not timeout or a relaxed numerical/resource gate. Completing
+the requested balanced comparison requires a newly authorized one-fill run
+after interference is absent. All other implementation scopes remain paused.
+
+### Speed-only continuation and Delta reference, 2026-10-28
+
+The user now authorizes repeated fills and timed leases up to 90 minutes, retaining
+the 4 GiB free-RAM floor and 64 MiB/token decode-spill ceiling. Completion means
+at least 25 decode tok/s on a warmed coding conversation and 300 prefill tok/s
+on at least 8192 actually computed prompt tokens, with identical greedy output
+to the current exact route. Vision, HTTP, Qwen regressions and 17K/50K campaigns
+remain paused. Speculation is explicitly in scope again; the preserved paused
+branch and original stash are not applied wholesale or deleted.
+
+The authorized kernel retry `bench-20261028-214715` passes all six preliminary
+GPU qualifications but is interrupted by a five-second PowerShell/CIM process
+inventory timeout. This is guard infrastructure failure, not numerical PASS or
+FAIL. Its `RESOURCE_STOP` and `NOT_EVALUATED` evidence is retained on HDD; it
+does not validate the balanced B/C/D comparison or justify promoting defaults.
+
+#### Delta: one-page implementation comparison
+
+Read-only clone: `C:/AI/refs/delta-inference-engine`, commit
+`def776c41aa59e7215c8060b0218dd7b45f7d8d8`. The MIT license names Strata's
+contributors and musicurgy; any subsequent substantial source copy must retain
+their notices. No Delta executable, launcher or model is run or installed.
+The following are source findings and published claims, not measurements here.
+
+| Technique and Delta files | Our corresponding files and missing work | Exactness, published gain and port cost |
+|---|---|---|
+| DSpark: `tools/v41/engine/ds41_dspark.hpp`, `ds41_generate.cpp`, `ds41_moe.cpp` (`gpu_run_n_ex`, `run_multi_to_dev`) | `program.cpp::execute_prompt_experts` already groups prompt routes. Current public generation still steps one token; the paused branch contains separate drafter work to review selectively. Verification needs per-position logits, bounded rollback and original token/rank combination order. | Draft proposals may be approximate; accepted tokens must come from the exact target. Published plain-to-DSpark gains are 1.32-1.53x on three biased-routing tests, not proof of bitwise equivalence to our D. High cost: state transactions and a numerically compatible multi-token forward. |
+| Expert tiers and prefetch: `ds41_moe.hpp/.cpp`, `prefetch_multi`, `prefetch_next`, `spec_read` | `expert_residency.cpp`, `expert_prefetch.h`, `program.cpp` already provide RAM/VRAM tiers, peer service and prefetch. Compare DMA overlap and distinct-expert staging rather than replacing the tier manager. | Scheduling hints can be exact if they neither change routing nor operand bytes. One speculative-read experiment regresses 25.56 to 24.97-25.10 tok/s despite high miss coverage; no automatic gain. Medium cost, limited by RAM reserve and links. |
+| CPU experts: `src/kernels/cpu/native_expert.cpp` | `cpu/canonical_expert.cpp`, `canonical_fused_avx2.cpp`, `program.cpp::ffn_pipelined`. Our multi-job kernel exists, but decode overlaps only the first CPU expert with GPU work. | Delta's Q8 activation formats and CPU/GPU rounding are not our BF16/canonical-64 arithmetic. Transfer batching/tiling, not their quantization. The previous D observation attributes 51.66 ms/token to CPU experts; whole-layer overlap addresses that span but cannot remove all of it. Medium cost. |
+| Prefill: `tools/v41/engine/ds41_dense.cpp`, `ds41_moe.cpp`, batched dense/attention and union-of-experts execution | `program.cpp::prefill`, attention prefill path and `execute_prompt_experts`. Grouping exists; attention arithmetic and ownership across both GPUs need qualification before reuse as a verifier. | README claims 410/610 tok/s at 128/192 GB on 25-64K prompts. These are not measurements of our weights, arithmetic or 8K workload. High cost; measure computed tokens divided by prefill wall time, excluding prefix reuse. |
+| GPU topology: Delta's V4.1 tier is single-GPU | Our `DeviceSegment` split and borrowed-expert routes use PRO 4000 plus 5080 without peer DMA. | No published same-system result decides whether the 5080 alone wins. A topology change requires another Engine/fill with equivalent inputs and gates; compare before selecting it. Medium harness cost, possible RAM-capacity regression. |
+| Windows: `Start DeepSeek.bat`, README performance checks | Existing GPU guard checks the power plan; no Windows setting is changed. | Claimed +12% from power plan/HAGS/locked pages together, then +3% from RAM speed, on their PC. Not additive guarantees here. Observe current settings and propose controlled changes; administrator/session/reboot decisions remain with the user. |
+| Route bias: `tools/v41/serve/ds41-windows.json`, router code | No route-bias change is enabled in our exact route. | Default biases 0.28/0.3 alter selected experts; README claims roughly +20%. This is not exact and cannot satisfy this objective. Any future experiment must remain explicitly opt-in. |
+| KV packing: `tools/v41/ggml/kv-fp4.patch`, `--kv-fp4` | Our compressed-state representation must first be compared at the represented-value boundary. | Delta reports bit-exact packing of an already quantized NVFP4/MXFP4 grid, not permission to newly quantize arbitrary BF16 values. Claimed saving is 1.1 GiB at 512K, not an established coding-2k speedup here. Medium cost, lower immediate priority. |
+
+The README's 33 tok/s uses the default model and a Windows 3090 with an expert
+budget emulating 128 GB; the shipped server configuration also enables routing
+bias and temperature 1. Our mixed IST-DAS weights, exact routing, temperature 0,
+two-GPU topology and coding workload differ. Neither the 33 tok/s claim nor the
+published distribution-preserving speculative sampler establishes our required
+bitwise greedy equivalence. Source authorities: Delta `README.md`,
+`docs/DEEPSEEK_V41.md`, `docs/ds4/V41_START_HERE.md`, and the files above, all at
+the recorded commit. The next implementation is chosen from our measured spans,
+not by treating the advertised headline as a transferable speed multiplier.
+
+#### Completed balanced kernel measurement, 2026-10-28 22:51
+
+`F:/infernix-deepseek-run-logs/bench-20261028-222251` completes B/C/D/D/C/B
+in one process and one expert fill, with `complete=true`, no errors and overall
+bitwise gate PASS. The frozen pre-DSpark executable is SHA256
+`a81370c78d76e824a7f74cc7de3b4266ab04fa825dc45c47ded36854657f4a63`.
+Six preliminary GPU kernel/composition qualifications pass; all 42 archived
+startup/reload records pass, and all 30 complete generated-ID arrays match
+exactly by turn. Each variant contributes two passes and 484 decode intervals.
+
+| Variant | Mean tok/s | Last turns tok/s | Attention ms | CPU ms | GPU ms | Other ms | Computed prefill tok/s | Gate |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| B | 4.5016 | 4.7798 | 120.0587 | 55.7939 | 14.7210 | 31.5711 | 7.3814 | PASS |
+| C | 7.4547 | 7.7008 | 42.7794 | 54.8735 | 14.3415 | 22.1499 | 9.1957 | PASS |
+| D | 8.5312 | 8.3490 | 34.0647 | 53.1044 | 7.5363 | 22.5108 | Not qualified | PASS |
+
+Rates use summed intervals divided by summed decode wall time. Last turns are
+diff plus test-log in the last pass of the variant. Other is wall minus the
+displayed attention/CPU/GPU spans; upload and writeback are zero. B's pass means
+are 235.886 and 208.403 ms/token; C's are 138.772 and 129.516, versus D's stable
+117.171 and 117.261. Cold/cache/settle costs therefore affect the baseline:
+the balanced observed gain is 1.895x over B, not a universal speed multiplier.
+The new reliable D mean is 2.2% below the earlier interrupted-run observation
+of 8.7228; that earlier figure is not promoted to a validated final result.
+
+Prefill figures above are aggregate computed-token throughput, not prompt size
+divided by time: B computes 4152 tokens in 562.493 s and C 2538 in 276.000 s.
+Their different prefix reuse makes this an unequal-work prefill comparison,
+not evidence of a prefill kernel gain. D computes only eight new tokens in
+5.258 s and does not qualify long-prefill speed. No >=8192-token prefill target
+has been measured in this run.
+
+The fill reads 128488091808 bytes for 14877 keys in 552.070 s. Minimum sampled
+free RAM is 7565217792 bytes (107 samples), above 4 GiB. Maximum monitored spill
+is 63229952 bytes/token (60.3008 MiB), below the unchanged 64 MiB ceiling.
+Measured D expert source reads are zero bytes/token; B and C still have cold
+expert reads. This is not a claim that all Windows disk activity is zero.
+The authorized 90-minute timed lease ends after approximately 28 minutes and
+releases its lock. No external process is killed and no production file changes.
+
+The next measured bottleneck is CPU experts at 53.1044 ms/token. The selected
+next technique is DSpark target verification grouped by expert, retaining the
+canonical arithmetic and target greedy decisions. Its selectively recovered
+source is unbuilt/unqualified at this checkpoint and is excluded from the
+kernel-wiring commit; no DSpark speedup or 25/300 target completion is claimed.
+
 
 
 

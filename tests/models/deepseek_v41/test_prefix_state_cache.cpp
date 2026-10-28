@@ -55,8 +55,8 @@ std::uint64_t collision_hash(std::uint64_t, std::span<const std::int32_t>,
 }
 
 void expect_match(Cache& cache, const Tokens& prompt, std::uint32_t frontier,
-                   std::uint64_t identity) {
-    const auto match = cache.lookup(prompt);
+                  std::uint64_t identity, std::uint64_t domain = 0) {
+    const auto match = cache.lookup(prompt, domain);
     require(bool(match) == (frontier != 0), "unexpected lookup availability");
     if (match) {
         require(match->reused_tokens == frontier, "not the longest legal frontier");
@@ -91,6 +91,62 @@ void test_longest_exact_prefix(Cache::LookupHash hash) {
     require(cache.capture(tokens({0, (std::numeric_limits<std::int32_t>::max)()}),
                           FakeState(2, 100, 6)), "full positive int32 token range");
     expect_match(cache, tokens({0, (std::numeric_limits<std::int32_t>::max)(), 1}), 2, 6);
+}
+
+void test_domains(Cache::LookupHash hash) {
+    Cache cache(10000, 8, hash);
+    const auto prefix = tokens({10, 20});
+    const auto prompt = tokens({10, 20, 30, 40});
+    require(cache.capture(prefix, FakeState(2, 100, 10)), "capture default domain");
+    require(cache.capture(prefix, FakeState(2, 100, 11), 1),
+            "capture same tokens in another domain");
+    require(cache.capture(tokens({10, 20, 30}), FakeState(3, 100, 12), 1),
+            "capture longer alternate-domain prefix");
+    const auto before = cache.stats();
+    require(!cache.capture(prefix, FakeState(2, 100, 99)), "default-domain duplicate");
+    require(!cache.capture(prefix, FakeState(2, 100, 99), 1), "alternate-domain duplicate");
+    require(cache.stats().captured == before.captured && cache.stats().bytes == before.bytes,
+            "domain duplicates changed global occupancy");
+    for (const std::uint64_t domain : {0, 1, 1, 1, 1, 0}) {
+        expect_match(cache, prompt, domain == 0 ? 2 : 3, domain == 0 ? 10 : 12, domain);
+    }
+    const auto before_empty_domain = cache.stats();
+    expect_match(cache, prompt, 0, 0, 2);
+    require(cache.stats().misses == before_empty_domain.misses + 1 &&
+                cache.stats().hits == before_empty_domain.hits &&
+                cache.stats().entries == before_empty_domain.entries &&
+                cache.stats().bytes == before_empty_domain.bytes,
+            "empty-domain lookup must miss once without touching other domains");
+    const auto maximum = (std::numeric_limits<std::uint64_t>::max)();
+    require(cache.capture(prefix, FakeState(2, 100, 13), maximum), "full-width domain capture");
+    expect_match(cache, prompt, 2, 13, maximum);
+    expect_match(cache, prompt, 2, 10);
+    require(cache.stats().entries == 4 && cache.stats().evicted == 0,
+            "switching domains discarded preserved prefixes");
+
+    Cache bytes(264, 8, hash);
+    require(bytes.capture(prefix, FakeState(2, 100, 20)), "domain byte budget first");
+    require(bytes.capture(prefix, FakeState(2, 100, 21), 1), "domain byte budget second");
+    expect_match(bytes, prompt, 2, 20);
+    require(bytes.capture(prefix, FakeState(2, 100, 22), 2), "domain byte budget third");
+    require(bytes.stats().bytes == 264 && bytes.stats().entries == 2 && bytes.stats().evicted == 1,
+            "domains multiplied the byte budget or bypassed shared retention");
+    expect_match(bytes, prompt, 2, 20);
+    expect_match(bytes, prompt, 0, 0, 1);
+    expect_match(bytes, prompt, 2, 22, 2);
+
+    Cache entries(10000, 1, hash);
+    require(entries.capture(prefix, FakeState(2, 100, 30)), "domain entry budget first");
+    require(entries.capture(prefix, FakeState(2, 100, 31), 1), "domain entry budget second");
+    require(entries.stats().entries == 1 && entries.stats().bytes == 132 &&
+                entries.stats().evicted == 1,
+            "domains multiplied the entry budget");
+    expect_match(entries, prompt, 0, 0);
+    expect_match(entries, prompt, 2, 31, 1);
+    cache.clear();
+    expect_match(cache, prompt, 0, 0);
+    expect_match(cache, prompt, 0, 0, 1);
+    expect_match(cache, prompt, 0, 0, maximum);
 }
 
 void test_bounds_and_refusal() {
@@ -301,6 +357,8 @@ int main() {
     try {
         test_longest_exact_prefix(infernix::runtime::prefix_cache::block_lookup_hash);
         test_longest_exact_prefix(collision_hash);
+        test_domains(infernix::runtime::prefix_cache::block_lookup_hash);
+        test_domains(collision_hash);
         test_bounds_and_refusal();
         test_retention();
         test_protection_and_copy_failure();

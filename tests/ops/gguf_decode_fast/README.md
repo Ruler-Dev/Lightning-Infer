@@ -373,3 +373,32 @@ This is not a public projection dispatch change. Original dense shapes on both G
 
 
 Grouped output_a private gate (2026-10-27): --original-grouped Q5_K FILE OFFSET 1024 4096 8 --benchmark checks all eight original weight groups against eight independent public/baseline projections and independent FP64 dots. One candidate launch replaces eight public launches without changing per-row arithmetic. Both 70-SM devices pass, graph/guards/original-byte checks pass, and the entire 32768-byte FP32 output is cross-device bit-identical. Warm reused-weight medians: PRO 156.092499 -> 91.155502 us (1.71x); 5080 114.880005 -> 61.585503 us (1.87x). Seven alternating paired 64-launch samples. Logs: external phase4-dense-20261027-053155 and -053211. Not selected by Model/Program yet; no end-to-end speedup claim.
+
+## October 28 model-only GEMV v2 wiring
+
+`INFERNIX_DEEPSEEK_GEMV_V2=0` remains the default; `1` selects fused exact
+decode and `2` selects plain decode. Native options are validated and reloaded
+between requests, independently for each Program. No process-global mode is
+mutated. At T=1, ExpertBlock submits gate and up together, followed by SwiGLU
+and down. Dense attention uses v2 for query_a, query_b, kv, output_b, and one
+grouped output_a submission. Unsupported operands retain the previous path.
+Prefill matrices with T>1 retain their previous implementation.
+
+Build `infernix_gguf_gemv_v2_test` and run `--device N --originals --model-dir
+MODEL_DIRECTORY` under the GPU guard for each device. Require zero mismatches,
+not just process success. `infernix_deepseek_v41_expert_test` with
+`INFERNIX_TEST_CUDA_DEVICE=N` checks the integrated expert composition with
+modes off/fused/plain. Primitive results
+do not replace the archived model gate and identical generated IDs at every
+pass of the single-fill B/C/D/D/C/B run.
+
+`INFERNIX_DEEPSEEK_ATTENTION_FP64_PARTITIONED=1` selects the private
+partitioned FP64 decode attention candidate; its default is zero and it cannot
+be combined with FP32 attention. Batched prefill attention is unchanged.
+This changes double reduction order: prior observed BF16 identity must be
+revalidated by the model gate, not treated as a universal arithmetic proof.
+Snapshots record the attention profile and reject mismatches. The bounded
+prefix cache keeps profiles in separate namespaces under its existing shared
+byte and entry limits; switching attention resets the live native state, not
+the expert fill. Legacy projection fallbacks bypass their process-wide v2
+selector, so a prior mode cannot leak into a later Program or reload.

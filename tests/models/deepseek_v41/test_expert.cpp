@@ -7,6 +7,8 @@
 #include "ops/op_tester.h"
 
 #include <array>
+#include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <set>
 #include <tuple>
@@ -100,7 +102,9 @@ void qualify(const Matrix& gate, const Matrix& up, const Matrix& down, int token
     const auto actual_gate_up = from_device<float>(projected.data, std::size_t(2) * width * tokens);
     const auto actual_activation =
         from_device<std::uint16_t>(activation.data, std::size_t(width) * tokens);
-    const auto actual = from_device<float>(out.data, std::size_t(hidden) * tokens);
+    const auto actual        = from_device<float>(out.data, std::size_t(hidden) * tokens);
+    const auto gate_up_words = from_device<std::uint32_t>(projected.data, actual_gate_up.size()),
+               output_words  = from_device<std::uint32_t>(out.data, actual.size());
     product(gate, input, actual_gate_up, tokens, 2 * width, 0);
     product(up, input, actual_gate_up, tokens, 2 * width, width);
     std::vector<float> represented(actual_activation.size());
@@ -162,6 +166,53 @@ void qualify(const Matrix& gate, const Matrix& up, const Matrix& down, int token
                                actual_activation.begin() + std::size_t(token) * width),
                 "expert single-column and batch outputs differ");
     }
+    for (const int mode : {0, 1, 2}) {
+        for (const bool fast_projection : {false, true}) {
+            const ExpertBlock selected_expert(gate_view, up_view, down_view, limit,
+                                              fast_projection);
+            const auto selected_launch = [&](cudaStream_t selected_stream) {
+                selected_expert.execute(x, projected, activation, out, selected_stream, mode);
+            };
+            const auto check_bits = [&] {
+                require(from_device<std::uint32_t>(projected.data, gate_up_words.size()) ==
+                                gate_up_words &&
+                            from_device<std::uint16_t>(activation.data, actual_activation.size()) ==
+                                actual_activation &&
+                            from_device<std::uint32_t>(out.data, output_words.size()) ==
+                                output_words,
+                        "expert GEMV v2 mode/fast flag changed gate/up, BF16 activation or output "
+                        "bits");
+            };
+            const auto poison = [&] {
+                gate_up.fill(0xff);
+                middle.fill(0xff);
+                output.fill(0xff);
+            };
+            poison();
+            selected_launch(nullptr);
+            cuda_synchronize();
+            check_bits();
+            cudaStream_t selected_stream = nullptr;
+            cuda_check(cudaStreamCreateWithFlags(&selected_stream, cudaStreamNonBlocking),
+                       "expert GEMV v2 graph stream");
+            try {
+                DecodeGraphDefinition definition;
+                DecodeGraphExecutable executable;
+                definition.capture(selected_stream, [&] { selected_launch(selected_stream); });
+                executable.instantiate(definition);
+                for (int repeat = 0; repeat < 3; ++repeat) {
+                    poison();
+                    executable.launch(selected_stream);
+                    cuda_synchronize(selected_stream);
+                    check_bits();
+                }
+            } catch (...) {
+                (void)cudaStreamDestroy(selected_stream);
+                throw;
+            }
+            cuda_check(cudaStreamDestroy(selected_stream), "destroy expert GEMV v2 graph stream");
+        }
+    }
     require(from_device<std::byte>(device_gate, gate.bytes.size()) == gate.bytes &&
                 from_device<std::byte>(device_up, up.bytes.size()) == up.bytes &&
                 from_device<std::byte>(device_down, down.bytes.size()) == down.bytes,
@@ -183,23 +234,37 @@ void qualify(const Matrix& gate, const Matrix& up, const Matrix& down, int token
     auto wrong_input = x;
     wrong_input.ne[0] += 1;
     rejects([&] { expert.execute(wrong_input, projected, activation, out, nullptr); });
+    rejects([&] { expert.execute(x, projected, activation, out, nullptr, -1); });
+    rejects([&] { expert.execute(x, projected, activation, out, nullptr, 3); });
     ++cases;
     std::printf("Native expert H=%d W=%d T=%d formats=%u/%u/%u zero=%d: FP64 stages, BF16 seams, "
-                "graphs, batch PASS\n",
+                "graphs, batch, bitwise GEMV v2 OFF/Fused/Plain fast=0/1 PASS\n",
                 hidden, width, tokens, unsigned(gate.geometry.format), unsigned(up.geometry.format),
                 unsigned(down.geometry.format), zero);
 }
 
-Matrix synthetic(int rows, int columns, int seed) {
+Matrix synthetic(int rows, int columns, int seed, QType format = QType::GGUF_Q8_0) {
     auto geometry = weight_geometry(
-        QType::GGUF_Q8_0, QuantLayout::GgufBlocks,
+        format, QuantLayout::GgufBlocks,
         std::array<std::uint64_t, 2>{static_cast<unsigned>(rows), static_cast<unsigned>(columns)});
     std::vector<std::byte> bytes(geometry.bytes);
+    const auto block          = gguf_block_shape(format);
     const std::uint16_t scale = 0x2800;
-    for (std::size_t offset = 0; offset < bytes.size(); offset += 34) {
-        std::memcpy(bytes.data() + offset, &scale, 2);
-        for (std::size_t code = 2; code < 34; ++code) {
+    for (std::size_t offset = 0; offset < bytes.size(); offset += block.bytes) {
+        for (std::size_t code = 0; code < block.bytes; ++code) {
             bytes[offset + code] = std::byte((offset * 7 + code * 13 + seed) % 256);
+        }
+        if (format == QType::GGUF_IQ1_M) {
+            for (int part = 0; part < 4; ++part) {
+                std::uint16_t word;
+                auto* packed = bytes.data() + offset + 48 + 2 * part;
+                std::memcpy(&word, packed, 2);
+                word = (word & 0x0fffU) | (((scale >> (4 * part)) & 15U) << 12);
+                std::memcpy(packed, &word, 2);
+            }
+        } else {
+            std::memcpy(bytes.data() + offset, &scale, 2);
+            if (format == QType::GGUF_Q5_K) { std::memcpy(bytes.data() + offset + 2, &scale, 2); }
         }
     }
     return {std::move(geometry), std::move(bytes)};
@@ -240,6 +305,7 @@ void actual(const std::filesystem::path& path) {
             continue;
         }
         const auto gate = read(stored.gate), up = read(stored.up), down = read(stored.down);
+        qualify(gate, up, down, 1, false);
         qualify(gate, up, down, 3, false);
         std::printf("Original expert layer=%u expert=0 stored_bytes=%llu: PASS\n", layer,
                     static_cast<unsigned long long>(stored.bytes()));
@@ -261,6 +327,24 @@ int main(int argc, char** argv) {
                    down = synthetic(256, 256, 13);
         qualify(gate, up, down, 1, true);
         qualify(gate, up, down, 17, false);
+        for (const auto format : {QType::GGUF_IQ1_M, QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS,
+                                  QType::GGUF_Q5_K, QType::GGUF_Q8_0}) {
+            qualify(synthetic(256, 256, 1, format), synthetic(256, 256, 7, format),
+                    synthetic(256, 256, 13, format), 1, false);
+        }
+        const auto unsupported = synthetic(256, 256, 19, QType::GGUF_IQ2_S);
+        qualify(unsupported, unsupported, unsupported, 1, false);
+        qualify(synthetic(256, 256, 1, QType::GGUF_IQ2_XXS),
+                synthetic(256, 256, 7, QType::GGUF_IQ2_XS), down, 1, false);
+        qualify(gate, up, unsupported, 1, false);
+        qualify(synthetic(2304, 5120, 1, QType::GGUF_Q5_K),
+                synthetic(2304, 5120, 7, QType::GGUF_Q5_K),
+                synthetic(5120, 2304, 13, QType::GGUF_Q5_K), 1, false);
+        qualify(synthetic(256, 32768, 1), synthetic(256, 32768, 7), synthetic(32768, 256, 13), 1,
+                false);
+        qualify(synthetic(256, 256, 1, QType::GGUF_IQ2_XS),
+                synthetic(256, 256, 7, QType::GGUF_IQ2_XS),
+                synthetic(256, 256, 13, QType::GGUF_IQ2_XS), 6, false);
         if (argc == 2) { actual(argv[1]); }
         std::printf("Expert block qualification: PASS; %d cases; worst FP64 ratios projection=%.9g "
                     "activation=%.9g\n",

@@ -2,6 +2,7 @@
 
 #include "infernix/ops/moe_gates.h"
 #include "infernix/ops/projection_fp32.h"
+#include "ops/gguf_decode_fast/gemv_v2.h"
 #include "ops/gguf_decode_fast/projection.h"
 
 #include <cmath>
@@ -41,28 +42,46 @@ ExpertBlock::ExpertBlock(Weight gate, Weight up, Weight down, float limit, bool 
 }
 
 void ExpertBlock::execute(const Tensor& input, Tensor& gate_up, Tensor& activation, Tensor& output,
-                          cudaStream_t stream) const {
+                          cudaStream_t stream, int gemv_v2_mode) const {
+    if (gemv_v2_mode < 0 || gemv_v2_mode > 2) {
+        throw std::invalid_argument("DeepSeek expert: GEMV v2 mode must be 0, 1 or 2");
+    }
     const int tokens = input.ne[1], width = gate_.n, hidden = gate_.k;
     matrix(input, DType::BF16, hidden, tokens);
     matrix(gate_up, DType::FP32, 2 * width, tokens);
     matrix(activation, DType::BF16, width, tokens);
     matrix(output, DType::FP32, hidden, tokens);
     const auto project = [&](const Tensor& source, const Weight& weight, Tensor& target) {
-        const bool shape = (weight.n == 2304 && weight.k == 5120) ||
-                           (weight.n == 5120 && weight.k == 2304);
+        const bool shape =
+            (weight.n == 2304 && weight.k == 5120) || (weight.n == 5120 && weight.k == 2304);
         const bool format = weight.qtype == QType::GGUF_IQ1_M ||
                             weight.qtype == QType::GGUF_IQ2_XXS ||
-                            weight.qtype == QType::GGUF_IQ2_XS ||
-                            weight.qtype == QType::GGUF_Q5_K;
+                            weight.qtype == QType::GGUF_IQ2_XS || weight.qtype == QType::GGUF_Q5_K;
         const bool measured = source.ne[1] > 1 || weight.qtype == QType::GGUF_IQ1_M ||
                               weight.qtype == QType::GGUF_IQ2_XS ||
                               (weight.qtype == QType::GGUF_Q5_K && weight.n == 5120);
         if (fast_projection_ && shape && format && measured && source.ne[1] <= 6 &&
-            ops::detail::try_gguf_projection_fp32(source, weight, target, stream)) {
+            ops::detail::try_gguf_projection_fp32(source, weight, target, stream, false)) {
             return;
         }
         ops::projection_fp32(source, weight, target, stream);
     };
+    if (tokens == 1 && gemv_v2_mode != 0) {
+        const auto mode = static_cast<ops::detail::GemvV2Mode>(gemv_v2_mode);
+        auto* projected = static_cast<float*>(gate_up.data);
+        Tensor gate(projected, DType::FP32, {width, 1}),
+            up(projected + width, DType::FP32, {width, 1});
+        const ops::detail::GgufGemvProblem both[] = {{&gate_, &input, &gate}, {&up_, &input, &up}};
+        if (!ops::detail::try_gguf_gemv_v2_grouped(both, stream, mode)) {
+            project(input, gate_, gate);
+            project(input, up_, up);
+        }
+        ops::clamped_swiglu(gate_up, limit_, nullptr, 1, activation, stream);
+        if (!ops::detail::try_gguf_gemv_v2(activation, down_, output, stream, mode)) {
+            project(activation, down_, output);
+        }
+        return;
+    }
     for (int token = 0; token < tokens; ++token) {
         Tensor row(static_cast<std::byte*>(input.data) + std::int64_t(token) * hidden * 2,
                    DType::BF16, {hidden, 1});

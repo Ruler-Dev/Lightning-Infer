@@ -91,7 +91,7 @@ DeepSeekV41Program::inspect_source(const contract::RequestBasePlan& base,
     if (checkpoint) { return {}; }
     contract::SourceCandidate source;
     if (base.options.allow_prefix_reuse) {
-        if (auto match = generation_->cache.lookup(base.tokens)) {
+        if (auto match = generation_->cache.lookup(base.tokens, native_->attention_profile())) {
             source.reused_tokens = match->reused_tokens;
         }
     }
@@ -117,7 +117,7 @@ contract::BindingReservation DeepSeekV41Program::start_binding(
     }
     std::optional<native::ProgramState> protected_state;
     if (source.reused_tokens) {
-        auto match = state.cache.lookup(base.tokens);
+        auto match = state.cache.lookup(base.tokens, native_->attention_profile());
         if (!match || match->reused_tokens != source.reused_tokens) {
             return {.reserved = false, .source_valid = false};
         }
@@ -234,7 +234,7 @@ contract::PrefillProgress DeepSeekV41Program::advance_prefill(contract::Sequence
         try {
             const auto snapshot = native_->save_state();
             state.cache.capture(std::span<const TokenId>(state.base.tokens).first(state.frontier),
-                                snapshot);
+                                snapshot, native_->attention_profile());
         } catch (const std::bad_alloc&) {
         } catch (const native::ProgramStateCapacityError&) {}
     }

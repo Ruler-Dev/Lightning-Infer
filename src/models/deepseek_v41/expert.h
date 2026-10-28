@@ -12,7 +12,7 @@ public:
     ExpertBlock(Weight gate, Weight up, Weight down, float limit, bool fast_projection = false);
 
     void execute(const Tensor& input, Tensor& gate_up, Tensor& activation, Tensor& output,
-                 cudaStream_t stream) const;
+                 cudaStream_t stream, int gemv_v2_mode = 0) const;
 
 private:
     Weight gate_, up_, down_;

@@ -74,6 +74,8 @@ struct ProgramOptions {
     bool profile_attention_ops           = false;
     bool fast_experts                    = false;
     bool fast_dense                      = false;
+    std::uint32_t gemv_v2_mode           = 0;
+    bool attention_fp64_partitioned      = false;
     bool attention_fp32                  = false;
     bool attention_prefill_batch         = false;
     bool reuse_promotions                = false;
@@ -153,6 +155,7 @@ public:
     Program(const Program&)            = delete;
     Program& operator=(const Program&) = delete;
     void reset();
+    std::uint32_t attention_profile() const noexcept;
     void set_attention_fp32(bool enabled);
     void set_attention_prefill_batch(bool enabled);
     ProgramState save_state() const;
