@@ -81,6 +81,24 @@ __global__ void swiglu_kernel(const float* input, std::int64_t input_pitch, int 
     }
 }
 
+__global__ void swiglu_fp32_kernel(const float* input, std::int64_t input_pitch, int width,
+                                  std::int64_t elements, float limit, const float* scale,
+                                  int rows_per_scale, const float* output_scale, float* out,
+                                  std::int64_t output_pitch) {
+    for (auto index = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x; index < elements;
+         index += std::int64_t(gridDim.x) * blockDim.x) {
+        const auto row = index / width;
+        const int feature = int(index % width);
+        const float factor = scale ? scale[row / rows_per_scale] : 1.0F;
+        const float gate = __fmul_rn(input[row * input_pitch + feature], factor);
+        const float up = __fmul_rn(input[row * input_pitch + width + feature], factor);
+        float product = __fmul_rn(portable_silu(fminf(gate, limit)),
+                                  fminf(fmaxf(up, -limit), limit));
+        if (output_scale) { product = __fmul_rn(product, output_scale[row]); }
+        out[row * output_pitch + feature] = product;
+    }
+}
+
 }
 
 void sqrt_softplus_topk(const Tensor& logits, const Tensor& bias, std::int32_t top_k, float scale,
@@ -118,6 +136,29 @@ void clamped_swiglu(const Tensor& input, float limit, const Tensor* scale,
         static_cast<const float*>(input.data), input.nb[1] / sizeof(float), width, elements, limit,
         scale == nullptr ? nullptr : static_cast<const float*>(scale->data), rows_per_scale,
         static_cast<__nv_bfloat16*>(out.data), out.nb[1] / sizeof(__nv_bfloat16));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void clamped_swiglu_fp32(const Tensor& input, float limit, const Tensor* scale,
+                         std::int32_t rows_per_scale, Tensor& out, cudaStream_t stream,
+                         const Tensor* output_scale) {
+    const int width = out.ne[0], rows = out.ne[1];
+    if (!std::isfinite(limit) || limit <= 0 || rows_per_scale <= 0) {
+        throw std::invalid_argument("clamped_swiglu FP32: invalid limit or scale grouping");
+    }
+    matrix(input, DType::FP32, std::int64_t(width) * 2, rows, false);
+    matrix(out, DType::FP32, width, rows, false);
+    if (scale) {
+        matrix(*scale, DType::FP32, 1 + (std::int64_t(rows) - 1) / rows_per_scale, 1, true);
+    }
+    if (output_scale) { matrix(*output_scale, DType::FP32, rows, 1, true); }
+    const auto elements = std::int64_t(width) * rows;
+    const auto blocks = int(std::min<std::int64_t>((elements + 255) / 256, 65535));
+    swiglu_fp32_kernel<<<blocks, 256, 0, stream>>>(static_cast<const float*>(input.data),
+        input.nb[1] / 4, width, elements, limit,
+        scale ? static_cast<const float*>(scale->data) : nullptr, rows_per_scale,
+        output_scale ? static_cast<const float*>(output_scale->data) : nullptr,
+        static_cast<float*>(out.data), out.nb[1] / 4);
     CUDA_CHECK(cudaGetLastError());
 }
 

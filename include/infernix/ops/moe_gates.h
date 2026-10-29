@@ -43,4 +43,17 @@ void sqrt_softplus_topk(const Tensor& logits, const Tensor& bias, std::int32_t t
 void clamped_swiglu(const Tensor& input, float limit, const Tensor* scale,
                     std::int32_t rows_per_scale, Tensor& out, cudaStream_t stream);
 
+/**
+ * FP32 SwiGLU variant: g=input[i,r]*a, u=input[W+i,r]*a, then
+ * out=SiLU(min(g,limit))*clamp(u,-limit,limit), without BF16 activation casts.
+ * Same input/scale geometry as clamped_swiglu, FP32 out [W,R].
+ * Optional contiguous FP32 output_scale [R] multiplies each completed product
+ * before storage, with a separate FP32 multiplication (no activation cast).
+ * FP64 formula oracle: 3e-6 absolute plus 3e-6 relative error for finite products.
+ * Disjoint operands, no allocation/workspace, stream ordered and capture safe.
+ */
+void clamped_swiglu_fp32(const Tensor& input, float limit, const Tensor* scale,
+                         std::int32_t rows_per_scale, Tensor& out, cudaStream_t stream,
+                         const Tensor* output_scale = nullptr);
+
 }

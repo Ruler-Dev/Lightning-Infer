@@ -499,7 +499,7 @@ bool tall_route(int rows, int columns, int min_columns, detail::ProjectionRoute 
 } // namespace
 
 void projection_fp32(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
-    if (weight.qtype == QType::FP32) {
+    if (weight.qtype == QType::FP32 || (weight.qtype == QType::BF16 && x.dtype == DType::FP32)) {
         detail::projection_direct_f32(x, weight, out, stream);
         return;
     }

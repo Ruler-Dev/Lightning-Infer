@@ -2,6 +2,7 @@
 
 #include "models/deepseek_v41/frontend/execution_adapter.h"
 #include "models/deepseek_v41/program.h"
+#include "models/deepseek_v41/dspark_program.h"
 #include "runtime/contract/resources.h"
 #include "runtime/engine/deepseek_v41_native_options.h"
 #include "runtime/engine/deepseek_v41_runtime_types.h"
@@ -37,6 +38,7 @@ using DeepSeekRecordedEnvironment = std::map<std::string, std::optional<std::str
 
 struct DeepSeekParsedEnvironment {
     models::deepseek_v41::ProgramOptions options;
+    DeepSeekDSparkOptions dspark;
     DeepSeekRecordedEnvironment keys;
     // INFERNIX_DEEPSEEK_PROFILE_COUNTERS=1: emit cumulative counter snapshots even when timing
     // scopes (INFERNIX_DEEPSEEK_PROFILE) are off.
@@ -217,6 +219,10 @@ private:
     deepseek_v41_contract::PendingBatch sample_pending(std::span<const float>);
     const std::uint32_t capacity_;
     const std::uint32_t vocab_size_;
+    bool dspark_active_ = false;
+    std::uint32_t dspark_draft_tokens_ = 5;
+    std::unique_ptr<models::deepseek_v41::DSparkModel> dspark_model_;
+    std::unique_ptr<models::deepseek_v41::DSparkProgram> dspark_;
     std::unique_ptr<models::deepseek_v41::Program> native_;
 };
 

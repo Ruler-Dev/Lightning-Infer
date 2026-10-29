@@ -318,6 +318,95 @@ void sampling_and_contract() {
     rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
 }
 
+void dspark_verify_cpu_expert_options() {
+    namespace native = models::deepseek_v41;
+    require(native::ProgramToggles{}.verify_cpu_experts,
+            "qualified verification CPU experts default on in ProgramToggles");
+    EngineOptions engine;
+    engine.devices = {0, 1};
+    std::map<std::string, std::string> environment;
+    const auto read = [&](std::string_view name) -> std::optional<std::string> {
+        const auto found = environment.find(std::string(name));
+        return found == environment.end() ? std::nullopt : std::optional(found->second);
+    };
+    const auto parse = [&] { return runtime::deepseek_v41_native_options(engine, read); };
+    constexpr auto key = "INFERNIX_DEEPSEEK_DSPARK_VERIFY_CPU_EXPERTS";
+    require(parse().toggles.verify_cpu_experts, "qualified verification CPU experts default on");
+    environment["INFERNIX_DEEPSEEK_DECODE_PIPELINE"] = "1";
+    require(parse().toggles.verify_cpu_experts,
+            "decode pipeline preserves qualified verification CPU experts");
+    for (const auto value : {"1", "0", "1", "0"}) {
+        environment[key] = value;
+        const auto options = parse();
+        require(options.toggles.verify_cpu_experts == (std::string_view(value) == "1") &&
+                    options.toggles.async_routing && options.toggles.cpu_lane_io &&
+                    options.toggles.cpu_lane_overlap,
+                "verification CPU experts toggle independently without disabling the pipeline");
+    }
+    for (const auto value : {"", "2", "-1", "+1", "00", "01", "true", "false", "1.0", " 1",
+                             "1 ", "1x"}) {
+        environment[key] = value;
+        rejects([&] { (void)parse(); });
+    }
+    environment.erase(key);
+    require(parse().toggles.verify_cpu_experts, "unsetting verification CPU experts restores on");
+    require(runtime::deepseek_v41_runtime_switchable(key),
+            "verification CPU experts can be reloaded between requests");
+    require(!runtime::deepseek_v41_runtime_switchable(
+                "INFERNIX_DEEPSEEK_DSPARK_VERIFY_CPU_EXPERTS_0"),
+            "verification CPU experts is a global runtime switch");
+}
+
+void dspark_runtime_options() {
+    EngineOptions engine;
+    engine.artifact_path = "synthetic.infernix";
+    std::map<std::string, std::string> environment;
+    const auto read = [&](std::string_view name) -> std::optional<std::string> {
+        const auto found = environment.find(std::string(name));
+        return found == environment.end() ? std::nullopt : std::optional(found->second);
+    };
+    const auto parse = [&] { return runtime::deepseek_v41_dspark_options(read, &engine); };
+    require(!parse().enabled, "DSpark remains disabled without an explicit backend");
+    environment["INFERNIX_DEEPSEEK_DSPARK_ACTIVE"] = "1";
+    rejects([&] { (void)parse(); });
+    environment["INFERNIX_DEEPSEEK_DSPARK_ACTIVE"] = "0";
+    require(!parse().enabled && !parse().active, "inactive does not load a drafter");
+    environment["INFERNIX_DEEPSEEK_DSPARK_ACTIVE"] = "2";
+    rejects([&] { (void)parse(); });
+    environment.erase("INFERNIX_DEEPSEEK_DSPARK_ACTIVE");
+    environment["INFERNIX_DEEPSEEK_DSPARK"] = "1";
+    rejects([&] { (void)parse(); });
+    environment["INFERNIX_DEEPSEEK_DSPARK_PATH"] = "draft.gguf";
+    require(parse().enabled && parse().active && parse().path == "draft.gguf",
+            "explicit environment enables a drafter with its path");
+    environment["INFERNIX_DEEPSEEK_DSPARK"] = "2";
+    rejects([&] { (void)parse(); });
+    environment.clear();
+    engine.speculative.backend = SpeculativeBackend::DSpark;
+    engine.speculative.draft_model = "draft.gguf";
+    const auto normalized = runtime::normalize_deepseek_v41_options(engine);
+    require(normalized.speculative.backend == SpeculativeBackend::DSpark &&
+                normalized.speculative.draft_tokens == 5,
+            "explicit public DSpark selects the bounded default window");
+    require(parse().enabled && parse().active && parse().path == "draft.gguf",
+            "public backend loads the requested drafter");
+    environment["INFERNIX_DEEPSEEK_DSPARK_ACTIVE"] = "0";
+    require(parse().enabled && !parse().active,
+            "runtime off retains the loaded drafter for same-fill comparison");
+    require(runtime::deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_DSPARK_ACTIVE") &&
+                !runtime::deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_DSPARK_PATH"),
+            "only activation can change without a new fill");
+    environment["INFERNIX_DEEPSEEK_DSPARK"] = "0";
+    rejects([&] { (void)parse(); });
+    environment.erase("INFERNIX_DEEPSEEK_DSPARK");
+    environment["INFERNIX_DEEPSEEK_DSPARK_PATH"] = "another.gguf";
+    rejects([&] { (void)parse(); });
+    environment.clear();
+    engine.purpose = EnginePurpose::CausalScoring;
+    rejects([&] { (void)parse(); });
+    rejects([&] { runtime::validate_deepseek_v41_options(engine); });
+}
+
 void fused_bandwidth_options() {
     namespace native = models::deepseek_v41;
     EngineOptions engine;
@@ -422,6 +511,8 @@ int main() {
         score_boundaries();
         options_and_dispatch();
         sampling_and_contract();
+        dspark_verify_cpu_expert_options();
+        dspark_runtime_options();
         fused_bandwidth_options();
         std::cout << "DeepSeek Engine adapter CPU checks passed\n";
         return 0;

@@ -5,6 +5,7 @@
 #include "models/deepseek_v41/cpu_miss_policy.h"
 #include "infernix/types.h"
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -24,6 +25,18 @@ struct SublayerTrace {
     std::span<const float> before, input, output, pre, post, comb, after;
     std::span<const std::int32_t> routes;
     std::span<const float> route_weights;
+};
+
+inline constexpr std::uint32_t dspark_tap_history = 129;
+
+struct DSparkTap {
+    std::uint32_t position = 0;
+    std::array<std::vector<float>, 3> means;
+};
+
+struct DSparkTargetTaps {
+    std::uint32_t begin = 0, tokens = 0;
+    std::vector<float> values;
 };
 
 // Exact execution-schedule switches (WP3). Each one changes only when the host waits and where an
@@ -59,6 +72,7 @@ struct ProgramToggles {
     // for a chunk only when the owner's extra routed slots do not shrink that chunk
     // (INFERNIX_DEEPSEEK_PREFILL_LOCAL_MOE).
     bool prefill_local_moe = false;
+    bool verify_cpu_experts = true;
 };
 
 struct ProgramOptions {
@@ -78,6 +92,7 @@ struct ProgramOptions {
     bool attention_fp64_partitioned      = false;
     bool attention_fp32                  = false;
     bool attention_prefill_batch         = false;
+    bool dspark_taps                     = false;
     bool reuse_promotions                = false;
     bool layer_walk_prefill              = false;
     int prefill_moe_device               = -1;
@@ -143,6 +158,21 @@ private:
     friend class Program;
 };
 
+class ProgramRollbackState {
+public:
+    ProgramRollbackState() = default;
+    std::uint32_t position() const noexcept;
+    std::uint64_t bytes() const noexcept;
+
+    explicit operator bool() const noexcept;
+private:
+    struct Impl;
+    std::shared_ptr<Impl> impl_;
+
+    explicit ProgramRollbackState(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
+    friend class Program;
+};
+
 class Program {
 public:
     using Trace = std::function<void(const LayerTrace&)>;
@@ -158,11 +188,16 @@ public:
     std::uint32_t attention_profile() const noexcept;
     void set_attention_fp32(bool enabled);
     void set_attention_prefill_batch(bool enabled);
+    void enable_dspark_taps(bool enabled);
+    DSparkTargetTaps dspark_taps() const;
     ProgramState save_state() const;
     void restore_state(const ProgramState& state);
+    ProgramRollbackState save_rollback_state() const;
+    void restore_rollback_state(const ProgramRollbackState& state);
     std::vector<float> current_logits();
     std::vector<float> step(std::int32_t token);
     std::vector<float> prefill(std::span<const std::int32_t> tokens);
+    std::vector<std::vector<float>> verify_batch(std::span<const std::int32_t> drafts);
     std::uint32_t position() const noexcept;
     std::uint64_t expert_read_bytes() const noexcept;
     MemorySummary memory_summary() const;
@@ -192,6 +227,8 @@ public:
     // ---- end WP3 ------------------------------------------------------------------------------
 
 private:
+    std::vector<float> prefill_impl(std::span<const std::int32_t> tokens,
+                                   std::vector<std::vector<float>>* all_logits);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

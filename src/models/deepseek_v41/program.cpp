@@ -268,6 +268,7 @@ struct ProgramState::Impl {
         EngramHasher::History history;
         std::vector<std::uint64_t> hashes;
         std::vector<std::vector<std::int32_t>> predictions;
+        std::vector<DSparkTap> dspark_taps;
         bool has_previous = false;
     };
 
@@ -275,6 +276,7 @@ struct ProgramState::Impl {
     std::uint32_t capacity = 0, position = 0;
     bool attention_fp32 = false;
     bool attention_fp64_partitioned = false;
+    bool dspark_taps = false;
     std::uint64_t payload_bytes = 0;
     std::vector<Segment> segments;
 };
@@ -282,6 +284,67 @@ struct ProgramState::Impl {
 std::uint32_t ProgramState::position() const noexcept { return impl_ ? impl_->position : 0; }
 
 std::uint64_t ProgramState::bytes() const noexcept { return impl_ ? impl_->payload_bytes : 0; }
+
+struct ProgramRollbackState::Impl {
+    struct HostState {
+        EngramHasher::History history;
+        std::vector<std::uint64_t> hashes;
+        std::vector<std::vector<std::int32_t>> route_prediction;
+        std::vector<DSparkTap> dspark_taps;
+        bool has_previous = false;
+
+        template <typename Source>
+        static std::uint64_t estimate(const Source& source) {
+            std::uint64_t bytes = sizeof(HostState) + 65536 +
+                source.hashes.size() * sizeof(std::uint64_t) +
+                source.route_prediction.size() * sizeof(std::vector<std::int32_t>) +
+                source.dspark_taps.size() * sizeof(DSparkTap);
+            for (const auto& prediction : source.route_prediction) {
+                bytes += prediction.size() * sizeof(std::int32_t);
+            }
+            for (const auto& tap : source.dspark_taps) {
+                for (const auto& mean : tap.means) { bytes += mean.size() * sizeof(float); }
+            }
+            return bytes;
+        }
+    };
+
+    struct Segment {
+        std::vector<std::byte> carry, metadata;
+        std::vector<std::array<std::vector<std::byte>, 3>> layers;
+        HostState host;
+    };
+
+    std::uint32_t position = 0, gemv_v2_mode = 0;
+    bool attention_fp32 = false, dspark_taps = false, valid = true;
+    bool attention_fp64_partitioned = false;
+    std::uint64_t payload_bytes = 0;
+    std::vector<Segment> segments;
+
+    static void require_host_memory(const ProgramOptions& options, std::uint64_t bytes) {
+        auto reserve = (std::max<std::uint64_t>)(options.experts.host_reserve_bytes, 4ULL << 30);
+        for (const auto& segment : options.segment_experts) {
+            reserve = std::max(reserve, segment.host_reserve_bytes);
+        }
+        const auto available = available_host_memory_bytes();
+        if (available < reserve || bytes > available - reserve) {
+            throw ProgramStateCapacityError(
+                "DeepSeek rollback: host reserve would be consumed; available=" +
+                std::to_string(available) + " reserve=" + std::to_string(reserve) +
+                " requested=" + std::to_string(bytes));
+        }
+    }
+};
+
+std::uint32_t ProgramRollbackState::position() const noexcept {
+    return impl_ ? impl_->position : 0;
+}
+
+std::uint64_t ProgramRollbackState::bytes() const noexcept {
+    return impl_ ? impl_->payload_bytes : 0;
+}
+
+ProgramRollbackState::operator bool() const noexcept { return impl_ && impl_->valid; }
 
 struct SegmentExecution {
     using Trace = Program::Trace;
@@ -304,6 +367,9 @@ struct SegmentExecution {
     Tensor residual, previous, topk, candidates;
     bool has_previous = false;
     std::vector<std::vector<std::int32_t>> route_prediction;
+    std::vector<DSparkTap> dspark_taps;
+    DeviceBuffer dspark_device;
+    std::uint32_t dspark_begin = 0, dspark_count = 0;
     SegmentExecution* following = nullptr;
     std::uint32_t capacity, next = 0;
     bool poisoned = false;
@@ -313,6 +379,7 @@ struct SegmentExecution {
     ProgramStats counters;
     AttentionOpProfile attention_ops;
     std::unique_ptr<ExpertResidency> residency;
+    std::unique_ptr<PinnedHostBuffer> verify_host_buffer;
     std::unique_ptr<CpuMissPolicy> cpu_policy;
     CpuLoadMeter cpu_load_meter;
     std::vector<std::uint64_t> expert_observed_uses;
@@ -675,6 +742,75 @@ struct SegmentExecution {
         history  = {};
         carry.fill();
         for (auto& prediction : route_prediction) { prediction.clear(); }
+        dspark_taps.clear();
+        dspark_begin = dspark_count = 0;
+    }
+
+    void capture_dspark_taps(std::uint32_t layer, const Tensor& values, std::uint32_t begin) {
+        const auto columns = static_cast<std::uint32_t>(values.ne[1]);
+        const auto retained = std::min(columns, dspark_tap_history);
+        const auto first = columns - retained;
+        if (!dspark_device.bytes) {
+            const auto bytes = std::size_t(dspark_tap_history) * 3 * c.hidden_size * sizeof(float);
+            const auto free = device.free_bytes();
+            if (free < options.prefill_headroom_bytes ||
+                bytes > free - options.prefill_headroom_bytes) {
+                throw ProgramStateCapacityError(
+                    "DeepSeek DSpark taps: device headroom would be consumed");
+            }
+            dspark_device = DeviceBuffer(bytes);
+        }
+        dspark_begin = begin + first;
+        dspark_count = retained;
+        Tensor suffix(static_cast<std::byte*>(values.data) + std::size_t(first) * values.nb[1],
+                      DType::FP32, {values.ne[0], static_cast<int>(retained)});
+        suffix.nb[1] = values.nb[1];
+        Tensor output(static_cast<float*>(dspark_device.p) +
+                          std::size_t(layer - 37) * c.hidden_size,
+                      DType::FP32, {static_cast<int>(c.hidden_size), static_cast<int>(retained)});
+        output.nb[1] = std::int64_t(3) * c.hidden_size * sizeof(float);
+        ops::manifold_hc_mean(suffix, c.hc_mult, output, stream());
+    }
+
+    void flush_dspark_taps() {
+        if (!dspark_count) { return; }
+        device.bind_to_current_thread();
+        const auto width = std::size_t(3) * c.hidden_size;
+        const auto bytes = std::uint64_t(dspark_count) *
+                           (2 * width * sizeof(float) + sizeof(DSparkTap));
+        const auto available = available_host_memory_bytes();
+        const auto reserve =
+            (std::max<std::uint64_t>)(options.experts.host_reserve_bytes, 4ULL << 30);
+        if (available < reserve || bytes > available - reserve) {
+            throw ProgramStateCapacityError(
+                "DeepSeek DSpark taps flush: host reserve would be consumed; available=" +
+                std::to_string(available) + " requested=" + std::to_string(bytes) +
+                " reserve=" + std::to_string(reserve));
+        }
+        std::vector<float> host(std::size_t(dspark_count) * width);
+        CUDA_CHECK(cudaMemcpyAsync(host.data(), dspark_device.p, host.size() * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream()));
+        device.synchronize();
+        for (std::uint32_t column = 0; column < dspark_count; ++column) {
+            const auto position = dspark_begin + column;
+            auto found = std::find_if(dspark_taps.begin(), dspark_taps.end(),
+                                     [&](const auto& tap) { return tap.position == position; });
+            if (found == dspark_taps.end()) {
+                if (dspark_taps.size() == dspark_tap_history) {
+                    dspark_taps.erase(dspark_taps.begin());
+                }
+                dspark_taps.push_back({position, {}});
+                found = dspark_taps.end() - 1;
+            }
+            for (auto layer = (std::max)(ownership.begin, 37U);
+                 layer < (std::min)(ownership.end, 40U); ++layer) {
+                const auto offset = std::size_t(column) * width +
+                                    std::size_t(layer - 37) * c.hidden_size;
+                found->means[layer - 37].assign(host.begin() + offset,
+                                               host.begin() + offset + c.hidden_size);
+            }
+        }
+        dspark_count = 0;
     }
 
     void project(const Tensor& input, const std::string& name, Tensor& out) {
@@ -1532,10 +1668,18 @@ struct SegmentExecution {
         std::uint32_t begin, count;
     };
 
-    std::unique_ptr<PromptFrame> prepare_prompt(std::span<const std::int32_t> tokens) {
+    enum class PromptExecutionPhase { Prefill, DecodeVerification };
+
+    std::unique_ptr<PromptFrame> prepare_prompt(std::span<const std::int32_t> tokens,
+                                               PromptExecutionPhase phase) {
         device.bind_to_current_thread();
         auto frame = std::make_unique<PromptFrame>(device);
-        if (residency) { residency->cancel_prefetch(); }
+        if (residency) {
+            residency->cancel_prefetch();
+            if (phase == PromptExecutionPhase::DecodeVerification) {
+                residency->set_prompt_phase(false);
+            }
+        }
         frame->begin   = next;
         frame->count   = static_cast<std::uint32_t>(tokens.size());
         frame->columns = DeviceBuffer(carry.bytes * tokens.size());
@@ -1859,9 +2003,79 @@ struct SegmentExecution {
               chosen(std::size_t(count) * config.top_k_experts), columns(count) {}
     };
 
+    struct PromptCpu {
+        std::vector<std::uint16_t> packed_input;
+        const std::uint16_t* input = nullptr;
+        float* output = nullptr;
+        std::size_t output_rows = 0;
+    };
+
+    template <typename Slot>
+    bool prompt_cpu_expert(std::uint32_t layer, std::uint32_t id,
+                           std::span<const ExpertRoute> jobs, const void* input,
+                           std::uint32_t columns, float* routed, ExpertResidency* cache,
+                           PromptCpu& host, Slot&& slot) {
+        if (!cache || cache->device_resident(layer, id) || !cpu_policy) { return false; }
+        if (!columns || columns > 5 || jobs.empty() || jobs.size() > columns) {
+            throw std::logic_error("DeepSeek verify CPU: invalid grouped extent");
+        }
+        const auto hidden = std::size_t(c.hidden_size);
+        if (!host.input) {
+            const auto input_bytes = std::size_t(columns) * hidden * sizeof(std::uint16_t);
+            const auto output_bytes = std::size_t(columns) * c.top_k_experts * hidden * sizeof(float);
+            if (!verify_host_buffer || verify_host_buffer->size() < input_bytes + output_bytes) {
+                device.synchronize();
+                ++counters.host_syncs;
+                verify_host_buffer = std::make_unique<PinnedHostBuffer>(input_bytes + output_bytes);
+            }
+            auto* destination = static_cast<std::byte*>(verify_host_buffer->data());
+            const auto started = std::chrono::steady_clock::now();
+            CUDA_CHECK(cudaMemcpyAsync(destination, input, input_bytes, cudaMemcpyDeviceToHost, stream()));
+            CUDA_CHECK(cudaStreamSynchronize(stream()));
+            ++counters.host_syncs;
+            counters.cpu_transfer_bytes += input_bytes;
+            counters.cpu_transfer_seconds +=
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+            host.input = reinterpret_cast<const std::uint16_t*>(destination);
+            host.output = reinterpret_cast<float*>(destination + input_bytes);
+            host.packed_input.resize(std::size_t(columns) * hidden);
+        }
+        if (host.output_rows + jobs.size() > std::size_t(columns) * c.top_k_experts) {
+            throw std::logic_error("DeepSeek verify CPU: output staging extent exceeded");
+        }
+        for (std::size_t row = 0; row < jobs.size(); ++row) {
+            if (jobs[row].column >= columns) {
+                throw std::logic_error("DeepSeek verify CPU: input column outside extent");
+            }
+            std::copy_n(host.input + std::size_t(jobs[row].column) * hidden, hidden,
+                        host.packed_input.data() + row * hidden);
+        }
+        const auto elements = jobs.size() * hidden;
+        const std::span<float> output(host.output + host.output_rows * hidden, elements);
+        cache->on_host(layer, id, [&](const std::array<Weight, 3>& weights) {
+            const auto started = std::chrono::steady_clock::now();
+            cpu::canonical_expert_avx2(weights[0], weights[1], weights[2],
+                std::span<const std::uint16_t>(host.packed_input).first(elements), output,
+                jobs.size(), c.swiglu_limit, options.cpu_miss.workers, options.cpu_miss.fast_blocks);
+            counters.cpu_miss_seconds +=
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        });
+        const auto started = std::chrono::steady_clock::now();
+        for (std::size_t row = 0; row < jobs.size(); ++row) {
+            CUDA_CHECK(cudaMemcpyAsync(routed + std::size_t(slot(jobs[row])) * hidden,
+                output.data() + row * hidden, hidden * sizeof(float), cudaMemcpyHostToDevice, stream()));
+        }
+        counters.cpu_transfer_seconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        counters.cpu_transfer_bytes += elements * sizeof(float);
+        counters.cpu_misses += jobs.size();
+        host.output_rows += jobs.size();
+        return true;
+    }
+
     void execute_prompt_experts(std::uint32_t layer, PromptMoe& moe,
                                 const std::array<Weight, 3>& shared_weights,
-                                ExpertResidency* borrowed = nullptr) {
+                                ExpertResidency* borrowed = nullptr, bool verify_cpu = false) {
         device.bind_to_current_thread();
         workspace.reset();
         const auto groups =
@@ -1896,9 +2110,16 @@ struct SegmentExecution {
                                  .subspan(std::size_t(column) * c.top_k_experts, c.top_k_experts));
             }
         }
+        PromptCpu host;
         for (std::uint32_t id = 0; id < c.num_experts; ++id) {
             const auto& jobs = groups[id];
             if (jobs.empty()) { continue; }
+            if (verify_cpu && prompt_cpu_expert(layer, id, jobs, moe.input.p, moe.columns,
+                    static_cast<float*>(moe.routed.p), cache, host, [&](const ExpertRoute& job) {
+                        return std::size_t(job.column) * c.top_k_experts + job.rank;
+                    })) {
+                continue;
+            }
             const auto block = borrowed ? [&] {
                 const auto weights = borrowed->load(layer, id);
                 return ExpertBlock(weights[0], weights[1], weights[2], c.swiglu_limit, options.fast_experts);
@@ -1998,11 +2219,19 @@ struct SegmentExecution {
     void prompt_routed(std::uint32_t layer, const PromptTiles& tiles,
                        const std::vector<std::vector<ExpertRoute>>& groups, const void* input,
                        float* routed, const PrefillPlacement& placement, bool owner_side,
-                       std::uint32_t slot_base, ExpertResidency* borrowed) {
+                       std::uint32_t slot_base, ExpertResidency* borrowed, bool verify_cpu = false,
+                       std::uint32_t columns = 0) {
         device.bind_to_current_thread();
+        PromptCpu host;
         for (std::uint32_t id = 0; id < c.num_experts; ++id) {
             const auto& jobs = groups[id];
             if (jobs.empty() || (placement.on_owner[id] != 0) != owner_side) { continue; }
+            if (verify_cpu && prompt_cpu_expert(layer, id, jobs, input, columns, routed,
+                    borrowed ? borrowed : residency.get(), host, [&](const ExpertRoute& job) {
+                        return placement.slot[std::size_t(job.column) * c.top_k_experts + job.rank] - slot_base;
+                    })) {
+                continue;
+            }
             const auto block = borrowed ? [&] {
                 const auto weights = borrowed->load(layer, id);
                 return ExpertBlock(weights[0], weights[1], weights[2], c.swiglu_limit,
@@ -2061,16 +2290,22 @@ struct SegmentExecution {
 
     template <typename Execute>
     void run_prompt(PromptFrame& frame, std::span<const std::int32_t> tokens, bool local_moe,
-                    Execute&& execute) {
+                    PromptExecutionPhase phase, Execute&& execute) {
         device.bind_to_current_thread();
         arm_finite_check();
         PromptMoe moe(c, frame.count, local_moe);
         std::unique_ptr<PromptAttention> attention_batch;
-        if (options.attention_prefill_batch && !audit) {
+        if (options.attention_prefill_batch && phase == PromptExecutionPhase::Prefill && !audit) {
             attention_batch = std::make_unique<PromptAttention>(c, frame.count);
         }
         for (auto layer = ownership.begin; layer < ownership.end; ++layer) {
             const auto prefix = "text/layers/" + std::to_string(layer) + "/";
+            if (options.dspark_taps && layer >= 37 && layer <= 39) {
+                Tensor incoming(frame.columns.p, DType::FP32,
+                    {static_cast<int>(c.hc_mult * c.hidden_size), static_cast<int>(frame.count)});
+                incoming.nb[1] = static_cast<std::int64_t>(carry.bytes);
+                capture_dspark_taps(layer, incoming, frame.begin);
+            }
             if (attention_batch) {
                 timed(counters.attention_seconds, [&] {
                     attention_prompt(frame, tokens, layer, prefix, *attention_batch);
@@ -2209,6 +2444,9 @@ struct SegmentExecution {
             }
             auto scope        = workspace.scope();
             const auto prefix = "text/layers/" + std::to_string(layer) + "/";
+            if (options.dspark_taps && layer >= 37 && layer <= 39) {
+                capture_dspark_taps(layer, residual, next);
+            }
             engram(layer, residual, prefix + "engram/");
             const auto attention_coefficients = coefficients(residual, prefix + "hc_attention/");
             timed(counters.attention_seconds, [&] {
@@ -2249,6 +2487,50 @@ struct SegmentExecution {
         }
     }
 
+    std::vector<float> prompt_logits(PromptFrame& frame,
+                                     std::vector<std::vector<float>>& all_logits) {
+        const auto columns = frame.count;
+        const auto host_bytes = std::uint64_t(columns) * c.vocab_size * sizeof(float) * 3;
+        const auto available = available_host_memory_bytes();
+        const auto reserve =
+            (std::max<std::uint64_t>)(options.experts.host_reserve_bytes, 4ULL << 30);
+        if (available < reserve || host_bytes > available - reserve) {
+            throw ProgramStateCapacityError("DeepSeek verify: host reserve would be consumed");
+        }
+        DeviceBuffer previous_storage(std::size_t(columns) * c.hc_mult * sizeof(float));
+        DeviceBuffer normalized_storage(std::size_t(columns) * c.hidden_size * 2);
+        DeviceBuffer output_storage(std::size_t(columns) * c.vocab_size * sizeof(float));
+        Tensor incoming(frame.columns.p, DType::FP32,
+                        {static_cast<int>(c.hc_mult * c.hidden_size), static_cast<int>(columns)});
+        incoming.nb[1] = static_cast<std::int64_t>(carry.bytes);
+        Tensor previous_mix(previous_storage.p, DType::FP32,
+                            {static_cast<int>(c.hc_mult), static_cast<int>(columns)});
+        const auto previous_offset = static_cast<std::byte*>(previous.data) -
+                                     static_cast<std::byte*>(carry.p);
+        CUDA_CHECK(cudaMemcpy2DAsync(previous_mix.data, std::size_t(c.hc_mult) * sizeof(float),
+            static_cast<std::byte*>(frame.columns.p) + previous_offset, carry.bytes,
+            std::size_t(c.hc_mult) * sizeof(float), columns, cudaMemcpyDeviceToDevice, stream()));
+        Tensor normalized(normalized_storage.p, DType::BF16,
+                          {static_cast<int>(c.hidden_size), static_cast<int>(columns)});
+        Tensor output(output_storage.p, DType::FP32,
+                      {static_cast<int>(c.vocab_size), static_cast<int>(columns)});
+        ops::manifold_hc_pre_norm(incoming, &previous_mix, vector("text/final_norm"), c.hc_mult,
+                                  c.rms_norm_eps, normalized, nullptr, stream());
+        ops::projection_fp32(normalized, model.weight("text/output_head"), output, stream());
+        const auto flat = snapshot(output);
+        counters.host_syncs += 2;
+        if (!std::all_of(flat.begin(), flat.end(),
+                         [](float value) { return std::isfinite(value); })) {
+            throw std::runtime_error("DeepSeek verify: nonfinite vocabulary logits");
+        }
+        all_logits.reserve(columns);
+        for (std::uint32_t column = 0; column < columns; ++column) {
+            const auto first = flat.begin() + std::size_t(column) * c.vocab_size;
+            all_logits.emplace_back(first, first + c.vocab_size);
+        }
+        return all_logits.back();
+    }
+
     std::vector<float> logits() { return read_logits(enqueue_logits()); }
 
     Tensor enqueue_logits() {
@@ -2281,6 +2563,19 @@ struct Program::Impl {
     std::vector<std::unique_ptr<SegmentExecution>> segments;
     std::vector<std::unique_ptr<HandoffChannel>> handoffs;
     std::map<std::pair<std::size_t, std::size_t>, std::unique_ptr<BulkHandoff>> bulk_links;
+    std::vector<std::weak_ptr<ProgramRollbackState::Impl>> rollback_states;
+
+    void invalidate_rollback_states(std::uint32_t retained_position = 0) {
+        std::erase_if(rollback_states, [&](const auto& reference) {
+            const auto state = reference.lock();
+            if (!state) { return true; }
+            if (state->position <= retained_position) { return false; }
+            state->valid = false;
+            return true;
+        });
+    }
+
+
 
     double handoff_seconds      = 0;
     std::uint64_t handoff_bytes = 0;
@@ -2308,6 +2603,13 @@ struct Program::Impl {
              options.segment_cpu_miss.size() != devices.size())) {
             throw std::invalid_argument(
                 "DeepSeek Program: one context and cache budget per segment required");
+        }
+        if (options.dspark_taps && c.num_hidden_layers < 40) {
+            throw std::invalid_argument("DeepSeek DSpark taps: layers 37..39 required");
+        }
+        if (options.dspark_taps) {
+            options.host_runtime_bytes =
+                prefill_memory_detail::add(options.host_runtime_bytes, 8ULL << 20);
         }
         std::vector<ExpertCacheOptions> budgets = options.segment_experts;
         const bool inherited_host_budgets       = budgets.empty();
@@ -2401,7 +2703,7 @@ struct Program::Impl {
             std::any_of(
                 options.segment_cpu_miss.begin(), options.segment_cpu_miss.end(),
                 [](const CpuMissOptions& cpu) { return cpu.mode != CpuMissMode::disabled; }) ||
-            (options.layer_walk_prefill && devices.size() > 1) ||
+            ((options.layer_walk_prefill || options.dspark_taps) && devices.size() > 1) ||
             std::any_of(budgets.begin(), budgets.end(), [](const ExpertCacheOptions& budget) {
                 return budget.device_bytes || budget.device_auto || budget.host_bytes ||
                        budget.host_auto || budget.prefetch;
@@ -2723,18 +3025,19 @@ struct Program::Impl {
     }
 
     void prompt_moe(std::size_t owner, std::size_t worker, std::uint32_t layer,
-                    SegmentExecution::PromptMoe& work) {
+                    SegmentExecution::PromptMoe& work, bool verification = false) {
         const auto prefix = "text/layers/" + std::to_string(layer) + "/moe/";
         std::array<Weight, 3> shared{model.weight(prefix + "shared_gate"),
                                      model.weight(prefix + "shared_up"),
                                      model.weight(prefix + "shared_down")};
         auto& executor = *segments[worker];
+        const bool verify_cpu = verification && options.toggles.verify_cpu_experts;
         if (owner == worker) {
-            executor.execute_prompt_experts(layer, work, shared);
+            executor.execute_prompt_experts(layer, work, shared, nullptr, verify_cpu);
             return;
         }
         if (local_prefill_chunk) {
-            prompt_moe_local(owner, worker, layer, work, shared);
+            prompt_moe_local(owner, worker, layer, work, shared, verify_cpu);
             return;
         }
         const DeviceGuard worker_guard(executor.device.device);
@@ -2761,7 +3064,7 @@ struct Program::Impl {
             weight = relocated;
             offset += (weight.payload_bytes + 255) / 256 * 256;
         }
-        executor.execute_prompt_experts(layer, borrowed, shared, executor.residency.get());
+        executor.execute_prompt_experts(layer, borrowed, shared, executor.residency.get(), verify_cpu);
         transfer(worker, owner, borrowed.result.p, work.result.p, work.result.bytes, HandoffKind::borrowed);
         executor.device.synchronize();
         {
@@ -2778,7 +3081,8 @@ struct Program::Impl {
     // single-device path, so the result is bitwise that of execute_prompt_experts given
     // device-independent expert kernels (the decode borrowed path relies on the same property).
     void prompt_moe_local(std::size_t owner, std::size_t worker, std::uint32_t layer,
-                          SegmentExecution::PromptMoe& work, const std::array<Weight, 3>& shared) {
+                          SegmentExecution::PromptMoe& work, const std::array<Weight, 3>& shared,
+                          bool verify_cpu = false) {
         auto& local    = *segments[owner];
         auto& executor = *segments[worker];
         if (!executor.residency) {
@@ -2821,7 +3125,7 @@ struct Program::Impl {
             const auto worker_tiles = executor.prompt_tiles();
             executor.prompt_routed(layer, worker_tiles, groups, worker_input.p,
                                    static_cast<float*>(worker_routed.p), placement, false,
-                                   placement.owner_slots, executor.residency.get());
+                                   placement.owner_slots, executor.residency.get(), verify_cpu, work.columns);
         }
         local.prompt_routed(layer, owner_tiles, groups, work.input.p, owner_routed, placement, true,
                             0, nullptr);
@@ -2844,8 +3148,11 @@ struct Program::Impl {
     }
     // ---- end WP3 residency-aware prefill MoE --------------------------------------------------
 
-    std::vector<float> prefill(std::span<const std::int32_t> tokens) {
+    std::vector<float> prefill(std::span<const std::int32_t> tokens,
+                               std::vector<std::vector<float>>* all_logits) {
         poisoned           = true;
+        const auto phase = all_logits ? SegmentExecution::PromptExecutionPhase::DecodeVerification
+                                      : SegmentExecution::PromptExecutionPhase::Prefill;
         std::size_t worker = segments.size() - 1;
         if (options.prefill_moe_device >= 0) {
             const auto found =
@@ -2861,7 +3168,7 @@ struct Program::Impl {
         auto result = guard_finite([&] {
             for (std::size_t index = 0; index < segments.size(); ++index) {
                 auto& segment = *segments[index];
-                frames.push_back(segment.prepare_prompt(tokens));
+                frames.push_back(segment.prepare_prompt(tokens, phase));
                 if (index) {
                     transfer(index - 1, index, frames[index - 1]->columns.p,
                              frames[index]->columns.p, frames[index]->columns.bytes,
@@ -2871,8 +3178,9 @@ struct Program::Impl {
                 segment.run_prompt(*frames[index], tokens,
                                    local_profile_prefill || index == worker ||
                                        local_prefill_chunk,
+                                   phase,
                                    [&](std::uint32_t layer, SegmentExecution::PromptMoe& moe) {
-                                       prompt_moe(index, worker, layer, moe);
+                                       prompt_moe(index, worker, layer, moe, all_logits != nullptr);
                                    });
                 segment.check_finite();
             }
@@ -2880,9 +3188,12 @@ struct Program::Impl {
             last.device.bind_to_current_thread();
             last.prompt_column(*frames.back(), static_cast<std::uint32_t>(tokens.size() - 1),
                                false);
-            return last.logits();
+            return all_logits ? last.prompt_logits(*frames.back(), *all_logits) : last.logits();
         });
         for (auto& segment : segments) { segment->collect_profile(); }
+        if (options.dspark_taps) {
+            for (auto& segment : segments) { segment->flush_dspark_taps(); }
+        }
         next += static_cast<std::uint32_t>(tokens.size());
         poisoned = false;
         return result;
@@ -2969,6 +3280,7 @@ struct Program::Impl {
     // ---- end WP3 --------------------------------------------------------------------------------
 
     void reset() {
+        invalidate_rollback_states();
         for (auto& segment : segments) { segment->reset(); }
         next     = 0;
         poisoned = false;
@@ -3041,6 +3353,9 @@ struct Program::Impl {
             return last.read_logits(output);
         });
         for (auto& segment : segments) { segment->collect_profile(); }
+        if (options.dspark_taps) {
+            for (auto& segment : segments) { segment->flush_dspark_taps(); }
+        }
         for (auto& segment : segments) { ++segment->next; }
         ++steps;
         const auto wall =
@@ -3098,9 +3413,113 @@ void Program::set_attention_prefill_batch(bool enabled) {
     for (auto& segment : impl_->segments) { segment->options.attention_prefill_batch = enabled; }
 }
 
+void Program::enable_dspark_taps(bool enabled) {
+    if (impl_->poisoned || (enabled && impl_->c.num_hidden_layers < 40)) {
+        throw std::logic_error("DeepSeek DSpark taps: settled program with layers 37..39 required");
+    }
+    if (impl_->options.dspark_taps == enabled) { return; }
+    if (enabled) {
+        const auto available = available_host_memory_bytes();
+        auto reserve =
+            (std::max<std::uint64_t>)(impl_->options.experts.host_reserve_bytes, 4ULL << 30);
+        for (const auto& options : impl_->options.segment_experts) {
+            reserve = std::max(reserve, options.host_reserve_bytes);
+        }
+        if (available < reserve || (8ULL << 20) > available - reserve) {
+            throw ProgramStateCapacityError(
+                "DeepSeek DSpark taps enable: host reserve would be consumed; available=" +
+                std::to_string(available) + " requested=" + std::to_string(8ULL << 20) +
+                " reserve=" + std::to_string(reserve));
+        }
+        impl_->options.host_runtime_bytes =
+            prefill_memory_detail::add(impl_->options.host_runtime_bytes, 8ULL << 20);
+    } else {
+        impl_->options.host_runtime_bytes -= 8ULL << 20;
+    }
+    impl_->options.dspark_taps = enabled;
+    impl_->invalidate_rollback_states();
+    for (auto& segment : impl_->segments) {
+        const DeviceGuard guard(segment->device.device);
+        segment->options.dspark_taps = enabled;
+        segment->dspark_taps.clear();
+        segment->dspark_count = 0;
+        if (!enabled) { segment->dspark_device = DeviceBuffer{}; }
+    }
+}
+
+DSparkTargetTaps Program::dspark_taps() const {
+    if (impl_->poisoned) { throw std::logic_error("DeepSeek DSpark taps: reset required"); }
+    if (!impl_->options.dspark_taps) { return {}; }
+    std::uint64_t bytes = 65536;
+    for (const auto& segment : impl_->segments) {
+        bytes += segment->dspark_taps.size() * sizeof(DSparkTap);
+        for (const auto& tap : segment->dspark_taps) {
+            for (const auto& mean : tap.means) { bytes += mean.size() * sizeof(float); }
+        }
+    }
+    const auto available = available_host_memory_bytes();
+    auto reserve = (std::max<std::uint64_t>)(impl_->options.experts.host_reserve_bytes, 4ULL << 30);
+    for (const auto& options : impl_->options.segment_experts) {
+        reserve = std::max(reserve, options.host_reserve_bytes);
+    }
+    if (available < reserve || bytes > available - reserve) {
+        throw ProgramStateCapacityError(
+            "DeepSeek DSpark taps snapshot: host reserve would be consumed; available=" +
+            std::to_string(available) + " requested=" + std::to_string(bytes) +
+            " reserve=" + std::to_string(reserve));
+    }
+    DSparkTargetTaps result;
+    auto begin = impl_->next;
+    for (const auto& segment : impl_->segments) {
+        if (!segment->dspark_taps.empty()) {
+            begin = (std::min)(begin, segment->dspark_taps.front().position);
+        }
+    }
+    if (begin == impl_->next) { return result; }
+    result.begin = begin;
+    result.tokens = impl_->next - begin;
+    result.values.resize(std::size_t(result.tokens) * 3 * impl_->c.hidden_size);
+    for (const auto& segment : impl_->segments) {
+        for (const auto& tap : segment->dspark_taps) {
+            for (std::size_t layer = 0; layer < tap.means.size(); ++layer) {
+                if (!tap.means[layer].empty()) {
+                    const auto offset = (std::size_t(tap.position - begin) * 3 + layer) *
+                                        impl_->c.hidden_size;
+                    std::copy(tap.means[layer].begin(), tap.means[layer].end(),
+                              result.values.begin() + offset);
+                }
+            }
+        }
+    }
+    return result;
+}
+
 std::vector<float> Program::step(std::int32_t token) { return impl_->step(token); }
 
 std::vector<float> Program::prefill(std::span<const std::int32_t> tokens) {
+    return prefill_impl(tokens, nullptr);
+}
+
+std::vector<std::vector<float>> Program::verify_batch(std::span<const std::int32_t> drafts) {
+    if (drafts.empty() || drafts.size() > 5 || !impl_->next || impl_->poisoned ||
+        std::any_of(impl_->segments.begin(), impl_->segments.end(),
+                    [](const auto& segment) { return bool(segment->audit); })) {
+        throw std::invalid_argument(
+            "DeepSeek verify: 1..5 drafts after a settled prefix, without audit required");
+    }
+    if (impl_->segments.size() > 1 &&
+        std::any_of(impl_->segments.begin(), impl_->segments.end(),
+                    [](const auto& segment) { return !segment->residency; })) {
+        throw std::logic_error(
+            "DeepSeek verify: multi-device expert service must be planned at construction");
+    }
+    std::vector<std::vector<float>> result;
+    prefill_impl(drafts, &result);
+    return result;
+}
+
+std::vector<float> Program::prefill_impl(std::span<const std::int32_t> tokens,
+                                        std::vector<std::vector<float>>* all_logits) {
     if (tokens.empty() || tokens.size() > impl_->capacity - impl_->next) {
         throw std::invalid_argument("DeepSeek Program: nonempty prompt must fit remaining context");
     }
@@ -3112,7 +3531,7 @@ std::vector<float> Program::prefill(std::span<const std::int32_t> tokens) {
     if (impl_->poisoned) {
         throw std::logic_error("DeepSeek: reset required after failed execution");
     }
-    if (impl_->options.layer_walk_prefill) {
+    if (impl_->options.layer_walk_prefill || all_logits) {
         std::size_t worker = impl_->segments.size() - 1;
         if (impl_->options.prefill_moe_device >= 0) {
             for (std::size_t index = 0; index < impl_->segments.size(); ++index) {
@@ -3126,13 +3545,23 @@ std::vector<float> Program::prefill(std::span<const std::int32_t> tokens) {
                                              config.top_k_experts, config.moe_intermediate_size,
                                              config.index_topk,    config.candidate_block_size,
                                              impl_->capacity};
-        if (impl_->options.attention_prefill_batch && !impl_->segments.front()->audit) {
+        if (impl_->options.attention_prefill_batch && !all_logits &&
+            !impl_->segments.front()->audit) {
             geometry.attention_scratch_bytes_per_column = prefill_attention_scratch_bytes(
                 config.head_dim, config.num_attention_heads, config.hc_mult);
             geometry.attention_tile_scratch_bytes = prefill_attention_tile_scratch_bytes(
                 config.hidden_size, config.q_lora_rank, config.head_dim, config.num_attention_heads);
         }
-        const bool local_moe       = impl_->options.toggles.prefill_local_moe;
+        if (all_logits) {
+            const auto readout_bytes = prefill_memory_detail::add(
+                prefill_memory_detail::multiply(config.hc_mult, sizeof(float)),
+                prefill_memory_detail::add(
+                    prefill_memory_detail::multiply(config.hidden_size, sizeof(std::uint16_t)),
+                    prefill_memory_detail::multiply(config.vocab_size, sizeof(float))));
+            geometry.attention_scratch_bytes_per_column = prefill_memory_detail::add(
+                geometry.attention_scratch_bytes_per_column, readout_bytes);
+        }
+        const bool local_moe = all_logits != nullptr || impl_->options.toggles.prefill_local_moe;
         std::uint64_t shared_bytes = 0;
         for (std::size_t index = 0; index < impl_->segments.size(); ++index) {
             if (index == worker) { continue; }
@@ -3154,9 +3583,22 @@ std::vector<float> Program::prefill(std::span<const std::int32_t> tokens) {
                 segment.device.bind_to_current_thread();
                 segment.device.synchronize();
                 const bool is_worker = index == worker;
+                const bool needs_taps = impl_->options.dspark_taps &&
+                                        segment.ownership.begin < 40 && segment.ownership.end > 37 &&
+                                        !segment.dspark_device.bytes;
+                const auto tap_bytes = needs_taps
+                                           ? std::uint64_t(dspark_tap_history) * 3 *
+                                                 config.hidden_size * 4
+                                           : 0;
+                const auto finite_bytes = !segment.trace && segment.options.check_layer_finite &&
+                                                  segment.options.toggles.device_finite_check &&
+                                                  !segment.finite_word.bytes
+                                              ? 256ULL
+                                              : 0;
                 devices.push_back({segment.device.device, 1, is_worker, segment.device.free_bytes(),
-                                   segment.workspace.capacity(), 0, is_worker ? shared_bytes : 0});
-                if (segment.residency) { segment.residency->begin_round(); }
+                                   segment.workspace.capacity(),
+                                   prefill_memory_detail::add(tap_bytes, finite_bytes),
+                                   is_worker ? shared_bytes : 0});
             }
             const auto remaining = static_cast<std::uint32_t>(tokens.size() - begin);
             auto plan            = plan_prefill_memory(
@@ -3193,7 +3635,14 @@ std::vector<float> Program::prefill(std::span<const std::int32_t> tokens) {
             if (!plan.chunk_columns) {
                 throw std::runtime_error("DeepSeek prefill: scratch budget cannot fit one column");
             }
-            result = impl_->prefill(tokens.subspan(begin, plan.chunk_columns));
+            if (all_logits && plan.chunk_columns != tokens.size()) {
+                throw ProgramStateCapacityError(
+                    "DeepSeek verify: scratch budget cannot fit the whole batch");
+            }
+            for (auto& segment : impl_->segments) {
+                if (segment->residency) { segment->residency->begin_round(); }
+            }
+            result = impl_->prefill(tokens.subspan(begin, plan.chunk_columns), all_logits);
             impl_->local_prefill_chunk = false;
             for (auto& segment : impl_->segments) {
                 ++segment->counters.prefill_chunks;
@@ -3209,6 +3658,78 @@ std::vector<float> Program::prefill(std::span<const std::int32_t> tokens) {
     return result;
 }
 
+ProgramRollbackState Program::save_rollback_state() const {
+    if (impl_->poisoned || !impl_->next) {
+        throw std::logic_error("DeepSeek rollback: a settled nonempty prefix is required");
+    }
+    using Saved = ProgramRollbackState::Impl;
+    std::uint64_t estimate = sizeof(Saved) + 65536;
+    for (const auto& segment : impl_->segments) {
+        if (segment->poisoned || segment->next != impl_->next || segment->dspark_count) {
+            throw std::logic_error("DeepSeek rollback: segment is not settled");
+        }
+        estimate += sizeof(Saved::Segment) + Saved::HostState::estimate(*segment) +
+            segment->carry.bytes + segment->metadata.bytes +
+            segment->layers.size() * sizeof(std::array<std::vector<std::byte>, 3>);
+        for (const auto& layer : segment->layers) {
+            estimate += layer.window.bytes + layer.tail_values.bytes + layer.tail_logits.bytes;
+        }
+    }
+    Saved::require_host_memory(impl_->options, estimate);
+    auto state = std::make_shared<Saved>();
+    state->position = impl_->next;
+    state->attention_fp32 = impl_->options.attention_fp32;
+    state->gemv_v2_mode = impl_->options.gemv_v2_mode;
+    state->attention_fp64_partitioned = impl_->options.attention_fp64_partitioned;
+    state->dspark_taps = impl_->options.dspark_taps;
+    state->payload_bytes = estimate;
+    state->segments.reserve(impl_->segments.size());
+    for (const auto& segment : impl_->segments) {
+        const DeviceGuard guard(segment->device.device);
+        segment->device.synchronize();
+        auto& saved = state->segments.emplace_back();
+        const auto download = [&](const DeviceBuffer& source, std::vector<std::byte>& target) {
+            if (source.bytes) {
+                CUDA_CHECK(cudaMemcpyAsync(target.data(), source.p, source.bytes,
+                                           cudaMemcpyDeviceToHost, segment->stream()));
+            }
+        };
+        saved.layers.resize(segment->layers.size());
+        saved.host.history = segment->history;
+        saved.host.hashes = segment->hashes;
+        saved.host.route_prediction = segment->route_prediction;
+        saved.host.dspark_taps = segment->dspark_taps;
+        saved.host.has_previous = segment->has_previous;
+        saved.carry.resize(segment->carry.bytes);
+        saved.metadata.resize(segment->metadata.bytes);
+        for (std::size_t layer = 0; layer < segment->layers.size(); ++layer) {
+            const auto& source = segment->layers[layer];
+            auto& target = saved.layers[layer];
+            target[0].resize(source.window.bytes);
+            target[1].resize(source.tail_values.bytes);
+            target[2].resize(source.tail_logits.bytes);
+        }
+        try {
+            download(segment->carry, saved.carry);
+            download(segment->metadata, saved.metadata);
+            for (std::size_t layer = 0; layer < segment->layers.size(); ++layer) {
+                const auto& source = segment->layers[layer];
+                auto& target = saved.layers[layer];
+                download(source.window, target[0]);
+                download(source.tail_values, target[1]);
+                download(source.tail_logits, target[2]);
+            }
+            segment->device.synchronize();
+        } catch (...) {
+            (void)cudaStreamSynchronize(segment->stream());
+            throw;
+        }
+    }
+    std::erase_if(impl_->rollback_states, [](const auto& reference) { return reference.expired(); });
+    impl_->rollback_states.push_back(state);
+    return ProgramRollbackState(std::move(state));
+}
+
 ProgramState Program::save_state() const {
     if (impl_->poisoned || !impl_->next) {
         throw std::logic_error("DeepSeek snapshot: a settled nonempty prefix is required");
@@ -3218,6 +3739,7 @@ ProgramState Program::save_state() const {
     state->capacity        = impl_->capacity;
     state->attention_fp32  = impl_->options.attention_fp32;
     state->attention_fp64_partitioned = impl_->options.attention_fp64_partitioned;
+    state->dspark_taps     = impl_->options.dspark_taps;
     state->position        = impl_->next;
     std::uint64_t estimate = sizeof(ProgramState::Impl) + 65536;
     state->payload_bytes   = estimate;
@@ -3230,6 +3752,12 @@ ProgramState Program::save_state() const {
             segment->route_prediction.size() * sizeof(std::vector<std::int32_t>);
         estimate += metadata_bytes;
         state->payload_bytes += metadata_bytes;
+        auto tap_bytes = segment->dspark_taps.size() * sizeof(DSparkTap);
+        for (const auto& tap : segment->dspark_taps) {
+            for (const auto& mean : tap.means) { tap_bytes += mean.size() * sizeof(float); }
+        }
+        estimate += tap_bytes;
+        state->payload_bytes += tap_bytes;
         for (const auto& prediction : segment->route_prediction) {
             estimate += prediction.size() * sizeof(std::int32_t);
             state->payload_bytes += prediction.size() * sizeof(std::int32_t);
@@ -3248,7 +3776,7 @@ ProgramState Program::save_state() const {
         }
     }
     const auto available = available_host_memory_bytes();
-    auto reserve         = impl_->options.experts.host_reserve_bytes;
+    auto reserve = (std::max<std::uint64_t>)(impl_->options.experts.host_reserve_bytes, 4ULL << 30);
     for (const auto& options : impl_->options.segment_experts) {
         reserve = std::max(reserve, options.host_reserve_bytes);
     }
@@ -3276,6 +3804,7 @@ ProgramState Program::save_state() const {
         saved.history      = segment->history;
         saved.hashes       = segment->hashes;
         saved.predictions  = segment->route_prediction;
+        saved.dspark_taps  = segment->dspark_taps;
         saved.has_previous = segment->has_previous;
         for (std::uint32_t layer = 0; layer < segment->layers.size(); ++layer) {
             const auto& buffers = segment->layers[layer];
@@ -3296,15 +3825,124 @@ ProgramState Program::save_state() const {
     return ProgramState(std::move(state));
 }
 
+void Program::restore_rollback_state(const ProgramRollbackState& state) {
+    using Saved = ProgramRollbackState::Impl;
+    const auto* saved = state.impl_.get();
+    if (!saved || !saved->valid || !saved->position || saved->position > impl_->next ||
+        saved->attention_fp32 != impl_->options.attention_fp32 ||
+        saved->gemv_v2_mode != impl_->options.gemv_v2_mode ||
+        saved->attention_fp64_partitioned !=
+            impl_->options.attention_fp64_partitioned ||
+        saved->dspark_taps != impl_->options.dspark_taps ||
+        saved->segments.size() != impl_->segments.size() ||
+        std::none_of(impl_->rollback_states.begin(), impl_->rollback_states.end(),
+                     [&](const auto& reference) { return reference.lock() == state.impl_; })) {
+        throw std::invalid_argument("DeepSeek rollback: incompatible or invalidated checkpoint");
+    }
+    std::uint64_t estimate = 65536 + saved->segments.size() * sizeof(Saved::HostState);
+    for (std::size_t index = 0; index < impl_->segments.size(); ++index) {
+        const auto& segment = *impl_->segments[index];
+        const auto& source = saved->segments[index];
+        if (source.carry.size() != segment.carry.bytes ||
+            source.metadata.size() != segment.metadata.bytes ||
+            source.layers.size() != segment.layers.size()) {
+            throw std::invalid_argument("DeepSeek rollback: incompatible buffer extent");
+        }
+        for (std::size_t layer = 0; layer < segment.layers.size(); ++layer) {
+            const auto& buffers = segment.layers[layer];
+            const auto& input = source.layers[layer];
+            if (input[0].size() != buffers.window.bytes ||
+                input[1].size() != buffers.tail_values.bytes ||
+                input[2].size() != buffers.tail_logits.bytes) {
+                throw std::invalid_argument("DeepSeek rollback: incompatible layer extent");
+            }
+        }
+        estimate += Saved::HostState::estimate(source.host);
+    }
+    Saved::require_host_memory(impl_->options, estimate);
+    std::vector<Saved::HostState> host;
+    host.reserve(saved->segments.size());
+    for (const auto& segment : saved->segments) { host.push_back(segment.host); }
+    impl_->invalidate_rollback_states(saved->position);
+    impl_->poisoned = true;
+    for (std::size_t index = 0; index < impl_->segments.size(); ++index) {
+        auto& segment = *impl_->segments[index];
+        const auto& source = saved->segments[index];
+        const DeviceGuard guard(segment.device.device);
+        if (segment.lane_thread) { segment.lane_thread->wait_noexcept(); }
+        segment.device.synchronize();
+        if (segment.residency) { segment.residency->cancel_prefetch(); }
+        segment.scope_events.discard();
+        segment.attention_ops.collect_after_sync();
+        const auto upload = [&](DeviceBuffer& target, const std::vector<std::byte>& bytes) {
+            if (!bytes.empty()) {
+                CUDA_CHECK(cudaMemcpyAsync(target.p, bytes.data(), bytes.size(),
+                                           cudaMemcpyHostToDevice, segment.stream()));
+            }
+        };
+        try {
+            upload(segment.carry, source.carry);
+            upload(segment.metadata, source.metadata);
+            for (std::size_t layer = 0; layer < segment.layers.size(); ++layer) {
+                auto& buffers = segment.layers[layer];
+                const auto& input = source.layers[layer];
+                upload(buffers.window, input[0]);
+                upload(buffers.tail_values, input[1]);
+                upload(buffers.tail_logits, input[2]);
+            }
+            segment.device.synchronize();
+        } catch (...) {
+            (void)cudaStreamSynchronize(segment.stream());
+            throw;
+        }
+        auto& restored = host[index];
+        segment.workspace.reset();
+        segment.history = restored.history;
+        segment.hashes = std::move(restored.hashes);
+        segment.route_prediction = std::move(restored.route_prediction);
+        segment.dspark_taps = std::move(restored.dspark_taps);
+        segment.dspark_begin = saved->position;
+        segment.dspark_count = 0;
+        segment.has_previous = restored.has_previous;
+        segment.finite_armed = segment.finite_readback = false;
+        segment.cpu_out_pending = false;
+        segment.next = saved->position;
+        segment.poisoned = false;
+    }
+    impl_->next = saved->position;
+    impl_->poisoned = false;
+}
+
 void Program::restore_state(const ProgramState& state) {
     const auto* saved = state.impl_.get();
     if (!saved || saved->model != &impl_->model || saved->capacity != impl_->capacity ||
         saved->attention_fp32 != impl_->options.attention_fp32 ||
         saved->attention_fp64_partitioned != impl_->options.attention_fp64_partitioned ||
+        saved->dspark_taps != impl_->options.dspark_taps ||
         saved->segments.size() != impl_->segments.size() || !saved->position ||
         saved->position > impl_->capacity) {
         throw std::invalid_argument("DeepSeek snapshot: incompatible model/segments/context");
     }
+    if (saved->dspark_taps) {
+        std::uint64_t bytes = 0;
+        for (const auto& segment : saved->segments) {
+            bytes += segment.dspark_taps.size() * sizeof(DSparkTap);
+            for (const auto& tap : segment.dspark_taps) {
+                for (const auto& mean : tap.means) { bytes += mean.size() * sizeof(float); }
+            }
+        }
+        const auto available = available_host_memory_bytes();
+        auto reserve =
+            (std::max<std::uint64_t>)(impl_->options.experts.host_reserve_bytes, 4ULL << 30);
+        for (const auto& options : impl_->options.segment_experts) {
+            reserve = std::max(reserve, options.host_reserve_bytes);
+        }
+        if (available < reserve || bytes > available - reserve) {
+            throw ProgramStateCapacityError(
+                "DeepSeek DSpark restore: host reserve would be consumed");
+        }
+    }
+    impl_->invalidate_rollback_states();
     impl_->poisoned = true;
     for (std::size_t index = 0; index < impl_->segments.size(); ++index) {
         auto& segment      = *impl_->segments[index];
@@ -3340,6 +3978,11 @@ void Program::restore_state(const ProgramState& state) {
         segment.history          = source.history;
         segment.hashes           = source.hashes;
         segment.route_prediction = source.predictions;
+        segment.dspark_taps      = source.dspark_taps;
+        segment.dspark_begin     = saved->position;
+        segment.dspark_count     = 0;
+        segment.finite_armed = segment.finite_readback = segment.cpu_out_pending = false;
+        segment.scope_events.discard();
         segment.has_previous     = source.has_previous;
         segment.next             = saved->position;
         segment.poisoned         = false;
@@ -3396,7 +4039,8 @@ MemorySummary Program::memory_summary() const {
     result.kv_cache                         = KvCacheStorage::BFloat16;
     result.weights.capacity_bytes           = impl_->model.stats().device_capacity_bytes;
     for (const auto& segment : impl_->segments) {
-        result.sequence.capacity_bytes += segment->carry.bytes + segment->metadata.bytes;
+        result.sequence.capacity_bytes += segment->carry.bytes + segment->metadata.bytes +
+                                          segment->dspark_device.bytes;
         result.weights.capacity_bytes +=
             segment->frequency_window.bytes + segment->frequency_compressed.bytes;
         const auto scratch = segment->expert_device.bytes + segment->engram_device.bytes;

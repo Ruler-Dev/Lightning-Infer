@@ -13,8 +13,8 @@
 namespace infernix::ops::detail {
 namespace {
 
-template <class Input>
-__global__ void projection_kernel(const Input* input, std::int64_t input_pitch, const float* weight,
+template <class Input, class WeightValue>
+__global__ void projection_kernel(const Input* input, std::int64_t input_pitch, const WeightValue* weight,
                                   float* out, std::int64_t output_pitch, int rows, int columns,
                                   std::int64_t jobs) {
     __shared__ float sums[4];
@@ -28,7 +28,13 @@ __global__ void projection_kernel(const Input* input, std::int64_t input_pitch, 
             } else {
                 value = __bfloat162float(input[token * input_pitch + column]);
             }
-            sum = fmaf(weight[row * columns + column], value, sum);
+            float coefficient;
+            if constexpr (std::is_same_v<WeightValue, float>) {
+                coefficient = weight[row * columns + column];
+            } else {
+                coefficient = __bfloat162float(weight[row * columns + column]);
+            }
+            sum = fmaf(coefficient, value, sum);
         }
         sum = block_reduce_sum<128>(sum, sums);
         if (threadIdx.x == 0) { out[token * output_pitch + row] = sum; }
@@ -53,17 +59,19 @@ void matrix(const Tensor& tensor, DType dtype, int width, int tokens) {
 
 void projection_direct_f32(const Tensor& input, const Weight& weight, Tensor& out,
                            cudaStream_t stream) {
-    if (weight.qtype != QType::FP32 || weight.layout != QuantLayout::Contiguous ||
+    if ((weight.qtype != QType::FP32 && weight.qtype != QType::BF16) ||
+        weight.layout != QuantLayout::Contiguous ||
         weight.ndim != 2 || weight.n < 1 || weight.k < 1 || weight.shape[0] != weight.n ||
         weight.shape[1] != weight.k || !weight.payload || !weight.qdata || weight.scales ||
         weight.qhigh || weight.high_plane_bytes) {
         throw std::invalid_argument(
-            "FP32 weight projection requires a native contiguous FP32 matrix");
+            "direct projection requires a native contiguous FP32 or BF16 matrix");
     }
-    const auto bytes  = std::uint64_t(weight.n) * weight.k * sizeof(float);
+    const auto scalar_bytes = weight.qtype == QType::FP32 ? sizeof(float) : sizeof(__nv_bfloat16);
+    const auto bytes  = std::uint64_t(weight.n) * weight.k * scalar_bytes;
     const auto parent = reinterpret_cast<std::uintptr_t>(weight.payload);
     const auto begin  = reinterpret_cast<std::uintptr_t>(weight.qdata);
-    if (begin % alignof(float) || begin < parent || begin - parent > weight.payload_bytes ||
+    if (begin % scalar_bytes || begin < parent || begin - parent > weight.payload_bytes ||
         bytes > weight.payload_bytes - (begin - parent)) {
         throw std::invalid_argument("FP32 weight projection matrix exceeds its native parent");
     }
@@ -74,7 +82,15 @@ void projection_direct_f32(const Tensor& input, const Weight& weight, Tensor& ou
     matrix(out, DType::FP32, weight.n, input.ne[1]);
     const auto jobs   = std::int64_t(weight.n) * input.ne[1];
     const auto blocks = static_cast<int>(std::min<std::int64_t>(jobs, 65535));
-    if (input.dtype == DType::FP32) {
+    if (weight.qtype == QType::BF16) {
+        if (input.dtype != DType::FP32) {
+            throw std::invalid_argument("BF16 direct projection requires FP32 input");
+        }
+        projection_kernel<<<blocks, 128, 0, stream>>>(
+            static_cast<const float*>(input.data), input.nb[1] / 4,
+            static_cast<const __nv_bfloat16*>(weight.qdata), static_cast<float*>(out.data),
+            out.nb[1] / 4, weight.n, weight.k, jobs);
+    } else if (input.dtype == DType::FP32) {
         projection_kernel<<<blocks, 128, 0, stream>>>(
             static_cast<const float*>(input.data), input.nb[1] / 4,
             static_cast<const float*>(weight.qdata), static_cast<float*>(out.data), out.nb[1] / 4,

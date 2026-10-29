@@ -51,14 +51,21 @@ void validate_deepseek_v41_options(const EngineOptions& options) {
     if (options.prefill_chunk == 0) {
         throw std::invalid_argument("DeepSeek prefill_chunk must be nonzero");
     }
-    if (options.speculative.backend != SpeculativeBackend::None ||
-        options.speculative.draft_tokens || options.speculative.ngram_draft_tokens ||
-        options.speculative.ngram_archive_bytes || !options.speculative.draft_model.empty() ||
-        options.speculative.draft_tokens_auto || options.speculative.draft_min_p ||
+    const bool dspark = options.speculative.backend == SpeculativeBackend::DSpark;
+    if ((!dspark && (options.speculative.backend != SpeculativeBackend::None ||
+                     options.speculative.draft_tokens || !options.speculative.draft_model.empty() ||
+                     options.speculative.draft_tokens_auto)) ||
+        (dspark && (options.purpose != EnginePurpose::Generation ||
+                    options.speculative.draft_tokens_auto ||
+                    options.speculative.draft_tokens > 5 ||
+                    options.speculative.draft_model.empty() ||
+                    options.speculative.proposal_head != ProposalHead::Full)) ||
+        options.speculative.ngram_draft_tokens || options.speculative.ngram_archive_bytes ||
+        options.speculative.draft_min_p ||
         options.speculative.draft_tree_auto ||
         std::ranges::any_of(options.speculative.draft_tree_nodes,
                             [](auto nodes) { return nodes != 0; })) {
-        throw std::invalid_argument("DeepSeek speculation is not supported");
+        throw std::invalid_argument("DeepSeek supports only DSpark with a drafter path and 1..5 drafts");
     }
     if (options.context_cache.mode != ContextCacheMode::Original ||
         !options.context_cache.hybrid.persistent_file.empty()) {
@@ -72,7 +79,11 @@ EngineOptions normalize_deepseek_v41_options(EngineOptions options) {
     if (options.devices.empty()) { options.devices.push_back(options.device); }
     if (options.purpose == EnginePurpose::CausalScoring) { options.max_pending_requests = 1; }
     options.kv_capacity    = KvCapacityPolicy::explicit_capacity(options.max_context);
-    options.speculative    = {};
+    if (options.speculative.backend == SpeculativeBackend::DSpark) {
+        if (!options.speculative.draft_tokens) { options.speculative.draft_tokens = 5; }
+    } else {
+        options.speculative = {};
+    }
     options.use_cuda_graph = false;
     options.context_cache.device_state_slots = 0;
     if (options.purpose == EnginePurpose::CausalScoring) { options.context_cache.enabled = false; }

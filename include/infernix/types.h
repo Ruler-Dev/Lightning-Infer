@@ -132,6 +132,7 @@ enum class SpeculativeBackend : std::uint8_t {
     Mtp,
     DFlash,
     DFlash2,
+    DSpark,
 };
 
 // Automatic DFlash2 tree verification considers, besides the chain, trees of these many columns

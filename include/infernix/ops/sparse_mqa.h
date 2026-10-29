@@ -41,6 +41,18 @@ void sparse_mqa(const Tensor& query, const Tensor& window, const Tensor& positio
                 cudaStream_t stream, SparseMqaPrecision precision = SparseMqaPrecision::fp64);
 
 /**
+ * FP32 query/out variant with original BF16 represented window/selected KV rows.
+ * Same geometry, visibility, sink and alias contracts as sparse_mqa; query/out
+ * are FP32 [D,H,T]. FP64 dot/softmax accumulation, FP32 final storage only.
+ * Independent FP64 closed-form oracle: 3e-6 absolute plus 3e-6 relative error.
+ * No allocation/workspace; stream ordered and CUDA Graph compatible.
+ */
+void sparse_mqa_fp32(const Tensor& query, const Tensor& window, const Tensor& positions,
+                     const Tensor& sequences, const Tensor& sinks, std::int32_t window_size,
+                     const Tensor* compressed, const Tensor* selected, float scale,
+                     Tensor& out, cudaStream_t stream);
+
+/**
  * Op: exact BF16 row assignment to sequence rings.
  * bank[d,positions[t]%R,sequences[t]]=rows[d,t], BF16 rows [D,T], bank [D,R,B],
  * I32 positions/sequences [T], positive extents and nonnegative positions.

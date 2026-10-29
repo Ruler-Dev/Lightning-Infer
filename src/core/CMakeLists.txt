@@ -15,6 +15,7 @@ add_library(infernix_core STATIC
   dtype.cpp
   handoff.cu
   host_memory.cpp
+  readonly_mapping_lock.cpp
   host_worker_pool.cpp
   link_probe.cpp
   power_throttling.cpp

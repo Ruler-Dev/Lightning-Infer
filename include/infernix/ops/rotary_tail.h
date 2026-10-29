@@ -26,4 +26,14 @@ namespace infernix::ops {
 void rotary_tail(const Tensor& input, const Tensor& positions, const Tensor& frequency,
                  std::int32_t rotary_dim, bool inverse, Tensor& out, cudaStream_t stream);
 
+/**
+ * FP32 variant: FP32 input/out [D,H,T], no BF16 casts before or after rotation.
+ * Same geometry and semantic FP32 angle as rotary_tail. Unrotated words are exact.
+ * Independent FP64 rotation oracle: 3e-6*(1+abs(a)+abs(b)) absolute error.
+ * Exact in-place alias allowed; otherwise disjoint. Workspace: none; no allocation.
+ * Execution: stream ordered and CUDA Graph capture safe.
+ */
+void rotary_tail_fp32(const Tensor& input, const Tensor& positions, const Tensor& frequency,
+                      std::int32_t rotary_dim, bool inverse, Tensor& out, cudaStream_t stream);
+
 }

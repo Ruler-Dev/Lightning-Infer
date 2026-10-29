@@ -1,0 +1,85 @@
+#pragma once
+
+#include "models/deepseek_v41/dspark_model.h"
+#include "models/deepseek_v41/model.h"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace infernix::models::deepseek_v41 {
+
+std::vector<float> dspark_target_means(const std::array<std::span<const float>, 3>& residuals,
+                                      std::uint32_t hidden, std::uint32_t streams,
+                                      std::uint32_t tokens);
+std::vector<float> dspark_collapse(std::span<const float> residual,
+                                  std::span<const float> coefficients, std::uint32_t hidden,
+                                  std::uint32_t streams, std::uint32_t tokens);
+std::vector<std::uint32_t> dspark_history_positions(std::uint32_t block_position,
+                                                  std::uint32_t window);
+std::uint32_t dspark_seed_history_begin(std::uint32_t begin, std::uint32_t tokens,
+                                       std::uint32_t window);
+std::int32_t dspark_greedy(std::span<const float> logits, std::span<const float> markov_bias);
+float dspark_confidence(std::span<const float> hidden, std::span<const float> previous_embedding,
+                        std::span<const float> coefficients);
+
+struct DSparkDraft {
+    std::uint32_t block_position = 0;
+    std::vector<std::int32_t> tokens;
+    std::vector<float> confidence;
+};
+
+struct DSparkProgramOptions {
+    std::uint64_t workspace_bytes = 32ULL << 20;
+    std::uint64_t staging_bytes   = 96ULL << 20;
+};
+
+class DSparkProgramState {
+public:
+    DSparkProgramState() = default;
+    std::uint32_t position() const noexcept;
+    std::uint32_t earliest_valid_position() const noexcept;
+    std::uint64_t bytes() const noexcept;
+    explicit operator bool() const noexcept { return bool(impl_); }
+
+private:
+    struct Impl;
+    std::shared_ptr<const Impl> impl_;
+    explicit DSparkProgramState(std::shared_ptr<const Impl> state) : impl_(std::move(state)) {}
+    friend class DSparkProgram;
+};
+
+class DSparkProgram {
+public:
+    DSparkProgram(const DSparkModel& model, const Model& trunk, DeviceContext& device,
+                  std::uint32_t context, DSparkProgramOptions options = {});
+    ~DSparkProgram();
+    DSparkProgram(const DSparkProgram&)            = delete;
+    DSparkProgram& operator=(const DSparkProgram&) = delete;
+
+    void seed(std::uint32_t begin, std::span<const float> target_means, std::uint32_t tokens);
+    void seed_streams(std::uint32_t begin,
+                      const std::array<std::span<const float>, 3>& target_residuals,
+                      std::uint32_t tokens);
+    void seed_rebase(std::uint32_t begin, std::span<const float> target_means,
+                     std::uint32_t tokens);
+    void seed_streams_rebase(std::uint32_t begin,
+                             const std::array<std::span<const float>, 3>& target_residuals,
+                             std::uint32_t tokens);
+    DSparkDraft draft(std::int32_t last_committed_token, std::uint32_t maximum_drafts = 5);
+    DSparkProgramState save_state() const;
+    void restore_state(const DSparkProgramState& state);
+    void reset();
+    std::uint32_t position() const noexcept;
+    std::uint32_t earliest_valid_position() const noexcept;
+    std::uint64_t device_bytes() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}

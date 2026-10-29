@@ -146,7 +146,7 @@ infernix_add_op_test(infernix_deepseek_v41_expert_test
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/expert.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/gguf_storage.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/config.cpp"
-  LIBRARIES infernix_artifact infernix_ops infernix_gguf_blocks_cpu)
+  LIBRARIES infernix_artifact infernix_ops infernix_gguf_blocks_cpu infernix_deepseek_canonical_cpu)
 set_tests_properties(infernix_deepseek_v41_expert_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE TIMEOUT 900)
 infernix_add_test(infernix_deepseek_v41_canonical_block_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/cpu/test_canonical_block_decode.cpp"
@@ -194,3 +194,33 @@ set_tests_properties(infernix_deepseek_v41_residual_finite_test PROPERTIES
 infernix_add_test(infernix_deepseek_v41_schedule_toggles_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_schedule_toggles.cpp"
   LIBRARIES infernix_model_runtime)
+
+infernix_add_test(infernix_deepseek_v41_dspark_model_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspark_model.cpp"
+  LIBRARIES infernix_model_loading infernix_core)
+set_tests_properties(infernix_deepseek_v41_dspark_model_test PROPERTIES LABELS "cpu" TIMEOUT 120)
+infernix_add_test(infernix_deepseek_v41_dspark_program_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspark_program.cpp"
+  LIBRARIES infernix_model_runtime)
+infernix_op_oracle_options(infernix_deepseek_v41_dspark_program_test)
+if(MSVC)
+  target_compile_options(infernix_deepseek_v41_dspark_program_test PRIVATE /fp:strict)
+endif()
+set_tests_properties(infernix_deepseek_v41_dspark_program_test PROPERTIES LABELS "cpu" TIMEOUT 120)
+infernix_add_test(infernix_deepseek_v41_dspark_decode_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspark_decode.cpp"
+  LIBRARIES infernix_runtime_support)
+infernix_op_oracle_options(infernix_deepseek_v41_dspark_decode_test)
+if(MSVC)
+  target_compile_options(infernix_deepseek_v41_dspark_decode_test PRIVATE /fp:strict)
+endif()
+set_tests_properties(infernix_deepseek_v41_dspark_decode_test PROPERTIES LABELS "cpu" TIMEOUT 120)
+infernix_add_test(infernix_deepseek_v41_dspark_forward_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspark_forward.cpp"
+  LIBRARIES infernix_model_runtime)
+infernix_op_oracle_options(infernix_deepseek_v41_dspark_forward_test)
+if(MSVC)
+  target_compile_options(infernix_deepseek_v41_dspark_forward_test PRIVATE /fp:strict)
+endif()
+set_tests_properties(infernix_deepseek_v41_dspark_forward_test PROPERTIES
+  LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 300)

@@ -18,9 +18,9 @@ __global__ void decode_kernel(QType format, const unsigned char* encoded, float*
     }
 }
 
-template <class Output>
+template <class Input, class Output>
 __global__ void linear_kernel(QType format, const unsigned char* encoded,
-                              const __nv_bfloat16* input, Output* output, int rows, int columns,
+                              const Input* input, Output* output, int rows, int columns,
                               std::int64_t jobs, int block_bytes, int block_elements) {
     __shared__ float decoded[256];
     __shared__ float warp_sums[2];
@@ -36,7 +36,11 @@ __global__ void linear_kernel(QType format, const unsigned char* encoded,
             device::decode_lane(format, source, decoded, lane);
             __syncthreads();
             for (int value = lane; value < block_elements; value += 64) {
-                sum += decoded[value] * __bfloat162float(activation[start + value]);
+                if constexpr (std::is_same_v<Input, float>) {
+                    sum += decoded[value] * activation[start + value];
+                } else {
+                    sum += decoded[value] * __bfloat162float(activation[start + value]);
+                }
             }
             __syncthreads();
             source += block_bytes;
@@ -141,7 +145,8 @@ void linear_dispatch(const Tensor& input, const Weight& weight, Tensor& output,
                      cudaStream_t stream) {
     validate_weight(weight);
     const auto block = gguf_block_shape(weight.qtype);
-    if (!input.data || !output.data || input.dtype != DType::BF16 ||
+    if (!input.data || !output.data || (input.dtype != DType::BF16 && input.dtype != DType::FP32) ||
+        (input.dtype == DType::FP32 && output.dtype != DType::FP32) ||
         (output.dtype != DType::BF16 && output.dtype != DType::FP32) || !input.is_contiguous() ||
         !output.is_contiguous() || input.ne[0] != weight.k || input.ne[1] <= 0 ||
         input.ne[2] != 1 || input.ne[3] != 1 || output.ne[0] != weight.n ||
@@ -149,11 +154,16 @@ void linear_dispatch(const Tensor& input, const Weight& weight, Tensor& output,
         reinterpret_cast<std::uintptr_t>(input.data) % 16 ||
         reinterpret_cast<std::uintptr_t>(output.data) % 16) {
         throw std::invalid_argument(
-            "GGUF projection requires aligned contiguous BF16 [K,T] and BF16/FP32 [N,T]");
+            "GGUF projection requires aligned contiguous BF16/FP32 [K,T] and valid [N,T] output");
     }
     const auto jobs = static_cast<std::int64_t>(weight.n) * input.ne[1];
     const auto grid = static_cast<unsigned>(std::min<std::int64_t>(jobs, 65535));
-    if (output.dtype == DType::FP32) {
+    if (input.dtype == DType::FP32) {
+        linear_kernel<<<grid, 64, 0, stream>>>(
+            weight.qtype, static_cast<const unsigned char*>(weight.qdata),
+            static_cast<const float*>(input.data), static_cast<float*>(output.data),
+            weight.n, weight.k, jobs, block.bytes, block.elements);
+    } else if (output.dtype == DType::FP32) {
         linear_kernel<<<grid, 64, 0, stream>>>(
             weight.qtype, static_cast<const unsigned char*>(weight.qdata),
             static_cast<const __nv_bfloat16*>(input.data), static_cast<float*>(output.data),

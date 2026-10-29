@@ -55,6 +55,41 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
         std::fprintf(stderr, "deepseek_attention_diagnostic_only enabled=1 promotion_allowed=0\n");
     }
     const bool attention_prefill_batch = program_options.attention_prefill_batch;
+    if (parsed.dspark.enabled) {
+        dspark_active_ = parsed.dspark.active;
+        dspark_draft_tokens_ = options.speculative.draft_tokens
+                                   ? options.speculative.draft_tokens : 5;
+        const auto head_device = model.segments().back().device;
+        const auto found = std::find_if(devices.begin(), devices.end(), [&](const auto* device) {
+            return device && device->device == head_device;
+        });
+        if (found == devices.end()) {
+            throw std::invalid_argument("DeepSeek DSpark head device is unavailable");
+        }
+        native::DSparkLoadOptions load;
+        load.device = *found;
+        load.resident_dense = true;
+        load.max_device_bytes = 2ULL << 30;
+        load.host_residency = native::DSparkHostResidency::Required;
+        load.max_host_resident_bytes = 8ULL << 30;
+        load.min_host_headroom_bytes =
+            (std::max<std::uint64_t>)(4ULL << 30, program_options.experts.host_reserve_bytes);
+        for (const auto& budget : program_options.segment_experts) {
+            load.min_host_headroom_bytes =
+                (std::max)(load.min_host_headroom_bytes, budget.host_reserve_bytes);
+        }
+        dspark_model_ = std::make_unique<native::DSparkModel>(parsed.dspark.path, load);
+        dspark_ = std::make_unique<native::DSparkProgram>(*dspark_model_, model, **found, capacity_);
+        std::fprintf(stderr,
+                     "deepseek_dspark enabled=1 active=%d blocks=%u window=%u mapped_bytes=%llu "
+                     "host_resident_bytes=%llu device_resident_bytes=%llu program_bytes=%llu\n",
+                     dspark_active_ ? 1 : 0, dspark_model_->config().num_hidden_layers,
+                     dspark_model_->config().block_size,
+                     static_cast<unsigned long long>(dspark_model_->mapped_bytes()),
+                     static_cast<unsigned long long>(dspark_model_->host_resident_bytes()),
+                     static_cast<unsigned long long>(dspark_model_->device_bytes()),
+                     static_cast<unsigned long long>(dspark_->device_bytes()));
+    }
     native_ =
         std::make_unique<native::Program>(model, devices, capacity_, native::Program::Trace{},
                                           native::Program::Audit{}, std::move(program_options));
@@ -196,6 +231,20 @@ ScoreResult DeepSeekV41Program::causal_score(models::deepseek_v41::PreparedPromp
 
 MemorySummary DeepSeekV41Program::memory_summary() const {
     auto summary      = native_->memory_summary();
+    if (dspark_model_) {
+        const auto bytes = dspark_model_->device_bytes();
+        summary.weights.capacity_bytes += bytes;
+        summary.weights.used_bytes += bytes;
+        summary.weights.peak_used_bytes += bytes;
+    }
+    if (dspark_) {
+        const auto bytes = dspark_->device_bytes();
+        summary.workspace.capacity_bytes += bytes;
+        summary.workspace.used_bytes += bytes;
+        summary.workspace.peak_used_bytes += bytes;
+        summary.workspace_logical_peak_bytes += bytes;
+        summary.runtime_reservation_bytes += bytes;
+    }
     const auto prefix = physical_usage();
     summary.host_context_capacity_bytes += prefix.capacity.host_bytes;
     summary.host_context_occupied_bytes += prefix.occupied.host_bytes;
@@ -242,6 +291,8 @@ DeepSeekParsedEnvironment parse_deepseek_v41_environment(const EngineOptions& op
         return value;
     };
     result.options      = deepseek_v41_native_options(options, recording);
+    result.dspark       = deepseek_v41_dspark_options(recording, &options);
+    result.options.dspark_taps = result.dspark.enabled;
     const auto counters = recording("INFERNIX_DEEPSEEK_PROFILE_COUNTERS");
     if (counters && *counters != "0" && *counters != "1") {
         throw std::invalid_argument("INFERNIX_DEEPSEEK_PROFILE_COUNTERS must be 0 or 1");
@@ -320,6 +371,7 @@ void DeepSeekV41Program::reload_runtime_options(const std::string& token) {
                                    (parsed.options.attention_fp64_partitioned ? 2U : 0U);
     if (attention_profile != native_->attention_profile()) { native_->reset(); }
     native_->update_runtime_options(parsed.options);
+    dspark_active_ = parsed.dspark.enabled && parsed.dspark.active;
     profile_counters_ = parsed.profile_counters;
     profile_          = parsed.options.profile || profile_counters_;
     if (clear) { (void)recover_after_failure(true); }

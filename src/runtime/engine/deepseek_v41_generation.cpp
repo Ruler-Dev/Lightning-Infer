@@ -1,11 +1,14 @@
 #include "runtime/engine/deepseek_v41_instance.h"
 
 #include "models/deepseek_v41/prefix_state_cache.h"
+#include "models/deepseek_v41/dspark_decode.h"
 #include "runtime/engine/deepseek_v41_sampling.h"
 #include "runtime/engine/deepseek_v41_profile.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <exception>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -15,12 +18,162 @@ namespace contract = deepseek_v41_contract;
 namespace native   = models::deepseek_v41;
 
 struct DeepSeekV41Program::Generation {
-    explicit Generation(const EngineOptions& options)
+    struct FrontierLogits {
+        std::vector<float> values;
+        std::uint32_t position = 0;
+    };
+
+    struct PendingProfile {
+        std::uint64_t read_before = 0;
+        std::uint32_t produced_count = 0;
+        std::uint64_t request = 0;
+    };
+
+    struct PhaseProfile {
+        native::DsparkDecodeCounters controller_begin;
+        double target_restore_replay_seconds = 0;
+        double snapshot_pending_seconds = 0;
+        double synchronize_drafter_seconds = 0;
+    };
+
+    struct ScopedPhaseTimer {
+        double* seconds;
+        std::chrono::steady_clock::time_point started =
+            seconds ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+        ~ScopedPhaseTimer() noexcept {
+            if (seconds) {
+                *seconds += std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - started).count();
+            }
+        }
+    };
+
+    struct PendingState {
+        native::ProgramRollbackState target;
+        native::DSparkProgramState draft;
+        std::mt19937_64 random;
+        std::array<std::mt19937_64, 6> random_after;
+        TokenId anchor = 0;
+        bool anchor_fed = false;
+        bool anchor_already_fed = false;
+        bool outputs_fed = false;
+        bool decode = false;
+        std::size_t draws = 0;
+        native::DsparkDecodeResult speculative;
+        FrontierLogits next_logits;
+    };
+
+    Generation(const EngineOptions& options, native::Program& program,
+               native::DSparkProgram* draft_program, std::uint32_t draft_tokens)
         : chunk(options.prefill_chunk),
           cache_bytes(options.context_cache.enabled
                           ? options.context_cache.host_capacity_bytes.value_or(512ULL << 20)
                           : 0),
-          cache(cache_bytes, 8) {}
+          cache(cache_bytes, 8), target(program), drafter(draft_program), controller(draft_tokens) {}
+
+    void snapshot_pending(bool decode) {
+        if (!proposals_active || publication) { return; }
+        ScopedPhaseTimer timer{profile_enabled ? &phase_profile.snapshot_pending_seconds : nullptr};
+        PendingState pending;
+        pending.target = target.save_rollback_state();
+        pending.draft = drafter->save_state();
+        pending.random = random;
+        pending.anchor = last_sampled;
+        pending.anchor_already_fed = sampled_already_fed;
+        pending.decode = decode;
+        publication.emplace(std::move(pending));
+    }
+
+    void synchronize_drafter() {
+        const auto position = target.position();
+        if (position && drafter->position() == position) { return; }
+        ScopedPhaseTimer timer{profile_enabled ? &phase_profile.synchronize_drafter_seconds : nullptr};
+        const auto taps = target.dspark_taps();
+        const auto end = std::uint64_t(taps.begin) + taps.tokens;
+        if (!taps.tokens || end != target.position() ||
+            taps.values.size() % taps.tokens != 0) {
+            throw std::logic_error("DeepSeek DSpark requires settled target hidden taps");
+        }
+        auto begin = drafter->position();
+        if (begin < taps.begin || begin > end) {
+            drafter->seed_rebase(taps.begin, taps.values, taps.tokens);
+            return;
+        }
+        if (begin < end) {
+            const auto width = taps.values.size() / taps.tokens;
+            drafter->seed(begin, std::span<const float>(taps.values).subspan(
+                                     std::size_t(begin - taps.begin) * width),
+                          static_cast<std::uint32_t>(end - begin));
+        }
+    }
+
+    void restore_pending(std::size_t accepted, bool retain_anchor) {
+        cached_logits = {};
+        if (!publication) { return; }
+        auto& pending = *publication;
+        std::exception_ptr failure;
+        try { target.restore_rollback_state(pending.target); }
+        catch (...) { failure = std::current_exception(); }
+        try { if (drafter) { drafter->restore_state(pending.draft); } }
+        catch (...) { if (!failure) { failure = std::current_exception(); } }
+        random = accepted ? pending.random_after.at(accepted - 1) : pending.random;
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+        if (retain_anchor && pending.anchor_fed) { target.step(pending.anchor); }
+        if (pending.outputs_fed) {
+            for (std::size_t index = 0; index < accepted; ++index) {
+                target.step(sampled[index]);
+            }
+        }
+        sampled_already_fed = accepted ? pending.outputs_fed : pending.anchor_already_fed;
+        last_sampled = accepted ? sampled[accepted - 1] : pending.anchor;
+        if (drafter && retain_anchor && (pending.anchor_fed || accepted)) {
+            synchronize_drafter();
+        }
+    }
+
+    void finalize_pending_profile() noexcept {
+        if (!pending_profile) { return; }
+        profile_decode_bytes += target.expert_read_bytes() - pending_profile->read_before;
+        profile_decode_tokens += pending_profile->produced_count;
+        const auto& counters = controller.counters();
+        std::fprintf(stderr,
+                     "expert_decode_read_bytes=%llu decode_tokens=%llu request=%llu "
+                     "spec_rounds=%llu spec_drafted=%llu spec_accepted=%llu spec_fallback=%llu "
+                     "spec_draft_seconds_request_cumulative=%.6f "
+                     "spec_verify_seconds_request_cumulative=%.6f "
+                     "spec_round_seconds_request_cumulative=%.6f "
+                     "spec_target_restore_replay_seconds_request_cumulative=%.6f "
+                     "spec_snapshot_pending_seconds_request_cumulative=%.6f "
+                     "spec_synchronize_drafter_seconds_request_cumulative=%.6f\n",
+                     static_cast<unsigned long long>(profile_decode_bytes),
+                     static_cast<unsigned long long>(profile_decode_tokens),
+                     static_cast<unsigned long long>(pending_profile->request),
+                     static_cast<unsigned long long>(speculative.rounds),
+                     static_cast<unsigned long long>(speculative.drafted_tokens),
+                     static_cast<unsigned long long>(speculative.accepted_tokens),
+                     static_cast<unsigned long long>(speculative.fallback_steps),
+                     counters.draft_seconds - phase_profile.controller_begin.draft_seconds,
+                     counters.verify_seconds - phase_profile.controller_begin.verify_seconds,
+                     counters.round_seconds - phase_profile.controller_begin.round_seconds,
+                     phase_profile.target_restore_replay_seconds,
+                     phase_profile.snapshot_pending_seconds,
+                     phase_profile.synchronize_drafter_seconds);
+        std::fflush(stderr);
+        pending_profile.reset();
+    }
+
+    void discard_pending() {
+        cached_logits = {};
+        if (publication) {
+            restore_pending(0, false);
+            publication.reset();
+        }
+        if (pending_profile) { pending_profile->produced_count = 0; }
+        finalize_pending_profile();
+    }
 
     std::uint32_t chunk;
     std::size_t cache_bytes;
@@ -40,13 +193,26 @@ struct DeepSeekV41Program::Generation {
     std::uint64_t profile_decode_tokens = 0, profile_decode_bytes = 0;
     std::vector<std::uint32_t> frequencies;
     std::mt19937_64 random;
-    std::array<TokenId, 1> sampled{};
+    std::array<TokenId, 6> sampled{};
     std::array<std::int32_t, 1> counts{1};
     GenerationTimings timings;
+    native::Program& target;
+    native::DSparkProgram* drafter = nullptr;
+    native::DsparkDecodeController controller;
+    bool profile_enabled = false;
+    PhaseProfile phase_profile;
+    bool proposals_active = false;
+    TokenId last_sampled = 0;
+    bool sampled_already_fed = false;
+    std::optional<PendingProfile> pending_profile;
+    std::optional<PendingState> publication;
+    FrontierLogits cached_logits;
+    SpeculativeStats speculative;
 };
 
 void DeepSeekV41Program::initialize_generation(const EngineOptions& options) {
-    generation_ = std::make_shared<Generation>(options);
+    generation_ = std::make_shared<Generation>(options, *native_, dspark_.get(),
+                                                dspark_draft_tokens_);
 }
 
 DeepSeekV41Program::~DeepSeekV41Program() { persist_expert_state(); }
@@ -153,6 +319,21 @@ contract::ContextProgress DeepSeekV41Program::poll_context(CancellationFlagView 
     state.source    = {};
     state.frontier  = state.reused;
     state.generated = 0;
+    state.sampled_already_fed = false;
+    state.publication.reset();
+    state.cached_logits = {};
+    if (state.drafter) { state.drafter->reset(); }
+    state.proposals_active = dspark_ && dspark_active_ &&
+                             state.base.options.sampling.temperature == 0;
+    state.speculative = {};
+    state.profile_enabled = profile_;
+    state.phase_profile = {state.controller.counters()};
+    if (state.proposals_active) {
+        state.speculative.backend = SpeculativeBackend::DSpark;
+        state.speculative.enabled = true;
+        state.speculative.draft_window = dspark_draft_tokens_;
+        state.speculative.accepted_per_position.assign(dspark_draft_tokens_, 0);
+    }
     state.random.seed(state.base.options.sampling.seed);
     state.timings = {};
     state.pending = state.finishable = false;
@@ -191,14 +372,25 @@ contract::PendingBatch DeepSeekV41Program::sample_pending(std::span<const float>
     if (state.pending || logits.size() != vocab_size_) {
         throw std::logic_error("DeepSeek pending transaction or logits mismatch");
     }
-    state.sampled[0] = sample_deepseek_logits(logits, state.base.options.sampling,
-                                              state.frequencies, state.random);
+    state.snapshot_pending(false);
+    try {
+        state.sampled[0] = sample_deepseek_logits(logits, state.base.options.sampling,
+                                                  state.frequencies, state.random);
+        if (state.publication) {
+            state.publication->random_after[0] = state.random;
+            state.publication->draws = 1;
+        }
+    } catch (...) {
+        state.discard_pending();
+        throw;
+    }
+    state.counts[0] = 1;
     contract::PendingBatch batch;
     batch.owner_       = this;
     batch.transaction_ = ++state.transaction;
     batch.rows_[0]     = state.sequence;
     batch.row_count_   = 1;
-    batch.tokens_      = state.sampled;
+    batch.tokens_      = std::span<const TokenId>(state.sampled).first(1);
     batch.row_counts_  = state.counts;
     batch.row_stride_  = 1;
     state.pending      = true;
@@ -257,23 +449,176 @@ DeepSeekV41Program::decode(std::span<const contract::SequenceHandle> sequences,
     }
     require_sequence(sequences[0]);
     auto& state = *generation_;
-    if (!state.generated || state.pending || state.finishable || (masks && masks->constrained(0))) {
+    if (!state.generated || state.generated >= state.base.facts.effective_output_tokens ||
+        state.pending || state.finishable || (masks && masks->constrained(0))) {
         throw std::logic_error("DeepSeek invalid decode transaction");
     }
     ExecutionTimingRecorder recorder(ExecutionTimingPhase::Submit, failed);
     const auto read_before = profile_ ? native_->expert_read_bytes() : 0;
-    auto logits   = native_->step(state.sampled[0]);
-    if (profile_) {
-        state.profile_decode_bytes += native_->expert_read_bytes() - read_before;
-        ++state.profile_decode_tokens;
-        std::fprintf(stderr,
-                     "expert_decode_read_bytes=%llu decode_tokens=%llu request=%llu\n",
-                     static_cast<unsigned long long>(state.profile_decode_bytes),
-                     static_cast<unsigned long long>(state.profile_decode_tokens),
-                     static_cast<unsigned long long>(state.epoch));
-        std::fflush(stderr);
+    std::vector<float> logits;
+    std::optional<contract::PendingBatch> speculative_batch;
+    if (state.proposals_active) {
+        const auto round_started = std::chrono::steady_clock::now();
+        auto cached_logits = std::move(state.cached_logits);
+        state.cached_logits = {};
+        state.snapshot_pending(true);
+        try {
+            if (!state.sampled_already_fed) {
+                state.publication->anchor_fed = true;
+                logits = native_->step(state.last_sampled);
+            } else if (cached_logits.position == native_->position() &&
+                       cached_logits.values.size() == vocab_size_) {
+                logits = std::move(cached_logits.values);
+            } else {
+                logits = native_->current_logits();
+            }
+            auto remaining = (std::min)(budgets[0].generated_tokens_remaining,
+                state.base.facts.effective_output_tokens - state.generated);
+            if (!remaining) { throw std::logic_error("DeepSeek DSpark output budget exhausted"); }
+            if (native_->position() < capacity_) {
+                state.synchronize_drafter();
+                using PolicyState = std::pair<std::mt19937_64, std::size_t>;
+                struct TargetCheckpoint {
+                    native::ProgramRollbackState state;
+                    const std::uint64_t* round_identity = nullptr;
+                    std::uint64_t mutation_epoch = 0;
+                };
+                std::uint64_t target_mutation_epoch = 0;
+                native::DsparkDecodeCallbacks<TargetCheckpoint,
+                    native::DSparkProgramState, PolicyState> callbacks;
+                callbacks.supports_batch_verification = true;
+                callbacks.supports_policy = true;
+                callbacks.initial_logits = logits;
+                std::vector<TokenId> verified_drafts;
+                bool verify_started = false;
+                bool verified_complete = false;
+                bool append_attempted = false;
+                callbacks.snapshot_target = [&] {
+                    auto snapshot = state.publication->anchor_already_fed
+                                        ? state.publication->target : native_->save_rollback_state();
+                    return TargetCheckpoint{std::move(snapshot), &target_mutation_epoch,
+                                            target_mutation_epoch};
+                };
+                callbacks.restore_target = [&](const TargetCheckpoint& checkpoint,
+                                                std::size_t prefix) {
+                    const auto& snapshot = checkpoint.state;
+                    if (prefix == 0 && !verify_started && !append_attempted && snapshot &&
+                        checkpoint.round_identity == &target_mutation_epoch &&
+                        checkpoint.mutation_epoch == target_mutation_epoch &&
+                        native_->position() == snapshot.position()) {
+                        return;
+                    }
+                    if (verified_complete && !append_attempted && prefix > 0 &&
+                        prefix == verified_drafts.size() &&
+                        native_->position() == snapshot.position() + prefix) {
+                        return;
+                    }
+                    Generation::ScopedPhaseTimer timer{state.profile_enabled
+                        ? &state.phase_profile.target_restore_replay_seconds : nullptr};
+                    ++target_mutation_epoch;
+                    native_->restore_rollback_state(snapshot);
+                    for (std::size_t index = 0; index < prefix; ++index) {
+                        ++target_mutation_epoch;
+                        native_->step(verified_drafts.at(index));
+                    }
+                };
+                callbacks.snapshot_draft = [&] {
+                    return state.publication->draft.position() == state.drafter->position()
+                               ? state.publication->draft : state.drafter->save_state();
+                };
+                callbacks.restore_draft = [&](const native::DSparkProgramState& snapshot) {
+                    state.drafter->restore_state(snapshot);
+                };
+                callbacks.snapshot_policy = [&] {
+                    return PolicyState{state.random, state.publication->draws};
+                };
+                callbacks.restore_policy = [&](const PolicyState& snapshot) {
+                    state.random = snapshot.first;
+                    state.publication->draws = snapshot.second;
+                };
+                callbacks.draft = [&](std::size_t maximum) {
+                    auto proposed = state.drafter->draft(state.last_sampled,
+                                                         static_cast<std::uint32_t>(maximum));
+                    if (proposed.block_position + 1 != native_->position()) {
+                        throw std::logic_error("DeepSeek DSpark anchor/tap alignment mismatch");
+                    }
+                    return std::move(proposed.tokens);
+                };
+                callbacks.verify_batch = [&](std::span<const TokenId> drafts) {
+                    verify_started = true;
+                    ++target_mutation_epoch;
+                    native::DsparkVerification result;
+                    verified_drafts.assign(drafts.begin(), drafts.end());
+                    if (!drafts.empty()) {
+                        auto verified = native_->verify_batch(drafts);
+                        for (auto& row : verified) {
+                            result.next_logits.push_back(std::move(row));
+                        }
+                    }
+                    verified_complete = true;
+                    return result;
+                };
+                callbacks.select = [&](std::span<const float> row,
+                                        std::span<const TokenId> prefix) {
+                    auto counts = state.frequencies;
+                    for (const auto token : prefix) { ++counts.at(token); }
+                    if (state.publication->draws != prefix.size() || prefix.size() >= 6) {
+                        throw std::logic_error("DeepSeek DSpark sampling prefix mismatch");
+                    }
+                    const auto token = sample_deepseek_logits(row, state.base.options.sampling,
+                                                               counts, state.random);
+                    state.publication->random_after[prefix.size()] = state.random;
+                    ++state.publication->draws;
+                    return token;
+                };
+                callbacks.append_target = [&](TokenId token) {
+                    append_attempted = true;
+                    ++target_mutation_epoch;
+                    state.publication->next_logits.values = native_->step(token);
+                    state.publication->next_logits.position = native_->position();
+                };
+                callbacks.synchronize_draft = [&](std::span<const TokenId>) {
+                    state.synchronize_drafter();
+                };
+                const auto pre_round_seconds = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - round_started).count();
+                auto result = state.controller.run(callbacks,
+                    {native_->position(), capacity_, remaining, static_cast<TokenId>(vocab_size_)},
+                    pre_round_seconds);
+                if (result.stop != native::DsparkStop::OrdinaryDecodeRequired) {
+                    if (result.tokens.empty() || result.tokens.size() > state.sampled.size() ||
+                        result.tokens.size() != state.publication->draws) {
+                        throw std::logic_error("DeepSeek DSpark produced an invalid pending extent");
+                    }
+                    state.counts[0] = static_cast<std::int32_t>(result.tokens.size());
+                    std::copy(result.tokens.begin(), result.tokens.end(), state.sampled.begin());
+                    state.publication->outputs_fed = true;
+                    state.publication->speculative = std::move(result);
+                    contract::PendingBatch batch;
+                    batch.owner_ = this;
+                    batch.transaction_ = ++state.transaction;
+                    batch.rows_[0] = state.sequence;
+                    batch.row_count_ = 1;
+                    batch.tokens_ = std::span<const TokenId>(state.sampled).first(state.counts[0]);
+                    batch.row_counts_ = state.counts;
+                    batch.row_stride_ = static_cast<std::uint32_t>(state.counts[0]);
+                    state.pending = true;
+                    speculative_batch.emplace(std::move(batch));
+                }
+            }
+            if (!speculative_batch) { speculative_batch.emplace(sample_pending(logits)); }
+        } catch (...) {
+            state.discard_pending();
+            throw;
+        }
+    } else {
+        logits = native_->step(state.last_sampled);
     }
-    auto batch    = sample_pending(logits);
+    auto batch = speculative_batch ? std::move(*speculative_batch) : sample_pending(logits);
+    if (profile_) {
+        state.pending_profile = Generation::PendingProfile{
+            read_before, static_cast<std::uint32_t>(state.counts[0]), state.epoch};
+    }
     batch.timing_ = recorder.finish();
     state.timings.decode_seconds += batch.timing_.elapsed_ns() * 1e-9;
     state.timings.decode_share_seconds = state.timings.decode_seconds;
@@ -282,16 +627,19 @@ DeepSeekV41Program::decode(std::span<const contract::SequenceHandle> sequences,
 
 contract::CommitResult DeepSeekV41Program::commit(contract::PendingBatch&& pending,
                                                   std::span<const CommitDecision> decisions,
-                                                  CommitObservation, ExecutionTiming*) {
+                                                  CommitObservation, ExecutionTiming* failed) {
     auto& state = *generation_;
     if (pending.owner_ != this || pending.transaction_ != state.transaction || !state.pending ||
         pending.row_count_ != 1 || decisions.size() != 1 || pending.rows_[0] != state.sequence ||
-        decisions[0].accepted_tokens > 1) {
+        state.counts[0] < 1 || state.counts[0] > static_cast<std::int32_t>(state.sampled.size()) ||
+        pending.row_stride_ != static_cast<std::uint32_t>(state.counts[0]) ||
+        decisions[0].accepted_tokens > static_cast<std::uint32_t>(state.counts[0])) {
         throw std::logic_error("DeepSeek pending commit invariant mismatch");
     }
     const auto& decision = decisions[0];
     if ((decision.prefix_execution_split_after &&
-         *decision.prefix_execution_split_after != decision.accepted_tokens) ||
+         (*decision.prefix_execution_split_after == 0 ||
+          *decision.prefix_execution_split_after > decision.accepted_tokens)) ||
         (!decision.terminal && !decision.cancelled && !decision.failed &&
          !decision.accepted_tokens)) {
         throw std::logic_error("DeepSeek unsupported execution split or empty active commit");
@@ -300,22 +648,72 @@ contract::CommitResult DeepSeekV41Program::commit(contract::PendingBatch&& pendi
     result.row_count = 1;
     auto& row        = result.rows[0];
     row.timings      = state.timings;
+    row.speculative  = state.speculative;
+    const auto accepted = decision.cancelled || decision.failed ? 0U : decision.accepted_tokens;
+    state.cached_logits = {};
+    if (state.publication && accepted != static_cast<std::uint32_t>(state.counts[0])) {
+        ExecutionTimingRecorder recorder(ExecutionTimingPhase::Submit, failed);
+        state.restore_pending(accepted, accepted != 0);
+        result.timing = recorder.finish();
+        if (state.publication->decode) {
+            state.timings.decode_seconds += result.timing.elapsed_ns() * 1e-9;
+            state.timings.decode_share_seconds = state.timings.decode_seconds;
+            row.timings = state.timings;
+        }
+    }
+    if (state.proposals_active && state.publication && state.publication->decode) {
+        const auto& round = state.publication->speculative;
+        if (state.publication->outputs_fed) {
+            ++state.speculative.rounds;
+            state.speculative.drafted_tokens += round.drafted;
+            const auto draft_accepted = (std::min)(round.accepted, std::size_t(accepted));
+            state.speculative.accepted_tokens += draft_accepted;
+            for (std::size_t index = 0; index < draft_accepted; ++index) {
+                ++state.speculative.accepted_per_position[index];
+            }
+        } else if (state.publication->draws) {
+            ++state.speculative.fallback_steps;
+        }
+        row.speculative.rounds = state.speculative.rounds;
+        row.speculative.drafted_tokens = state.speculative.drafted_tokens;
+        row.speculative.accepted_tokens = state.speculative.accepted_tokens;
+        row.speculative.fallback_steps = state.speculative.fallback_steps;
+        std::copy(state.speculative.accepted_per_position.begin(),
+                  state.speculative.accepted_per_position.end(),
+                  row.speculative.accepted_per_position.begin());
+    }
+    row.speculative_counters = {state.speculative.rounds, state.speculative.drafted_tokens,
+                                state.speculative.accepted_tokens,
+                                state.speculative.fallback_steps};
     if (decision.cancelled || decision.failed) {
         row.disposition = decision.cancelled ? CommitDisposition::CancelledReleased
                                              : CommitDisposition::FailedReleased;
         state.active    = false;
     } else {
-        if (decision.accepted_tokens) {
-            ++state.frequencies.at(state.sampled[0]);
-            ++state.generated;
+        for (std::size_t index = 0; index < accepted; ++index) {
+            ++state.frequencies.at(state.sampled[index]);
+        }
+        state.generated += accepted;
+        if (accepted) {
+            state.last_sampled = state.sampled[accepted - 1];
+            state.sampled_already_fed = state.publication && state.publication->outputs_fed;
         }
         state.finishable = decision.terminal;
         row.disposition =
             decision.terminal ? CommitDisposition::Finishable : CommitDisposition::Active;
     }
+    if (accepted == static_cast<std::uint32_t>(state.counts[0]) && state.publication &&
+        state.publication->outputs_fed &&
+        state.publication->next_logits.position == native_->position() &&
+        state.publication->next_logits.values.size() == vocab_size_) {
+        state.cached_logits = std::move(state.publication->next_logits);
+    }
+    if (state.pending_profile) { state.pending_profile->produced_count = accepted; }
+    state.finalize_pending_profile();
     pending.owner_     = nullptr;
     pending.row_count_ = 0;
     state.pending      = false;
+    state.publication.reset();
     return result;
 }
 
@@ -324,6 +722,11 @@ DeepSeekV41Program::abort_pending(contract::PendingBatch&& pending) noexcept {
     auto& state = *generation_;
     if (pending.owner_ != this || pending.transaction_ != state.transaction || !state.pending ||
         pending.row_count_ != 1) {
+        return {};
+    }
+    try { state.discard_pending(); }
+    catch (...) {
+        state.active = false;
         return {};
     }
     pending.owner_     = nullptr;
@@ -335,20 +738,33 @@ DeepSeekV41Program::abort_pending(contract::PendingBatch&& pending) noexcept {
 contract::FinishResult DeepSeekV41Program::finish(contract::SequenceHandle sequence) noexcept {
     auto& state = *generation_;
     if (!state.active || sequence != state.sequence || state.pending) { return {}; }
+    state.cached_logits = {};
     state.active = false;
     if (profile_) { emit_deepseek_v41_profile(*native_); }
-    return {.status = ConsumeStatus::Consumed, .timings = state.timings};
+    return {.status = ConsumeStatus::Consumed, .timings = state.timings,
+            .speculative = std::move(state.speculative)};
 }
 
 contract::AbortResult DeepSeekV41Program::abort(contract::SequenceHandle sequence) noexcept {
     auto& state = *generation_;
     if (!state.active || sequence != state.sequence) { return {}; }
+    try { state.discard_pending(); }
+    catch (...) {
+        state.active = state.pending = false;
+        return {};
+    }
     state.active = state.pending = false;
-    return {.status = ConsumeStatus::Consumed, .timings = state.timings};
+    return {.status = ConsumeStatus::Consumed, .timings = state.timings,
+            .speculative = std::move(state.speculative)};
 }
 
 void DeepSeekV41Program::fail_all_cleanup() noexcept {
     auto& state  = *generation_;
+    try { state.discard_pending(); }
+    catch (...) {
+        state.publication.reset();
+        state.pending_profile.reset();
+    }
     state.active = state.pending = false;
     state.binding.reset();
     state.source = {};
@@ -364,6 +780,11 @@ bool DeepSeekV41Program::recover_after_failure(bool discard_history) {
     fail_all_cleanup();
     if (discard_history) { generation_->cache.clear(); }
     native_->reset();
+    if (generation_->drafter) {
+        generation_->drafter->reset();
+        generation_->controller = native::DsparkDecodeController(dspark_draft_tokens_);
+        generation_->phase_profile = {};
+    }
     return true;
 }
 
@@ -373,6 +794,17 @@ contract::PhysicalUsageSnapshot DeepSeekV41Program::physical_usage() const noexc
     result.occupied.state_slots = generation_->active || generation_->binding ? 1 : 0;
     result.capacity.host_bytes  = generation_->cache_bytes;
     result.occupied.host_bytes  = generation_->cache.stats().bytes;
+    const auto logit_bytes = generation_->cached_logits.values.capacity() * sizeof(float);
+    result.capacity.host_bytes += logit_bytes;
+    result.occupied.host_bytes += logit_bytes;
+    if (generation_->publication) {
+        const auto& publication = *generation_->publication;
+        const auto bytes = publication.target.bytes() + publication.draft.bytes() +
+                           sizeof(Generation::PendingState) +
+                           publication.next_logits.values.capacity() * sizeof(float);
+        result.capacity.host_bytes += bytes;
+        result.occupied.host_bytes += bytes;
+    }
     return result;
 }
 

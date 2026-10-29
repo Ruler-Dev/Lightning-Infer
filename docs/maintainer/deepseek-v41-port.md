@@ -2022,6 +2022,88 @@ canonical arithmetic and target greedy decisions. Its selectively recovered
 source is unbuilt/unqualified at this checkpoint and is excluded from the
 kernel-wiring commit; no DSpark speedup or 25/300 target completion is claimed.
 
+### DSpark production qualification, 2026-10-29 01:04
+
+The subsequent selective port builds and passes 19 CPU tests and 14 GPU
+primitive qualifications across both GPUs. Production evidence is
+`F:/infernix-deepseek-run-logs/bench-20261029-004120/`: one Engine, one fill,
+coding-2k, draft OFF/ON/ON/OFF, window five, both variants loading the drafter.
+The executable SHA256 is
+`d3ffcbe76518373efa138e6ce26d21c23e398302f428edacf9d4a16aa09fd789`.
+
+| Variant | Mean tok/s | Last turns tok/s | Accepted draft tokens/round | Attention ms | CPU ms | GPU ms | Other ms | Gate |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| D, draft OFF | 4.9598 | 8.4896 | Not applicable | 36.7472 | 53.0945 | 7.5218 | 104.2591 | PASS |
+| D, draft ON | 4.1919 | 4.4237 | 1.5440 | 43.1235 | 28.5474 | 15.1831 | 151.7022 | PASS |
+
+All 20 complete generated-ID arrays match the earlier exact D run, including
+both active speculative passes. All 30 archived vocabulary-logit records pass
+bitwise. Active measured turns accept 298 draft tokens in 193 rounds, from 402
+proposals, with no fallback-only turn. Thus the drafter is genuinely active,
+but this implementation is slower and is not promoted to the default.
+
+The first OFF pass is cold: 286.7522 ms/token versus 116.4930 in the last OFF
+pass. ON passes take 250.2264 and 226.8860 ms/token. Aggregation is summed
+intervals divided by summed wall time, not an arithmetic average of rates.
+Other is the residual after the three displayed spans and includes draft,
+snapshot, transfer and source-read work; it is not a disjoint kernel timer.
+
+The fill reads 129239855264 bytes in 617.1375 s. Minimum sampled free RAM is
+4.2693 GiB; maximum sampled decode spill is 88.0352 MiB/token. The user's
+00:34 resource-policy change explicitly disables benchmark RAM, spill and
+disk threshold stops, retaining telemetry, numerical gates, ownership and
+the 90-minute lease. Earlier capped/active-disk aborted attempts remain
+adverse evidence and are not reclassified. Native allocation budgets remain
+unchanged: runtime allowance 3 GiB and PREFILL_FREEZE=1 for both variants.
+
+The next exact candidate is grouped canonical CPU execution for verification
+experts absent from VRAM. The present ON path uploads 733329116 bytes per
+committed token (699.36 MiB), spending 32.9935 ms in upload and 21.9971 ms in
+host copies. The candidate keeps original weights, groups all verification
+tokens per expert, and recombines contributions in the existing rank order.
+It is runtime opt-in and unqualified until its own completed A/B/B/A cycle.
+
+### Grouped CPU verification qualification, 2026-10-29 01:45
+
+The next completed cycle is
+`F:/infernix-deepseek-run-logs/bench-20261029-012243/`: coding-2k, one fill,
+one Engine, DSpark active throughout, GPU/CPU/CPU/GPU verification. The new
+route groups each non-VRAM expert's verification columns on the canonical
+CPU implementation, retaining original encoded weights and contribution order.
+Normal prefill does not use this verification-only route.
+
+| Verification | Mean tok/s | Last turns tok/s | Accepted draft tokens/round | Attention ms | CPU ms | GPU ms | Other ms | Gate |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| GPU | 4.1409 | 4.7016 | 1.1637 | 39.5367 | 28.4203 | 12.2731 | 161.2640 | PASS |
+| CPU | 4.9399 | 5.0015 | 1.4673 | 41.8567 | 65.6115 | 9.7410 | 85.2227 | PASS |
+
+All 30 archived vocabulary-logit records pass bitwise, and all 20 complete
+generated-ID arrays match the earlier exact D run. The 19 CPU checks and
+14 GPU primitive qualifications pass, including single/grouped canonical
+CPU versus GPU expert outputs on both GPUs. The executable SHA256 is
+`83dd5b7a0418171fc7ff1f1417631ae2fd83710eeb48b06956fdd62d0071ed6d`.
+
+The first GPU pass is colder: 273.3889 ms/token versus 209.5991 on the last
+GPU pass; CPU passes take 202.3497 and 202.5142 ms/token. Thus the balanced
+19.3% rate improvement is not a universal warm speedup. Last-turn rates
+use the last pass's diff and test-log turns, weighted by decode wall time.
+Upload and host-copy counters fall to zero with CPU verification, while CPU
+expert time rises by 37.1912 ms/token. The residual 85.2227 ms/token still
+includes draft, snapshots, replay and transfers; it is not a disjoint timer.
+The next investigation separates those phases before selecting another change.
+
+The fill reads 129213542560 bytes in 749.6989 s. Minimum sampled free RAM is
+4.2563 GiB; maximum monitored spill is 113.8906 MiB/token under the explicitly
+uncapped benchmark policy. GPU expert sets stay identical across all passes;
+RAM sets can warm and draft-length adaptation is timing-dependent. This run
+does not qualify prefill on 8192 computed tokens. DSpark remains globally OFF:
+the best previously qualified serial warmed turn rate remains about 8.58
+tok/s, and neither the 25 tok/s decode nor 300 tok/s prefill goal is complete.
+After qualification, grouped CPU verification becomes the default within the
+explicitly selected DSpark backend. Setting
+`INFERNIX_DEEPSEEK_DSPARK_VERIFY_CPU_EXPERTS=0` restores the original GPU route.
+This does not enable speculative decoding or alter normal prefill.
+
 
 
 

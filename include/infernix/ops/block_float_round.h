@@ -28,4 +28,16 @@ enum class BlockFloatRounding { E4M3_E8M0, E2M1_E8M0, E2M1_E4M3 };
 void block_float_round(const Tensor& input, BlockFloatRounding rounding, Tensor& out,
                        cudaStream_t stream);
 
+/**
+ * FP32 input variant with no pre-rounding. Same group/scale/codebook formula as
+ * block_float_round; FP32 out retains the reconstructed values without BF16 casts.
+ * BF16 out is allowed only for E4M3_E8M0 KV storage; its represented values are
+ * exact when finite and BF16-representable. Same shapes and stream contract.
+ * Exact in-place alias is allowed only for identical FP32 input/output views;
+ * BF16 output and all other operands must be disjoint.
+ * Independent enumerated-codebook oracle, exact encoded rounding on FP32 input.
+ */
+void block_float_round_fp32(const Tensor& input, BlockFloatRounding rounding,
+                            Tensor& out, cudaStream_t stream);
+
 }

@@ -21,11 +21,12 @@ void require(bool value, const char* message) {
 }
 
 bool same(const models::deepseek_v41::ProgramToggles& toggles, bool event, bool step, bool finite,
-          bool async, bool io, bool overlap, bool prefill) {
+          bool async, bool io, bool overlap, bool prefill, bool verify_cpu_experts) {
     return toggles.event_profile == event && toggles.step_profile == step &&
            toggles.device_finite_check == finite && toggles.async_routing == async &&
            toggles.cpu_lane_io == io && toggles.cpu_lane_overlap == overlap &&
-           toggles.prefill_local_moe == prefill;
+           toggles.prefill_local_moe == prefill &&
+           toggles.verify_cpu_experts == verify_cpu_experts;
 }
 
 struct FiniteSegment {
@@ -157,30 +158,34 @@ int main() {
             return found == environment.end() ? std::nullopt : std::optional(found->second);
         };
         const auto parse = [&] { return runtime::deepseek_v41_native_options(engine, read).toggles; };
-        require(same(parse(), false, false, false, false, false, false, false),
-                "every schedule switch defaults to the previous behaviour");
+        require(same(parse(), false, false, false, false, false, false, false, true),
+                "only qualified verification CPU experts default on");
         environment["INFERNIX_DEEPSEEK_DECODE_PIPELINE"] = "1";
-        require(same(parse(), true, false, true, true, true, true, false),
+        require(same(parse(), true, false, true, true, true, true, false, true),
                 "DECODE_PIPELINE enables the sync-free decode set only");
         environment["INFERNIX_DEEPSEEK_CPU_LANE_OVERLAP"] = "0";
         environment["INFERNIX_DEEPSEEK_EVENT_PROFILE"]    = "0";
-        require(same(parse(), false, false, true, true, true, false, false),
+        require(same(parse(), false, false, true, true, true, false, false, true),
                 "individual keys override the pipeline default");
         environment.clear();
         const char* keys[] = {"INFERNIX_DEEPSEEK_EVENT_PROFILE", "INFERNIX_DEEPSEEK_STEP_PROFILE",
                               "INFERNIX_DEEPSEEK_DEVICE_FINITE_CHECK",
                               "INFERNIX_DEEPSEEK_ASYNC_ROUTING", "INFERNIX_DEEPSEEK_CPU_LANE_IO",
                               "INFERNIX_DEEPSEEK_CPU_LANE_OVERLAP",
-                              "INFERNIX_DEEPSEEK_PREFILL_LOCAL_MOE"};
+                              "INFERNIX_DEEPSEEK_PREFILL_LOCAL_MOE",
+                              "INFERNIX_DEEPSEEK_DSPARK_VERIFY_CPU_EXPERTS"};
         for (std::size_t index = 0; index < std::size(keys); ++index) {
             environment.clear();
             environment[keys[index]] = "1";
             const auto toggles = parse();
             require(same(toggles, index == 0, index == 1, index == 2, index == 3, index == 4,
-                         index == 5, index == 6),
+                         index == 5, index == 6, true),
                     "each key sets exactly its switch");
             require(runtime::deepseek_v41_runtime_switchable(keys[index]),
                     "schedule switch must be runtime-switchable");
+            environment[keys[index]] = "0";
+            require(same(parse(), false, false, false, false, false, false, false, index != 7),
+                    "each key can be switched off again");
             environment[keys[index]] = "2";
             bool rejected = false;
             try {

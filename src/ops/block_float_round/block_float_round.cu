@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace infernix::ops {
 namespace {
@@ -30,16 +31,23 @@ __device__ float pow2_ceil(float value) {
     return __uint_as_float(exponent << 23);
 }
 
-__global__ void round_kernel(const __nv_bfloat16* input, std::int64_t input_pitch,
-                             __nv_bfloat16* out, std::int64_t output_pitch, int groups_per_token,
+template <typename Input, typename Output>
+__global__ void round_kernel(const Input* input, std::int64_t input_pitch,
+                             Output* out, std::int64_t output_pitch, int groups_per_token,
                              int group_size, std::int64_t jobs, BlockFloatRounding rounding) {
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     for (std::int64_t job = std::int64_t(blockIdx.x) * 4 + warp; job < jobs;
          job += std::int64_t(gridDim.x) * 4) {
         const auto token   = job / groups_per_token;
         const auto feature = job % groups_per_token * group_size + lane;
-        const float value =
-            lane < group_size ? __bfloat162float(input[token * input_pitch + feature]) : 0;
+        float value = 0;
+        if (lane < group_size) {
+            if constexpr (std::is_same_v<Input, float>) {
+                value = input[token * input_pitch + feature];
+            } else {
+                value = __bfloat162float(input[token * input_pitch + feature]);
+            }
+        }
         const float maximum = warp_max(fabsf(value));
         float scale;
         if (rounding == BlockFloatRounding::E4M3_E8M0) {
@@ -59,8 +67,12 @@ __global__ void round_kernel(const __nv_bfloat16* input, std::int64_t input_pitc
                                 value)
                     : copysignf(0.5F * canon::e2m1_x2(canon::e2m1_rn_satfinite(fabsf(normalized))),
                                 value);
-            out[token * output_pitch + feature] =
-                __float2bfloat16_rn(canon::mul_rn(rounded, scale));
+            if constexpr (std::is_same_v<Output, float>) {
+                out[token * output_pitch + feature] = canon::mul_rn(rounded, scale);
+            } else {
+                out[token * output_pitch + feature] =
+                    __float2bfloat16_rn(canon::mul_rn(rounded, scale));
+            }
         }
     }
 }
@@ -92,6 +104,46 @@ void block_float_round(const Tensor& input, BlockFloatRounding rounding, Tensor&
                                              input.nb[1] / 2, static_cast<__nv_bfloat16*>(out.data),
                                              out.nb[1] / 2, width / group_size, group_size, jobs,
                                              rounding);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void block_float_round_fp32(const Tensor& input, BlockFloatRounding rounding, Tensor& out,
+                            cudaStream_t stream) {
+    const int width = input.ne[0], tokens = input.ne[1];
+    int group_size = 32;
+    switch (rounding) {
+    case BlockFloatRounding::E4M3_E8M0:
+    case BlockFloatRounding::E2M1_E8M0: break;
+    case BlockFloatRounding::E2M1_E4M3: group_size = 16; break;
+    default: throw std::invalid_argument("block float FP32: unknown format");
+    }
+    const auto valid = [&](const Tensor& value) {
+        const auto bytes = std::int64_t(dtype_size(value.dtype));
+        return value.data && reinterpret_cast<std::uintptr_t>(value.data) % bytes == 0 &&
+               width > 0 && tokens > 0 && value.ne[0] == width &&
+               value.ne[1] == tokens && value.ne[2] == 1 && value.ne[3] == 1 &&
+               value.nb[0] == bytes && value.nb[1] >= std::int64_t(width) * bytes &&
+               value.nb[1] % bytes == 0 &&
+               value.nb[1] <= (std::numeric_limits<std::int64_t>::max() -
+                              std::int64_t(width) * bytes) / tokens;
+    };
+    if (input.dtype != DType::FP32 ||
+        (out.dtype != DType::FP32 && out.dtype != DType::BF16) ||
+        (out.dtype == DType::BF16 && rounding != BlockFloatRounding::E4M3_E8M0) ||
+        !valid(input) || !valid(out) || width % group_size) {
+        throw std::invalid_argument("block float FP32: malformed matrices or incomplete group");
+    }
+    const auto jobs = std::int64_t(width / group_size) * tokens;
+    const auto blocks = static_cast<int>(std::min<std::int64_t>((jobs + 3) / 4, 65535));
+    if (out.dtype == DType::FP32) {
+        round_kernel<<<blocks, 128, 0, stream>>>(static_cast<const float*>(input.data),
+            input.nb[1] / 4, static_cast<float*>(out.data), out.nb[1] / 4,
+            width / group_size, group_size, jobs, rounding);
+    } else {
+        round_kernel<<<blocks, 128, 0, stream>>>(static_cast<const float*>(input.data),
+            input.nb[1] / 4, static_cast<__nv_bfloat16*>(out.data), out.nb[1] / 2,
+            width / group_size, group_size, jobs, rounding);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

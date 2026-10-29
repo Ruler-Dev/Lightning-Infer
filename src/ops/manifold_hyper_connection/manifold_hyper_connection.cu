@@ -126,8 +126,18 @@ __global__ void coefficients_kernel(Coefficients args) {
     }
 }
 
+template <bool Rounded>
 __device__ float collapse(const float* residual, const float* mix, int streams, int hidden,
                           int feature) {
+    if constexpr (!Rounded) {
+        if (mix == nullptr) { return residual[feature]; }
+        float value = 0;
+        for (int branch = 0; branch < streams; ++branch) {
+            value = __fadd_rn(value, __fmul_rn(mix[branch],
+                residual[std::int64_t(branch) * hidden + feature]));
+        }
+        return value;
+    }
     double value = 0;
     if (mix == nullptr) {
         value = residual[feature];
@@ -136,7 +146,8 @@ __device__ float collapse(const float* residual, const float* mix, int streams, 
             value += double(mix[stream]) * residual[std::int64_t(stream) * hidden + feature];
         }
     }
-    return __bfloat162float(__float2bfloat16_rn(static_cast<float>(value)));
+    if constexpr (Rounded) { return __bfloat162float(__float2bfloat16_rn(static_cast<float>(value))); }
+    return static_cast<float>(value);
 }
 
 struct PreNorm {
@@ -150,6 +161,7 @@ struct PreNorm {
     float eps;
 };
 
+template <bool Rounded>
 __global__ void pre_norm_kernel(PreNorm args) {
     __shared__ float sums[8];
     __shared__ float inverse;
@@ -159,7 +171,7 @@ __global__ void pre_norm_kernel(PreNorm args) {
         float sum            = 0;
         for (std::int64_t feature = threadIdx.x; feature < args.hidden; feature += blockDim.x) {
             const float value =
-                collapse(residual, mix, args.streams, args.hidden, static_cast<int>(feature));
+                collapse<Rounded>(residual, mix, args.streams, args.hidden, static_cast<int>(feature));
             sum = fmaf(value, value, sum);
         }
         sum = block_reduce_sum<256>(sum, sums);
@@ -167,11 +179,15 @@ __global__ void pre_norm_kernel(PreNorm args) {
         __syncthreads();
         for (std::int64_t feature = threadIdx.x; feature < args.hidden; feature += blockDim.x) {
             const float value =
-                collapse(residual, mix, args.streams, args.hidden, static_cast<int>(feature));
-            const auto result = __float2bfloat16_rn(value * inverse * args.weight[feature]);
-            args.out[token * args.output_pitch + feature] = result;
-            if (args.out_f32 != nullptr) {
-                args.out_f32[token * args.fp32_pitch + feature] = __bfloat162float(result);
+                collapse<Rounded>(residual, mix, args.streams, args.hidden, static_cast<int>(feature));
+            if constexpr (Rounded) {
+                const auto result = __float2bfloat16_rn(value * inverse * args.weight[feature]);
+                args.out[token * args.output_pitch + feature] = result;
+                if (args.out_f32 != nullptr) {
+                    args.out_f32[token * args.fp32_pitch + feature] = __bfloat162float(result);
+                }
+            } else {
+                args.out_f32[token * args.fp32_pitch + feature] = value * inverse * args.weight[feature];
             }
         }
         __syncthreads();
@@ -270,7 +286,25 @@ void manifold_hc_pre_norm(const Tensor& residual, const Tensor* mix, const Tenso
                  streams,
                  hidden,
                  eps};
-    pre_norm_kernel<<<std::min(tokens, 65535), 256, 0, stream>>>(args);
+    pre_norm_kernel<true><<<std::min(tokens, 65535), 256, 0, stream>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void manifold_hc_pre_norm_fp32(const Tensor& residual, const Tensor* mix,
+                               const Tensor& norm_weight, std::int32_t streams,
+                               float eps, Tensor& out, cudaStream_t stream) {
+    const int hidden = hidden_size(residual, streams), tokens = residual.ne[1];
+    epsilon(eps);
+    matrix(residual, DType::FP32, residual.ne[0], tokens, true);
+    matrix(norm_weight, DType::FP32, hidden, 1);
+    matrix(out, DType::FP32, hidden, tokens, true);
+    if (mix != nullptr) { matrix(*mix, DType::FP32, streams, tokens); }
+    PreNorm args{static_cast<const float*>(residual.data),
+                 mix == nullptr ? nullptr : static_cast<const float*>(mix->data),
+                 static_cast<const float*>(norm_weight.data), nullptr,
+                 static_cast<float*>(out.data), residual.nb[1] / 4, 0,
+                 out.nb[1] / 4, tokens, streams, hidden, eps};
+    pre_norm_kernel<false><<<std::min(tokens, 65535), 256, 0, stream>>>(args);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -50,6 +50,18 @@ void manifold_hc_pre_norm(const Tensor& residual, const Tensor* mix, const Tenso
                           cudaStream_t stream);
 
 /**
+ * FP32 weighted collapse followed by FP32 RMS normalization, without BF16 casts.
+ * Same residual/mix/weight geometry as manifold_hc_pre_norm; out is FP32 [H,T].
+ * Finite represented operands and eps>0; FP64 formula oracle with FP32 reduction
+ * and storage error, 3e-6 absolute plus 3e-6 relative for finite square sums.
+ * Disjoint operands; pitched columns allowed. Workspace: none; no allocation.
+ * Execution: stream ordered and CUDA Graph capture safe.
+ */
+void manifold_hc_pre_norm_fp32(const Tensor& residual, const Tensor* mix,
+                               const Tensor& norm_weight, std::int32_t streams,
+                               float eps, Tensor& out, cudaStream_t stream);
+
+/**
  * Op: manifold hyper-connection residual update.
  * Math: h_new[k*H+d,t] = post[k,t]*block_output[d,t] + sum_j comb[j*S+k,t]*h_old[j*H+d,t].
  * Shapes/domain: contiguous FP32 residual [S*H,T], block_output [H,T], post [S,T], comb [S*S,T],
@@ -69,5 +81,22 @@ void manifold_hc_post(const Tensor& block_output, const Tensor& post, const Tens
  */
 void manifold_hc_expand(const Tensor& input, std::int32_t streams, Tensor& residual,
                         cudaStream_t stream);
+
+/**
+ * Op: ordered FP32 hyper-stream mean.
+ * Math: a[d,t]=+0.0f; for s=0..S-1 in order, a=RN_FP32(a+residual[s*H+d,t]);
+ * out[d,t]=RN_FP32(a*RN_FP32(1/S)). No reassociation, intermediate BF16 cast,
+ * or flushing of subnormal inputs/results; signed zeros follow FP32 round-to-nearest-even.
+ * Shapes/domain: FP32 residual [S*H,T], FP32 out [H,T], S=1..4, positive H,T,
+ * finite represented inputs and finite ordered sums. Both views permit pitched columns
+ * with contiguous float-aligned features and positive float-aligned column pitches.
+ * Numeric: exact FP32 words against the ordered FP32 formula, including signed zero.
+ * Effects: reads residual, writes only out's logical elements; the complete addressed
+ * storage spans, including intercolumn padding, must be disjoint. Null, misaligned,
+ * overlapping, invalid shape/stride, and overflowing address ranges are rejected.
+ * Workspace: none. Execution: stream ordered, CUDA Graph capture supported.
+ */
+void manifold_hc_mean(const Tensor& residual, std::int32_t streams, Tensor& out,
+                      cudaStream_t stream);
 
 }

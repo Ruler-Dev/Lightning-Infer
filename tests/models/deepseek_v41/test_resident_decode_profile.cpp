@@ -3,6 +3,7 @@
 #include "runtime/engine/deepseek_v41_instance.h"
 #include "runtime/engine/deepseek_v41_native_options.h"
 #include "runtime/engine/deepseek_v41_profile.h"
+#include "product/speculative_options.h"
 
 #include <nlohmann/json.hpp>
 
@@ -212,6 +213,12 @@ Options parse_options(int argc, char** argv) {
             options.output = std::string(value);
         } else if (key == "--max-tokens") {
             options.max_tokens = positive(value);
+        } else if (key == "--spec") {
+            options.engine.speculative.backend = product::parse_speculative_backend(value);
+        } else if (key == "--draft-model") {
+            options.engine.speculative.draft_model = std::string(value);
+        } else if (key == "--draft-tokens") {
+            options.engine.speculative.draft_tokens = positive(value);
         } else if (key == "--repeats") {
             options.repeats = positive(value);
         } else if (key == "--max-context") {
@@ -1047,6 +1054,15 @@ int run_benchmark(Runner& runner, const Options& options, const std::vector<Turn
                         {"reference_match", reference_match},
                         {"finish_reason", static_cast<unsigned>(result.finish_reason)},
                         {"engine_timing", timings_json(result.engine_timing)},
+                        {"speculative", {{"backend", product::speculative_backend_name(
+                                                         result.speculative.backend)},
+                                         {"enabled", result.speculative.enabled},
+                                         {"draft_window", result.speculative.draft_window},
+                                         {"rounds", result.speculative.rounds},
+                                         {"drafted_tokens", result.speculative.drafted_tokens},
+                                         {"accepted_tokens", result.speculative.accepted_tokens},
+                                         {"accepted_per_position", result.speculative.accepted_per_position},
+                                         {"fallback_steps", result.speculative.fallback_steps}}},
                         {"runtime_before", before},
                         {"runtime_after", runner.snapshot()},
                         {"expert_cache", nullptr},
@@ -1400,6 +1416,7 @@ Usage: infernix_deepseek_v41_resident_decode_profile [ARTIFACT]
   [--variants=variants.json] [--token-timeline] [--reference-ids=IDS.json] [--ids-out=IDS.json]
   [--devices=0,1] [--layer-split=24] [--max-tokens=8] [--repeats=2] [--context-cache-mib=N]
   [--max-context=N] [--prefill-chunk=N] [--chat-template=ISTA_TEMPLATE]
+  [--spec=dspark --draft-model=DRAFTER.gguf --draft-tokens=5]
   [--output=RESULTS.jsonl] [--list | --validate-only | --dry-run [--dry-run-diverge=VARIANT] | --self-test]
 ARTIFACT is required only for a GPU run. --list prints turn and pass plans (token upper
 bounds), --validate-only one summary; both return before Engine construction and CUDA.
@@ -1412,6 +1429,9 @@ An array of full prompt ID arrays is also accepted. No template/BOS is inserted.
 append_previous concatenates the previous turn's prompt and the CANONICAL pass's generated IDs
 (close_previous_with is appended unless they already end with it), then the supplied IDs, so
 every pass sees identical inputs. Output budget: 1..4096 tokens per turn.
+DSpark loads the public backend once; use runtime variant overrides
+INFERNIX_DEEPSEEK_DSPARK_ACTIVE="0" for baseline and "1" for candidate, with
+archived_gate_each_pass=true. The draft ceiling is 1..5 tokens.
 Variants (in-process A/B, one fill): {"kind":"deepseek-v41-variants-v1",
  "variants":[{"name":"base","overrides":{}},{"name":"x","overrides":{"INFERNIX_DEEPSEEK_KEY":"v"}}],
  "order":["base","x","x","base"],"prime":"base","prefix_cache":"keep","archived_gate_each_pass":true,

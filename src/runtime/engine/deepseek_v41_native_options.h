@@ -7,6 +7,7 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <stdexcept>
@@ -16,6 +17,49 @@
 namespace infernix::runtime {
 
 using DeepSeekEnvironment = std::function<std::optional<std::string>(std::string_view)>;
+
+struct DeepSeekDSparkOptions {
+    bool enabled = false;
+    bool active = true;
+    std::filesystem::path path;
+};
+
+inline DeepSeekDSparkOptions deepseek_v41_dspark_options(
+    const DeepSeekEnvironment& environment, const EngineOptions* engine = nullptr) {
+    const auto enabled = environment("INFERNIX_DEEPSEEK_DSPARK");
+    const auto path = environment("INFERNIX_DEEPSEEK_DSPARK_PATH");
+    const auto active = environment("INFERNIX_DEEPSEEK_DSPARK_ACTIVE");
+    if (enabled && *enabled != "0" && *enabled != "1") {
+        throw std::invalid_argument("INFERNIX_DEEPSEEK_DSPARK must be 0 or 1");
+    }
+    if (active && *active != "0" && *active != "1") {
+        throw std::invalid_argument("INFERNIX_DEEPSEEK_DSPARK_ACTIVE must be 0 or 1");
+    }
+    DeepSeekDSparkOptions result;
+    if (engine && engine->speculative.backend == SpeculativeBackend::DSpark) {
+        result.enabled = true;
+        result.path = engine->speculative.draft_model;
+        if (enabled && *enabled == "0") {
+            throw std::invalid_argument("DeepSeek DSpark public backend conflicts with disabled environment");
+        }
+        if (path && std::filesystem::path(*path) != result.path) {
+            throw std::invalid_argument("DeepSeek DSpark public and environment paths differ");
+        }
+    }
+    result.enabled = result.enabled || (enabled && *enabled == "1");
+    result.active = !active || *active == "1";
+    if (path) { result.path = *path; }
+    if (result.enabled && result.path.empty()) {
+        throw std::invalid_argument("DeepSeek DSpark requires a drafter path");
+    }
+    if (active && *active == "1" && !result.enabled) {
+        throw std::invalid_argument("DeepSeek DSpark activation requires a loaded drafter");
+    }
+    if (result.enabled && engine && engine->purpose != EnginePurpose::Generation) {
+        throw std::invalid_argument("DeepSeek DSpark is a generation backend, not causal scoring");
+    }
+    return result;
+}
 
 inline models::deepseek_v41::ProgramOptions
 deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironment& environment) {
@@ -200,6 +244,12 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         toggles.cpu_lane_io       = flag("INFERNIX_DEEPSEEK_CPU_LANE_IO", pipeline);
         toggles.cpu_lane_overlap  = flag("INFERNIX_DEEPSEEK_CPU_LANE_OVERLAP", pipeline);
         toggles.prefill_local_moe = flag("INFERNIX_DEEPSEEK_PREFILL_LOCAL_MOE", false);
+        const auto verify_cpu_experts = environment("INFERNIX_DEEPSEEK_DSPARK_VERIFY_CPU_EXPERTS");
+        if (verify_cpu_experts && *verify_cpu_experts != "0" && *verify_cpu_experts != "1") {
+            throw std::invalid_argument(
+                "INFERNIX_DEEPSEEK_DSPARK_VERIFY_CPU_EXPERTS must be 0 or 1");
+        }
+        toggles.verify_cpu_experts = !verify_cpu_experts || *verify_cpu_experts == "1";
     }
     if (const auto device = environment("INFERNIX_DEEPSEEK_PREFILL_MOE_DEVICE")) {
         int ordinal = -1;
@@ -271,19 +321,20 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
     if (!key.starts_with(prefix)) { return false; }
     key.remove_prefix(prefix.size());
     // CPU_FUSED (WP1) is process-wide; update_runtime_options sets the CPU library default.
-    static constexpr std::array<std::string_view, 10> global{
+    static constexpr std::array<std::string_view, 11> global{
         "PROFILE",          "PROFILE_COUNTERS",          "FAST_EXPERTS",       "FAST_DENSE",
         "REUSE_PROMOTIONS", "BATCH_BORROWED_DECODE",     "CHECK_LAYER_FINITE", "CPU_FUSED",
-        "GEMV_V2",          "ATTENTION_FP64_PARTITIONED"};
+        "GEMV_V2",          "ATTENTION_FP64_PARTITIONED", "DSPARK_ACTIVE"};
     static constexpr std::array<std::string_view, 10> per_segment{
         "CPU_MISS",   "CPU_WORKERS", "CPU_FAST_BLOCKS",          "CPU_GFLOPS",           "GPU_GFLOPS",
         "CPU_LOAD",   "CPU_MARGIN",  "CPU_CALIBRATION_INTERVAL", "PCIE_BYTES_PER_SECOND",
         "CPU_BYTES_PER_SECOND"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 8> schedule{
+    static constexpr std::array<std::string_view, 9> schedule{
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
-        "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE"};
+        "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
+        "DSPARK_VERIFY_CPU_EXPERTS"};
     if (std::find(schedule.begin(), schedule.end(), key) != schedule.end()) { return true; }
     for (const auto name : per_segment) {
         if (key == name) { return true; }

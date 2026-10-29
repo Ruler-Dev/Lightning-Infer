@@ -50,6 +50,62 @@ struct Attention {
     float scale;
 };
 
+__global__ void attention_fp32_kernel(Attention args, const float* query_rows, float* output) {
+    const int lane = threadIdx.x % 32;
+    for (auto job = std::int64_t(blockIdx.x) * 4 + threadIdx.x / 32; job < args.jobs;
+         job += std::int64_t(gridDim.x) * 4) {
+        const auto token = job / args.heads, head = job % args.heads;
+        const auto sequence = args.sequences[token];
+        const auto position = std::int64_t(args.positions[token]);
+        const auto first = max(std::int64_t(0), position - args.window_size + 1);
+        const auto window_count = position - first + 1;
+        double query[16] = {}, accumulator[16] = {};
+        for (int part = 0; part < 16; ++part) {
+            const int feature = lane + part * 32;
+            if (feature < args.width) {
+                query[part] = query_rows[token * args.query_pitch + head * args.width + feature];
+            }
+        }
+        double maximum = args.sinks[head], denominator = 1;
+        for (std::int64_t index = 0; index < window_count + args.selected_count; ++index) {
+            const __nv_bfloat16* key;
+            if (index < window_count) {
+                key = args.window + sequence * args.window_pitch +
+                      ((first + index) % args.ring) * args.width;
+            } else {
+                const int row = args.selected[token * args.selected_count + index - window_count];
+                if (row < 0) { continue; }
+                key = args.compressed + sequence * args.compressed_pitch +
+                      std::int64_t(row) * args.width;
+            }
+            double values[16] = {}, dot = 0;
+            for (int part = 0; part < 16; ++part) {
+                const int feature = lane + part * 32;
+                if (feature < args.width) {
+                    values[part] = __bfloat162float(key[feature]);
+                    dot += query[part] * values[part];
+                }
+            }
+            const double score = warp_sum(dot) * args.scale;
+            const double next_maximum = fmax(maximum, score);
+            const double old_mass = exp(maximum - next_maximum);
+            const double new_mass = exp(score - next_maximum);
+            denominator = denominator * old_mass + new_mass;
+            maximum = next_maximum;
+            for (int part = 0; part < 16; ++part) {
+                accumulator[part] = accumulator[part] * old_mass + new_mass * values[part];
+            }
+        }
+        for (int part = 0; part < 16; ++part) {
+            const int feature = lane + part * 32;
+            if (feature < args.width) {
+                output[token * args.output_pitch + head * args.width + feature] =
+                    float(accumulator[part] / denominator);
+            }
+        }
+    }
+}
+
 template <typename Accumulation, bool UniformNormalization, int Warps = 4>
 __global__ void attention_kernel(Attention args) {
     static_assert(!UniformNormalization || std::is_same_v<Accumulation, double>);
@@ -352,6 +408,55 @@ void sparse_mqa(const Tensor& query, const Tensor& window, const Tensor& positio
     detail::sparse_mqa_candidate(false, query, window, positions, sequences, sinks, window_size,
                                compressed, selected, scale, out, stream,
                                precision == SparseMqaPrecision::fp32, true);
+}
+
+void sparse_mqa_fp32(const Tensor& query, const Tensor& window, const Tensor& positions,
+                     const Tensor& sequences, const Tensor& sinks, std::int32_t window_size,
+                     const Tensor* compressed, const Tensor* selected, float scale, Tensor& out,
+                     cudaStream_t stream) {
+    const int width = query.ne[0], heads = query.ne[1], tokens = query.ne[2];
+    if (width < 1 || width > 512 || heads <= 0 || tokens <= 0 || window_size <= 0 ||
+        window_size > window.ne[1] || !std::isfinite(scale) ||
+        (compressed == nullptr) != (selected == nullptr)) {
+        throw std::invalid_argument("sparse MQA FP32: invalid geometry or bank pair");
+    }
+    const auto valid = [&](const Tensor& value) {
+        const auto slab = std::int64_t(width) * heads * 4;
+        return value.data && reinterpret_cast<std::uintptr_t>(value.data) % 4 == 0 &&
+               value.dtype == DType::FP32 && value.ne[0] == width &&
+               value.ne[1] == heads && value.ne[2] == tokens && value.ne[3] == 1 &&
+               value.nb[0] == 4 && value.nb[1] == std::int64_t(width) * 4 &&
+               value.nb[2] >= slab && value.nb[2] % 4 == 0 &&
+               value.nb[2] <= (std::numeric_limits<std::int64_t>::max() - slab) / tokens;
+    };
+    if (!valid(query) || !valid(out)) {
+        throw std::invalid_argument("sparse MQA FP32: malformed query or output volume");
+    }
+    volume(window, width, window.ne[1], window.ne[2]);
+    vector(positions, DType::I32, tokens);
+    vector(sequences, DType::I32, tokens);
+    vector(sinks, DType::FP32, heads);
+    if (compressed) {
+        volume(*compressed, width, compressed->ne[1], window.ne[2]);
+        if (!selected->data || selected->dtype != DType::I32 || selected->ne[0] <= 0 ||
+            selected->ne[1] != tokens || selected->ne[2] != 1 || selected->ne[3] != 1 ||
+            !selected->is_contiguous()) {
+            throw std::invalid_argument("sparse MQA FP32: malformed selected rows");
+        }
+    }
+    const auto jobs = std::int64_t(heads) * tokens;
+    Attention args{nullptr, static_cast<const __nv_bfloat16*>(window.data),
+        compressed ? static_cast<const __nv_bfloat16*>(compressed->data) : nullptr,
+        static_cast<const std::int32_t*>(positions.data),
+        static_cast<const std::int32_t*>(sequences.data),
+        selected ? static_cast<const std::int32_t*>(selected->data) : nullptr,
+        static_cast<const float*>(sinks.data), nullptr, query.nb[2] / 4, window.nb[2] / 2,
+        compressed ? compressed->nb[2] / 2 : 0, out.nb[2] / 4, jobs, width, heads,
+        window.ne[1], window_size, selected ? selected->ne[0] : 0, scale};
+    const auto blocks = int(std::min<std::int64_t>((jobs + 3) / 4, 65535));
+    attention_fp32_kernel<<<blocks, 128, 0, stream>>>(args,
+        static_cast<const float*>(query.data), static_cast<float*>(out.data));
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void mqa_ring_write(const Tensor& rows, const Tensor& positions, const Tensor& sequences,

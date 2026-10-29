@@ -266,6 +266,10 @@ infernix_add_op_test(infernix_manifold_hyper_connection_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_manifold_hyper_connection.cpp"
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_manifold_hyper_connection_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE)
+infernix_add_op_test(infernix_manifold_hc_mean_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_manifold_hc_mean.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_manifold_hc_mean_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE TIMEOUT 300)
 infernix_add_op_test(infernix_normalized_key_gate_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_normalized_key_gate.cpp"
   LIBRARIES infernix_ops)

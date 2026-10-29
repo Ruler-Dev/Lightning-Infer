@@ -1,4 +1,5 @@
 #include "options.h"
+#include "product/speculative_options.h"
 
 #include <filesystem>
 #include <functional>
@@ -108,10 +109,58 @@ int run_split_tests() {
     return failures;
 }
 
+int run_dspark_tests() {
+    using Arguments = std::vector<std::string>;
+    const auto with = [](Arguments extra) {
+        Arguments arguments{"infernix-cli", "target.gguf", "--prompt", "x", "--spec", "dspark",
+                            "--draft-model", "drafter.gguf"};
+        arguments.insert(arguments.end(), extra.begin(), extra.end());
+        return parse(std::move(arguments));
+    };
+    int failures = 0;
+    const auto ordinary = parse({"infernix-cli", "target.gguf", "--prompt", "x"}).speculative;
+    failures += check(ordinary.backend == infernix::SpeculativeBackend::None &&
+                          ordinary.draft_tokens == 0 && !ordinary.draft_tokens_auto &&
+                          ordinary.draft_model.empty() &&
+                          ordinary.proposal_head == infernix::ProposalHead::Full,
+                      "CLI ordinary speculative defaults changed");
+    failures += check(std::string(infernix::product::speculative_backend_name(
+                          infernix::product::parse_speculative_backend("dspark"))) == "dspark",
+                      "DSpark public backend name did not round-trip");
+    const auto defaults = with({}).speculative;
+    failures += check(defaults.backend == infernix::SpeculativeBackend::DSpark &&
+                          defaults.draft_model == std::filesystem::path("drafter.gguf") &&
+                          defaults.draft_tokens == 0 && !defaults.draft_tokens_auto &&
+                          defaults.proposal_head == infernix::ProposalHead::Full,
+                      "CLI DSpark defaults must defer the five-token width to Engine");
+    for (unsigned width = 0; width <= 5; ++width) {
+        const auto options = with({"--draft-tokens", std::to_string(width)}).speculative;
+        failures += check(options.backend == infernix::SpeculativeBackend::DSpark &&
+                              options.draft_tokens == width && !options.draft_tokens_auto,
+                          "CLI DSpark width was not preserved");
+    }
+    for (const Arguments extra : {
+             Arguments{"--draft-tokens", "6"}, {"--draft-tokens", "auto"},
+             {"--draft-tokens", "-1"}, {"--draft-tokens", "1.5"},
+             {"--ngram-draft-tokens", "1"}, {"--ngram-archive-mib", "512"},
+             {"--draft-tree-nodes", "7"}, {"--draft-tree-nodes", "auto"},
+             {"--lm-head-draft"}, {"--spec-min-p", "0"}, {"--spec-min-p", "0.5"},
+             {"--draft-model", ""}}) {
+        failures += check(rejects([&] { (void)with(extra); }),
+                          "CLI accepted an unsupported DSpark option");
+    }
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "target.gguf", "--prompt", "x", "--spec",
+                                       "dspark"});
+                      }),
+                      "CLI DSpark must require its companion file");
+    return failures;
+}
+
 } // namespace
 
 int run_tests() {
-    int failures      = 0;
+    int failures      = run_dspark_tests();
     const auto choice = parse({"infernix", "model.ninfer", "--prompt", "hello", "--choice", "",
                                "--choice", "a|b", "--choice", "你好"});
     failures += check(choice.choices == std::vector<std::string>{"", "a|b", "你好"},
