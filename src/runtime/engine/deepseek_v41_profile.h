@@ -163,7 +163,12 @@ inline void emit_deepseek_v41_profile_records(
                 "peer_device_read_s=%.9f peer_device_read_bytes=%llu "
                 "trace_s=%.6f prefetch_wait_s=%.9f promotion_s=%.9f promotion_bytes=%llu "
                 "cpu_transfer_bytes=%llu steps=%llu step_wall_s=%.6f span_s=%.6f host_syncs=%llu "
-                "expert_loads=%llu cpu_lane_wait_s=%.6f cpu_lane_overlaps=%llu\n",
+                "expert_loads=%llu cpu_lane_wait_s=%.6f cpu_lane_overlaps=%llu "
+                "miss_staged=%llu miss_staged_used=%llu miss_stage_dropped=%llu "
+                "lookahead_issued=%llu lookahead_hits=%llu lookahead_wasted_bytes=%llu "
+                "miss_wasted_bytes=%llu miss_wait_s=%.6f miss_read_s=%.6f miss_stall_s=%.6f "
+                "miss_staged_waits=%llu miss_unstaged_reads=%llu staged_copy_s=%.6f "
+                "route_predictions=%llu route_prediction_hits=%llu\n",
                 phase, index, state.attention_seconds, state.shared_expert_seconds,
                 state.routed_compute_seconds, state.cpu_miss_seconds, state.cpu_transfer_seconds,
                 state.experts.source_seconds, state.experts.upload_seconds,
@@ -192,7 +197,21 @@ inline void emit_deepseek_v41_profile_records(
                 static_cast<unsigned long long>(state.steps), state.step_wall_seconds,
                 state.span_seconds, static_cast<unsigned long long>(state.host_syncs),
                 static_cast<unsigned long long>(state.expert_loads), state.cpu_lane_wait_seconds,
-                static_cast<unsigned long long>(state.cpu_lane_overlaps));
+                static_cast<unsigned long long>(state.cpu_lane_overlaps),
+                static_cast<unsigned long long>(state.experts.miss_staged),
+                static_cast<unsigned long long>(state.experts.miss_staged_used),
+                static_cast<unsigned long long>(state.experts.miss_stage_dropped),
+                static_cast<unsigned long long>(state.experts.lookahead_issued),
+                static_cast<unsigned long long>(state.experts.lookahead_hits),
+                static_cast<unsigned long long>(state.experts.lookahead_wasted_bytes),
+                static_cast<unsigned long long>(state.experts.miss_wasted_bytes),
+                state.experts.miss_wait_seconds, state.experts.miss_read_seconds,
+                state.experts.miss_wait_seconds + state.experts.miss_read_seconds,
+                static_cast<unsigned long long>(state.experts.miss_staged_waits),
+                static_cast<unsigned long long>(state.experts.miss_unstaged_reads),
+                state.experts.staged_copy_seconds,
+                static_cast<unsigned long long>(state.route_predictions),
+                static_cast<unsigned long long>(state.route_prediction_hits));
         }
         std::fprintf(stderr,
                      "deepseek_profile cumulative=1 phase=%s handoff_s=%.6f handoff_bytes=%llu "

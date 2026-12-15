@@ -173,6 +173,18 @@ private:
 // ---- end WP3 helpers ---------------------------------------------------------------------------
 
 void add_expert_stats(ExpertCacheStats& target, const ExpertCacheStats& source) {
+    target.miss_staged += source.miss_staged;
+    target.miss_staged_used += source.miss_staged_used;
+    target.miss_stage_dropped += source.miss_stage_dropped;
+    target.lookahead_issued += source.lookahead_issued;
+    target.lookahead_hits += source.lookahead_hits;
+    target.lookahead_wasted_bytes += source.lookahead_wasted_bytes;
+    target.miss_wasted_bytes += source.miss_wasted_bytes;
+    target.miss_staged_waits += source.miss_staged_waits;
+    target.miss_unstaged_reads += source.miss_unstaged_reads;
+    target.miss_wait_seconds += source.miss_wait_seconds;
+    target.miss_read_seconds += source.miss_read_seconds;
+    target.staged_copy_seconds += source.staged_copy_seconds;
     target.requests += source.requests;
     target.device_hits += source.device_hits;
     target.host_hits += source.host_hits;
@@ -422,6 +434,15 @@ struct SegmentExecution {
     bool cpu_out_pending = false, finite_armed = false, finite_readback = false;
     DeviceBuffer finite_word;
     // ---- end WP3 state -------------------------------------------------------------------------
+    // ---- source-miss staging and route lookahead (ExpertCacheOptions::miss_prefetch) -----------
+    // The predicted routes of lookahead_layer land in lookahead_host (pinned) behind
+    // lookahead_event; lookahead_routes[layer] keeps a prediction until the layer's real routing
+    // scores it (ProgramStats::route_predictions / route_prediction_hits).
+    std::unique_ptr<PinnedHostBuffer> lookahead_host;
+    cudaEvent_t lookahead_event       = nullptr;
+    std::uint32_t lookahead_layer     = 0;
+    bool lookahead_enqueued           = false;
+    std::vector<std::vector<std::int32_t>> lookahead_routes;
 
     SegmentExecution(const Model& source, DeviceContext& execution_device, DeviceSegment range,
                      std::uint32_t segment, std::uint32_t context, Trace hook, Audit audit_hook,
@@ -567,7 +588,7 @@ struct SegmentExecution {
     ~SegmentExecution() {
         device.bind_to_current_thread_noexcept();
         cudaStreamSynchronize(device.stream);
-        for (auto* event : {route_event, cpu_out_event, finite_event}) {
+        for (auto* event : {route_event, cpu_out_event, finite_event, lookahead_event}) {
             if (event) { (void)cudaEventDestroy(event); }
         }
     }
@@ -742,6 +763,8 @@ struct SegmentExecution {
         history  = {};
         carry.fill();
         for (auto& prediction : route_prediction) { prediction.clear(); }
+        lookahead_enqueued = false;
+        for (auto& prediction : lookahead_routes) { prediction.clear(); }
         dspark_taps.clear();
         dspark_begin = dspark_count = 0;
     }
@@ -1302,6 +1325,79 @@ struct SegmentExecution {
         return true;
     }
 
+    // ---- source-miss staging (INFERNIX_DEEPSEEK_MISS_PREFETCH) --------------------------------
+    // Decode only: one column, a residency whose stager exists.
+    bool miss_staging(const Tensor& input) const {
+        return options.experts.miss_prefetch && residency && residency->miss_prefetch() &&
+               input.ne[1] == 1;
+    }
+
+    // Predicts layer + 1's routes from the residual stream after this layer's attention: layer
+    // + 1's ffn_norm (mixed with this layer's FFN coefficients `mix`, which layer + 1's own are
+    // not known yet) and its router with its bias and the same sqrt-softplus top-k as ffn(). Only
+    // fresh workspace buffers are written: the real step's values are untouched.
+    void enqueue_lookahead(std::uint32_t layer, const Tensor& residual, const Tensor& mix) {
+        lookahead_enqueued = false;
+        if (!options.experts.miss_lookahead || layer + 1 >= ownership.end) { return; }
+        const auto prefix = "text/layers/" + std::to_string(layer + 1) + "/";
+        auto wide         = alloc(DType::FP32, c.hidden_size);
+        (void)normalize(residual, prefix + "ffn_norm", &wide, &mix, c.hc_mult);
+        auto logits  = alloc(DType::FP32, c.num_experts), ids = alloc(DType::I32, c.top_k_experts),
+             weights = alloc(DType::FP32, c.top_k_experts);
+        project(wide, prefix + "moe/router", logits);
+        ops::sqrt_softplus_topk(logits, vector(prefix + "moe/router_bias"), c.top_k_experts,
+                                c.routed_scaling_factor, ids, weights, stream());
+        if (!lookahead_host) {
+            device.bind_to_current_thread();
+            lookahead_host = std::make_unique<PinnedHostBuffer>(
+                (std::size_t(c.top_k_experts) * 4 + 255) / 256 * 256);
+        }
+        if (!lookahead_event) { lookahead_event = make_event(); }
+        CUDA_CHECK(cudaMemcpyAsync(lookahead_host->data(), ids.data,
+                                   std::size_t(c.top_k_experts) * 4, cudaMemcpyDeviceToHost,
+                                   stream()));
+        CUDA_CHECK(cudaEventRecord(lookahead_event, stream()));
+        lookahead_layer    = layer + 1;
+        lookahead_enqueued = true;
+    }
+
+    // Stages the predicted misses once the prediction reached the host; `block` waits for it.
+    void collect_lookahead(bool block) {
+        if (!lookahead_enqueued) { return; }
+        if (block) {
+            CUDA_CHECK(cudaEventSynchronize(lookahead_event));
+        } else {
+            const auto status = cudaEventQuery(lookahead_event);
+            if (status == cudaErrorNotReady) {
+                (void)cudaGetLastError();
+                return;
+            }
+            CUDA_CHECK(status);
+        }
+        lookahead_enqueued = false;
+        if (lookahead_routes.size() != c.num_hidden_layers) {
+            lookahead_routes.assign(c.num_hidden_layers, {});
+        }
+        auto& predicted = lookahead_routes.at(lookahead_layer);
+        predicted.resize(c.top_k_experts);
+        std::memcpy(predicted.data(), lookahead_host->data(), predicted.size() * 4);
+        residency->stage_misses(lookahead_layer, predicted, true);
+    }
+
+    // At the real routing of `layer`: scores its prediction and stages its misses.
+    void stage_routes(std::uint32_t layer, std::span<const std::int32_t> chosen) {
+        if (layer < lookahead_routes.size() && !lookahead_routes[layer].empty()) {
+            for (const auto id : lookahead_routes[layer]) {
+                ++counters.route_predictions;
+                counters.route_prediction_hits +=
+                    std::find(chosen.begin(), chosen.end(), id) != chosen.end();
+            }
+            lookahead_routes[layer].clear();
+        }
+        residency->stage_misses(layer, chosen, false);
+    }
+    // ---- end source-miss staging ----------------------------------------------------------------
+
     bool execute_cpu_expert(std::uint32_t layer, std::uint32_t id, const Tensor& input,
                             Tensor& output) {
         if (!choose_cpu_route(layer, id, input)) { return false; }
@@ -1355,6 +1451,8 @@ struct SegmentExecution {
         project(input32, moe + "router", logits);
         ops::sqrt_softplus_topk(logits, vector(moe + "router_bias"), c.top_k_experts,
                                 c.routed_scaling_factor, ids, weights, stream());
+        const bool staging = miss_staging(input);
+        if (staging) { enqueue_lookahead(layer, residual, previous); }
         auto gate_up    = alloc(DType::FP32, 2 * c.moe_intermediate_size),
              activation = alloc(DType::BF16, c.moe_intermediate_size),
              result = alloc(DType::FP32, c.hidden_size), routed = alloc(DType::FP32, c.hidden_size);
@@ -1368,6 +1466,10 @@ struct SegmentExecution {
         std::vector<std::int32_t> chosen(c.top_k_experts);
         CUDA_CHECK(cudaMemcpy(chosen.data(), ids.data, chosen.size() * 4, cudaMemcpyDeviceToHost));
         if (residency) { residency->touch(layer, chosen); }
+        if (staging) {
+            stage_routes(layer, chosen);
+            collect_lookahead(true); // the device is idle: no wait
+        }
         route_prediction[layer] = chosen;
         const bool batch_remote = options.batch_borrowed_decode &&
                                   options.cpu_miss.mode != CpuMissMode::cpu && remote_expert_batch;
@@ -1450,6 +1552,9 @@ struct SegmentExecution {
             counters.cpu_transfer_bytes += input.bytes();
         }
         if (pinned) { CUDA_CHECK(cudaEventRecord(route_event, stream())); }
+        // The lookahead router runs after the routing readback point, so it never delays it.
+        const bool staging = miss_staging(input);
+        if (staging) { enqueue_lookahead(layer, residual, previous); }
         const ExpertBlock shared(model.weight(moe + "shared_gate"), model.weight(moe + "shared_up"),
                                  model.weight(moe + "shared_down"), c.swiglu_limit, options.fast_experts);
         timed(counters.shared_expert_seconds, [&] {
@@ -1467,6 +1572,12 @@ struct SegmentExecution {
             ++counters.host_syncs;
         }
         if (residency) { residency->touch(layer, chosen); }
+        if (staging) {
+            // Every source miss of this layer is read now, in parallel; the lookahead reads of
+            // layer + 1 follow as soon as its prediction reaches the host.
+            stage_routes(layer, chosen);
+            collect_lookahead(!async);
+        }
         route_prediction[layer] = chosen;
         const bool batch_remote = options.batch_borrowed_decode &&
                                   options.cpu_miss.mode != CpuMissMode::cpu && remote_expert_batch;
@@ -1519,7 +1630,9 @@ struct SegmentExecution {
                 auto contribution =
                     batch_remote && remote ? routed_batch.slice(1, packed_index++, 1) : routed;
                 ops::manifold_hc_post(contribution, scale, one, 1, result, stream());
+                if (staging) { collect_lookahead(false); }
             }
+            if (staging) { collect_lookahead(true); }
             ops::manifold_hc_post(result, coefficients.post, coefficients.comb, c.hc_mult,
                                   residual, stream());
             audit_sublayer(layer, false, before, input, result, coefficients, residual, &ids,
@@ -1585,6 +1698,16 @@ struct SegmentExecution {
         const bool overlap = options.toggles.cpu_lane_overlap && cpu_count;
         std::uint32_t first_cpu = 0;
         while (overlap && kinds[first_cpu] != Kind::cpu) { ++first_cpu; }
+        if (overlap && staging) {
+            // Overlap a CPU route whose bytes are not still being read, when there is one.
+            for (std::uint32_t route = first_cpu; route < top_k; ++route) {
+                if (kinds[route] == Kind::cpu &&
+                    !residency->stage_pending(layer, static_cast<std::uint32_t>(chosen[route]))) {
+                    first_cpu = route;
+                    break;
+                }
+            }
+        }
         if (overlap) {
             // One host lease at a time: the first CPU expert runs on the lane thread while this
             // thread launches the layer's VRAM-resident experts (hit loads touch no host frame
@@ -1593,7 +1716,9 @@ struct SegmentExecution {
                                [&](const std::array<Weight, 3>& weights_on_host) {
                 auto& thread        = cpu_lane();
                 double lane_seconds = 0;
-                thread.start([&, weights_on_host] { lane_seconds = compute(weights_on_host, 0); });
+                thread.start([&, weights_on_host] {
+                    lane_seconds = compute(weights_on_host, index[first_cpu]);
+                });
                 CpuLaneJoin join(thread);
                 for (std::uint32_t route = 0; route < top_k; ++route) {
                     if (kinds[route] == Kind::gpu &&
@@ -1614,7 +1739,11 @@ struct SegmentExecution {
             ++counters.cpu_lane_overlaps;
         }
         run_remote();
-        for (std::uint32_t route = 0; route < top_k; ++route) {
+        const auto pending_work = [&](std::uint32_t route) {
+            return (kinds[route] == Kind::gpu && !done[route]) ||
+                   (kinds[route] == Kind::cpu && !(overlap && route == first_cpu));
+        };
+        const auto run_route = [&](std::uint32_t route) {
             if (kinds[route] == Kind::gpu && !done[route]) {
                 run_gpu(route);
             } else if (kinds[route] == Kind::cpu && !(overlap && route == first_cpu)) {
@@ -1623,6 +1752,36 @@ struct SegmentExecution {
                                        observe_cpu(compute(weights_on_host, index[route]));
                                    });
             }
+        };
+        if (!staging) {
+            for (std::uint32_t route = 0; route < top_k; ++route) { run_route(route); }
+        } else {
+            // Routes whose bytes are at hand first (route order), then the staged source misses
+            // in the order their reads land. Each route writes its own column or CPU slot and
+            // the contributions are still added below in route order, so the sums are unchanged.
+            std::vector<std::uint32_t> waiting;
+            for (std::uint32_t route = 0; route < top_k; ++route) {
+                if (pending_work(route) &&
+                    residency->stage_pending(layer, static_cast<std::uint32_t>(chosen[route]))) {
+                    waiting.push_back(route);
+                    continue;
+                }
+                run_route(route);
+                collect_lookahead(false);
+            }
+            std::vector<std::uint32_t> waiting_ids;
+            while (!waiting.empty()) {
+                waiting_ids.clear();
+                for (const auto route : waiting) {
+                    waiting_ids.push_back(static_cast<std::uint32_t>(chosen[route]));
+                }
+                const auto pick = std::min(residency->wait_staged_any(layer, waiting_ids),
+                                           waiting.size() - 1);
+                run_route(waiting[pick]);
+                waiting.erase(waiting.begin() + static_cast<std::ptrdiff_t>(pick));
+                collect_lookahead(false);
+            }
+            collect_lookahead(true);
         }
         Tensor cpu_columns;
         if (cpu_count) {
@@ -2748,6 +2907,25 @@ struct Program::Impl {
                 }
                 return false;
             });
+        }
+        for (std::size_t index = 0; index < segments.size(); ++index) {
+            if (!segments[index]->residency || !segments[index]->residency->miss_prefetch()) {
+                continue;
+            }
+            // A miss another segment holds is served from there (peer RAM copy, borrowed route
+            // or peer VRAM copy), never from the original GGUF: do not stage it.
+            segments[index]->residency->set_stage_skip(
+                [this, index](std::uint32_t layer, std::uint32_t expert) {
+                    for (std::size_t peer = 0; peer < segments.size(); ++peer) {
+                        if (peer == index || !segments[peer]->residency) { continue; }
+                        auto& cache = *segments[peer]->residency;
+                        if (cache.device_resident(layer, expert) ||
+                            cache.host_resident(layer, expert)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                });
         }
         for (std::size_t index = 0; index < segments.size(); ++index) {
             if (!segments[index]->residency || !segments[index]->options.experts.exclusive_tiers) {
@@ -4171,6 +4349,8 @@ ProgramStats Program::stats() const {
         result.span_seconds += counters.span_seconds;
         result.cpu_lane_wait_seconds += counters.cpu_lane_wait_seconds;
         result.cpu_lane_overlaps += counters.cpu_lane_overlaps;
+        result.route_predictions += counters.route_predictions;
+        result.route_prediction_hits += counters.route_prediction_hits;
     }
     result.steps             = impl_->steps;
     result.step_wall_seconds = impl_->step_wall_seconds;

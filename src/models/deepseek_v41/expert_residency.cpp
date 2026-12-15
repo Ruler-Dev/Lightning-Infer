@@ -6,6 +6,7 @@
 #include "core/weight_view.h"
 #include "models/deepseek_v41/expert_prefetch.h"
 #include "models/deepseek_v41/expert_host_block.h"
+#include "models/deepseek_v41/expert_miss_stager.h"
 #include "models/deepseek_v41/promotion_budget.h"
 
 #include <algorithm>
@@ -47,6 +48,46 @@ std::shared_ptr<std::atomic<bool>> shared_prompt_flag(const GgufStorage* storage
         slot = flag;
     }
     return flag;
+}
+
+// The source-miss stager shared by the residencies over one GGUF storage (one Program's
+// segments, which read the same shards from the same drive): one slot pool and one queue depth.
+// Created by the first residency with miss_prefetch, before it plans its RAM tiers, and sized to
+// leave the RAM reserve (plus two landing frames) free; null when not even one slot fits.
+std::shared_ptr<ExpertMissStager> shared_stager(const GgufStorage& storage,
+                                                const ExpertCacheOptions& options,
+                                                std::uint64_t largest) {
+    static std::mutex mutex;
+    static std::map<const GgufStorage*, std::weak_ptr<ExpertMissStager>> stagers;
+    std::lock_guard lock(mutex);
+    auto& slot = stagers[&storage];
+    if (auto existing = slot.lock()) { return existing; }
+    ExpertMissStager::Options stager_options;
+    stager_options.slot_bytes  = largest;
+    stager_options.depth       = options.miss_prefetch_depth;
+    stager_options.piece_bytes = options.miss_prefetch_piece_bytes;
+    const auto available       = available_host_memory_bytes();
+    const auto keep            = options.host_reserve_bytes + 2 * largest;
+    stager_options.budget_bytes =
+        std::min(options.miss_prefetch_bytes, available > keep ? available - keep : 0);
+    auto created = std::make_shared<ExpertMissStager>(
+        [&storage](std::size_t file) { return storage.file_path(file); }, stager_options);
+    std::fprintf(stderr,
+                 "deepseek_miss_prefetch slots=%zu slot_bytes=%llu pool_bytes=%llu depth=%u "
+                 "piece_bytes=%llu requested_bytes=%llu free_host=%llu\n",
+                 created->slots(), static_cast<unsigned long long>(created->slot_stride()),
+                 static_cast<unsigned long long>(created->memory_bytes()),
+                 static_cast<unsigned>(stager_options.depth),
+                 static_cast<unsigned long long>(stager_options.piece_bytes),
+                 static_cast<unsigned long long>(options.miss_prefetch_bytes),
+                 static_cast<unsigned long long>(available_host_memory_bytes()));
+    if (!created->slots()) { return nullptr; }
+    slot = created;
+    return created;
+}
+
+std::uint64_t stage_key(std::uint32_t layer, std::uint32_t expert) {
+    return (std::uint64_t(layer) << 32) | expert;
 }
 
 // The copy stream and events of background promotions; destroyed (after its copies completed)
@@ -141,6 +182,42 @@ struct ExpertResidency::Impl {
         ++host_copy_count;
         host_copy_nanoseconds += static_cast<std::uint64_t>(std::max(0.0, seconds) * 1e9);
     }
+    // Source-miss staging (miss_prefetch); counters guarded by miss_mutex because the source
+    // reader also runs on the RAM prefetch worker.
+    std::shared_ptr<ExpertMissStager> stager;
+    std::function<bool(std::uint32_t, std::uint32_t)> stage_skip;
+    mutable std::mutex miss_mutex;
+    ExpertCacheStats miss;
+
+    void note_take(const ExpertMissStager::Take& taken) {
+        std::lock_guard lock(miss_mutex);
+        if (taken.waited) {
+            ++miss.miss_staged_waits;
+            miss.miss_wait_seconds += taken.wait_seconds;
+        }
+        if (taken.failed) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true)) {
+                std::fprintf(stderr, "deepseek_miss_prefetch warning: a staged read failed; the "
+                                     "expert was read from the source instead\n");
+            }
+        }
+        if (!taken.staged) { return; }
+        ++miss.miss_staged_used;
+        miss.lookahead_hits += taken.lookahead;
+        miss.staged_copy_seconds += taken.copy_seconds;
+    }
+
+    void note_retired(const ExpertMissStager::Retired& retired) {
+        std::lock_guard lock(miss_mutex);
+        miss.miss_wasted_bytes += retired.bytes;
+        miss.lookahead_wasted_bytes += retired.lookahead_bytes;
+    }
+
+    void retire_stages(const std::function<bool(std::uint32_t)>& keep = {}) {
+        if (stager) { note_retired(stager->retire(this, keep)); }
+    }
+
     // Background promotions (declared last: destroyed first, after their copies completed).
     std::unique_ptr<BackgroundEngine> engine;
     std::unique_ptr<ExpertBackgroundMover> mover;
@@ -294,6 +371,7 @@ struct ExpertResidency::Impl {
         gpu_cache            = std::make_unique<ExpertClassCache>(sizes, device_regions);
         resident             = DeviceBuffer(static_cast<std::size_t>(gpu_cache->capacity_bytes()));
         staging              = DeviceBuffer(static_cast<std::size_t>(largest));
+        if (options.miss_prefetch) { stager = shared_stager(storage, options, largest); }
         const auto available = available_host_memory_bytes();
         if (available < options.host_reserve_bytes ||
             host_staging > available - options.host_reserve_bytes) {
@@ -360,15 +438,28 @@ struct ExpertResidency::Impl {
                     count_host_copy(target.size(), elapsed(copy_started));
                     return std::uint64_t(0);
                 }
-                const auto record = storage.expert(begin + selected / experts, selected % experts);
+                const auto layer = begin + selected / experts, expert = selected % experts;
+                const auto record = storage.expert(layer, expert);
                 const auto positions = offsets(record);
                 if (positions[3] != target.size()) {
                     throw std::runtime_error("DeepSeek residency: expert class changed");
                 }
+                if (stager) {
+                    // Identical frame bytes from the stage (ExpertMissStager::take).
+                    const auto taken = stager->take(stage_key(layer, expert), target);
+                    note_take(taken);
+                    if (taken.staged) { return taken.read_bytes; }
+                }
+                const auto read_started = Clock::now();
                 std::memset(target.data(), 0, target.size());
                 auto bytes = read(record.gate, target.data());
                 bytes += read(record.up, target.data() + positions[1]);
                 bytes += read(record.down, target.data() + positions[2]);
+                if (stager) {
+                    std::lock_guard lock(miss_mutex);
+                    ++miss.miss_unstaged_reads;
+                    miss.miss_read_seconds += elapsed(read_started);
+                }
                 return bytes;
             },
             options.prefetch ? options.prefetch_queue_capacity : 0);
@@ -378,7 +469,14 @@ struct ExpertResidency::Impl {
         create_background();
     }
 
-    ~Impl() { host_cache.reset(); }
+    ~Impl() {
+        host_cache.reset();
+        if (stager) {
+            try {
+                (void)stager->retire(this);
+            } catch (...) {}
+        }
+    }
 
     void settle() {
         const auto started = Clock::now();
@@ -1015,6 +1113,7 @@ bool ExpertResidency::copy_host_resident(std::uint32_t layer, std::uint32_t expe
 
 void ExpertResidency::cancel_prefetch() {
     impl_->host_cache->cancel();
+    impl_->retire_stages();
     // Program cancels prefetches exactly when it prepares a prompt (and on reset and state
     // restore, which a prompt or a decode round always follows); begin_round ends the phase.
     // A background move in flight is completed (or cancelled) first.
@@ -1050,6 +1149,8 @@ void ExpertResidency::reset_stats() {
     impl_->host_copy_bytes       = 0;
     impl_->host_copy_count       = 0;
     impl_->host_copy_nanoseconds = 0;
+    std::lock_guard lock(impl_->miss_mutex);
+    impl_->miss = {};
 }
 
 std::array<Weight, 3> ExpertResidency::load(std::uint32_t layer, std::uint32_t expert) {
@@ -1217,6 +1318,72 @@ std::uint32_t ExpertResidency::warm_start(const ExpertClassCache::SavedState& st
     return loaded;
 }
 
+bool ExpertResidency::miss_prefetch() const noexcept { return impl_->stager != nullptr; }
+
+void ExpertResidency::stage_misses(std::uint32_t layer, std::span<const std::int32_t> experts,
+                                   bool lookahead) {
+    auto& state = *impl_;
+    if (!state.stager || layer < state.begin || layer >= state.end) { return; }
+    if (!lookahead) {
+        // Stages of this residency for other layers are stale (the token moved on, or a
+        // prediction missed); landed ones free their slot now.
+        state.retire_stages([layer](std::uint32_t staged) {
+            return staged == layer || staged == layer + 1;
+        });
+    }
+    for (const auto routed : experts) {
+        if (routed < 0 || static_cast<std::uint32_t>(routed) >= state.experts) { continue; }
+        const auto expert   = static_cast<std::uint32_t>(routed);
+        const auto selected = state.key(layer, expert);
+        if (const auto lease = state.gpu_cache->acquire(selected)) {
+            state.gpu_cache->release(*lease);
+            continue;
+        }
+        if (state.host_cache->contains(selected) ||
+            (state.peers.ready && state.peers.ready(layer, expert)) ||
+            (state.stage_skip && state.stage_skip(layer, expert))) {
+            continue;
+        }
+        const auto record    = state.storage.expert(layer, expert);
+        const auto positions = offsets(record);
+        if (positions[3] != state.sizes[selected]) { continue; }
+        const std::array<StagedExtent, 3> extents{{
+            {record.gate.file, record.gate.offset, record.gate.bytes, positions[0]},
+            {record.up.file, record.up.offset, record.up.bytes, positions[1]},
+            {record.down.file, record.down.offset, record.down.bytes, positions[2]},
+        }};
+        const auto issued = state.stager->issue(&state, stage_key(layer, expert), layer, extents,
+                                                state.sizes[selected], lookahead);
+        std::lock_guard lock(state.miss_mutex);
+        if (issued == ExpertMissStager::Issue::issued) {
+            ++(lookahead ? state.miss.lookahead_issued : state.miss.miss_staged);
+        } else if (issued == ExpertMissStager::Issue::no_slot) {
+            ++state.miss.miss_stage_dropped;
+        }
+    }
+}
+
+bool ExpertResidency::stage_pending(std::uint32_t layer, std::uint32_t expert) const {
+    return impl_->stager && impl_->stager->pending(stage_key(layer, expert));
+}
+
+std::size_t ExpertResidency::wait_staged_any(std::uint32_t layer,
+                                             std::span<const std::uint32_t> experts) {
+    if (!impl_->stager || experts.empty()) { return 0; }
+    std::vector<std::uint64_t> keys;
+    keys.reserve(experts.size());
+    for (const auto expert : experts) { keys.push_back(stage_key(layer, expert)); }
+    const auto started = Clock::now();
+    const auto index   = impl_->stager->wait_any(keys);
+    std::lock_guard lock(impl_->miss_mutex);
+    impl_->miss.miss_wait_seconds += elapsed(started);
+    return index;
+}
+
+void ExpertResidency::set_stage_skip(std::function<bool(std::uint32_t, std::uint32_t)> held) {
+    impl_->stage_skip = std::move(held);
+}
+
 ExpertTierUsage ExpertResidency::tier_usage() const {
     ExpertTierUsage result{impl_->counters.device_capacity, impl_->counters.host_capacity,
                            impl_->gpu_cache->classes(), impl_->host_cache->classes()};
@@ -1260,6 +1427,22 @@ ExpertCacheStats ExpertResidency::stats() const {
     result.host_copy_bytes       = impl_->host_copy_bytes.load();
     result.host_copy_count       = impl_->host_copy_count.load();
     result.host_copy_seconds     = static_cast<double>(impl_->host_copy_nanoseconds.load()) * 1e-9;
+    {
+        std::lock_guard lock(impl_->miss_mutex);
+        const auto& miss            = impl_->miss;
+        result.miss_staged          = miss.miss_staged;
+        result.miss_staged_used     = miss.miss_staged_used;
+        result.miss_stage_dropped   = miss.miss_stage_dropped;
+        result.lookahead_issued     = miss.lookahead_issued;
+        result.lookahead_hits       = miss.lookahead_hits;
+        result.lookahead_wasted_bytes = miss.lookahead_wasted_bytes;
+        result.miss_wasted_bytes    = miss.miss_wasted_bytes;
+        result.miss_staged_waits    = miss.miss_staged_waits;
+        result.miss_unstaged_reads  = miss.miss_unstaged_reads;
+        result.miss_wait_seconds    = miss.miss_wait_seconds;
+        result.miss_read_seconds    = miss.miss_read_seconds;
+        result.staged_copy_seconds  = miss.staged_copy_seconds;
+    }
     if (impl_->mover) {
         // Cumulative since construction (reset_stats does not reset the mover).
         const auto& moves          = impl_->mover->stats();

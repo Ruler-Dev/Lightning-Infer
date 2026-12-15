@@ -18,6 +18,7 @@ target_sources(infernix_model_runtime PRIVATE deepseek_v41/expert.cpp)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/expert_class_cache.cpp)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/expert_residency.cpp)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/expert_prefetch.cpp)
+target_sources(infernix_model_runtime PRIVATE deepseek_v41/expert_miss_stager.cpp)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/cpu_miss_policy.cpp)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/program.cpp
   deepseek_v41/frontend/chat_template.cpp

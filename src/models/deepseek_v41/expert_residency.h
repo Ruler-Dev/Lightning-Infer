@@ -60,6 +60,19 @@ struct ExpertCacheOptions {
     double background_margin             = 2;              // _BACKGROUND_MARGIN[_n]
     std::uint32_t background_min_count   = 2;              // LFRU uses before a promotion
     std::uint64_t background_bytes_per_round = 0;          // _BACKGROUND_BYTES[_n]; 0: unlimited
+    // Decode source-miss staging (ExpertMissStager, INFERNIX_DEEPSEEK_MISS_PREFETCH): Program
+    // calls stage_misses() with each layer's routes as soon as they are known and with a
+    // predicted next layer's routes (lookahead); the experts no tier holds are read in parallel
+    // into a host slot pool shared by every residency over the same GGUF storage, and the source
+    // reader consumes them. Bytes never change. The pool is allocated before the RAM tiers are
+    // planned and is shrunk (or dropped) to keep host_reserve_bytes free.
+    bool miss_prefetch                      = false;
+    std::uint64_t miss_prefetch_bytes       = 256ULL << 20; // _MISS_PREFETCH_BYTES (<= 1 GiB)
+    std::uint32_t miss_prefetch_depth       = 8;            // _MISS_PREFETCH_DEPTH (1..64)
+    std::uint64_t miss_prefetch_piece_bytes = 4ULL << 20;   // _MISS_PREFETCH_PIECE_BYTES
+    // With miss_prefetch, Program also predicts layer L+1's routes after layer L's attention and
+    // stages their misses (INFERNIX_DEEPSEEK_MISS_LOOKAHEAD, default 1).
+    bool miss_lookahead = true;
 };
 
 struct ExpertCacheStats {
@@ -98,6 +111,18 @@ struct ExpertCacheStats {
     // because a frame was still read, moves cancelled (prompt start, peer retire, warm start).
     std::uint64_t background_up = 0, background_down = 0, background_bytes = 0;
     std::uint64_t background_deferred = 0, background_aborted = 0, background_chunks = 0;
+    // Source-miss staging (miss_prefetch). miss_staged: demand experts whose reads were issued
+    // at routing time; lookahead_issued: predicted experts read ahead; *_used/lookahead_hits:
+    // staged experts the source reader consumed (a lookahead hit is a consumed prediction);
+    // miss_stage_dropped: no free slot; *_wasted_bytes: staged bytes retired unconsumed.
+    // miss_wait_seconds: the reader blocked on staged reads still in flight; miss_read_seconds:
+    // synchronous source reads of misses that were not staged. Their sum is the time the step
+    // still waited on SSD misses (the reader runs on the compute thread unless the RAM prefetch
+    // queue is on). staged_copy_seconds: frame assembly memcpy of consumed stages.
+    std::uint64_t miss_staged = 0, miss_staged_used = 0, miss_stage_dropped = 0;
+    std::uint64_t lookahead_issued = 0, lookahead_hits = 0, lookahead_wasted_bytes = 0;
+    std::uint64_t miss_wasted_bytes = 0, miss_staged_waits = 0, miss_unstaged_reads = 0;
+    double miss_wait_seconds = 0, miss_read_seconds = 0, staged_copy_seconds = 0;
 };
 
 struct ExpertTierUsage {
@@ -156,6 +181,18 @@ public:
                              std::uint32_t max_keys, bool seed_counts = true);
     ExpertCacheStats stats() const;
     ExpertTierUsage tier_usage() const;
+    // ---- source-miss staging (ExpertCacheOptions::miss_prefetch; no-ops when it is off) ----
+    bool miss_prefetch() const noexcept;
+    // Issues reads of the experts among `experts` of `layer` that neither this residency nor a
+    // peer (PeerServices::ready, set_stage_skip) holds. A demand call (lookahead false) first
+    // retires this residency's staged experts of other layers than `layer` and `layer + 1`.
+    void stage_misses(std::uint32_t layer, std::span<const std::int32_t> experts, bool lookahead);
+    // Whether a staged read of the expert is still in flight.
+    bool stage_pending(std::uint32_t layer, std::uint32_t expert) const;
+    // Blocks until one of `experts` of `layer` has no staged read in flight; returns its index.
+    std::size_t wait_staged_any(std::uint32_t layer, std::span<const std::uint32_t> experts);
+    // Extra holder test for stage_misses (e.g. another segment's tiers in non-exclusive mode).
+    void set_stage_skip(std::function<bool(std::uint32_t, std::uint32_t)> held_elsewhere);
 
 private:
     struct Impl;

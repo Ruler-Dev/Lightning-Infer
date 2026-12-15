@@ -147,6 +147,9 @@ struct ProgramStats {
     std::uint64_t steps = 0, host_syncs = 0, expert_loads = 0;
     double step_wall_seconds = 0, span_seconds = 0, cpu_lane_wait_seconds = 0;
     std::uint64_t cpu_lane_overlaps = 0;
+    // Route lookahead (ExpertCacheOptions::miss_prefetch): predicted routes scored against the
+    // real routing of their layer, and how many of them it selected (precision = hits / routes).
+    std::uint64_t route_predictions = 0, route_prediction_hits = 0;
 };
 
 class ProgramStateCapacityError : public std::runtime_error {

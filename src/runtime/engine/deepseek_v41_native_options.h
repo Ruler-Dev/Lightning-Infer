@@ -178,6 +178,22 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
     options.experts.device_auto  = !environment("INFERNIX_DEEPSEEK_EXPERT_VRAM_BYTES").has_value();
     options.experts.prefetch     = flag("INFERNIX_DEEPSEEK_EXPERT_PREFETCH", true);
     options.experts.exclusive_tiers = flag("INFERNIX_DEEPSEEK_EXCLUSIVE_TIERS", false);
+    // Decode source-miss staging and one-layer route lookahead (ExpertCacheOptions::miss_*).
+    options.experts.miss_prefetch  = flag("INFERNIX_DEEPSEEK_MISS_PREFETCH", false);
+    options.experts.miss_lookahead = flag("INFERNIX_DEEPSEEK_MISS_LOOKAHEAD", true);
+    options.experts.miss_prefetch_bytes = unsigned_value(
+        "INFERNIX_DEEPSEEK_MISS_PREFETCH_BYTES", options.experts.miss_prefetch_bytes);
+    const auto miss_depth = unsigned_value("INFERNIX_DEEPSEEK_MISS_PREFETCH_DEPTH",
+                                           options.experts.miss_prefetch_depth);
+    options.experts.miss_prefetch_piece_bytes = unsigned_value(
+        "INFERNIX_DEEPSEEK_MISS_PREFETCH_PIECE_BYTES", options.experts.miss_prefetch_piece_bytes);
+    if (options.experts.miss_prefetch_bytes > (1ULL << 30) || !miss_depth || miss_depth > 64 ||
+        options.experts.miss_prefetch_piece_bytes < (64ULL << 10) ||
+        options.experts.miss_prefetch_piece_bytes > (64ULL << 20) ||
+        options.experts.miss_prefetch_piece_bytes % 4096) {
+        throw std::invalid_argument("DeepSeek miss prefetch option outside its domain");
+    }
+    options.experts.miss_prefetch_depth = static_cast<std::uint32_t>(miss_depth);
     const auto queue             = unsigned_value("INFERNIX_DEEPSEEK_PREFETCH_QUEUE", 32);
     if (!queue || queue > UINT32_MAX) {
         throw std::invalid_argument("DeepSeek prefetch queue outside uint32 domain");
