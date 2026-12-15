@@ -583,6 +583,58 @@ void dspark_runtime_options() {
     rejects([&] { runtime::validate_deepseek_v41_options(engine); });
 }
 
+// INFERNIX_DEEPSEEK_DSPARK_MIN_CONFIDENCE / _EXPERTS_DEVICE / LOOKUP_DRAFT(_NGRAM/_MAX).
+void speculative_extension_options() {
+    EngineOptions engine;
+    engine.artifact_path = "synthetic.infernix";
+    std::map<std::string, std::string> environment;
+    const auto read = [&](std::string_view name) -> std::optional<std::string> {
+        const auto found = environment.find(std::string(name));
+        return found == environment.end() ? std::nullopt : std::optional(found->second);
+    };
+    const auto parse = [&] { return runtime::deepseek_v41_dspark_options(read, &engine); };
+    const auto defaults = parse();
+    require(defaults.min_confidence == 0 && defaults.experts_device == -1 && !defaults.lookup &&
+                defaults.lookup_ngram == 4 && defaults.lookup_max == 5,
+            "speculative extensions default off");
+    environment["INFERNIX_DEEPSEEK_LOOKUP_DRAFT"] = "1";
+    rejects([&] { (void)parse(); }); // requires batched rounds
+    environment["INFERNIX_DEEPSEEK_DSPARK_BATCHED"] = "1";
+    require(parse().lookup && parse().batched && !parse().enabled,
+            "prompt lookup alone runs batched rounds without a drafter");
+    environment["INFERNIX_DEEPSEEK_LOOKUP_NGRAM"] = "3";
+    environment["INFERNIX_DEEPSEEK_LOOKUP_MAX"] = "2";
+    require(parse().lookup_ngram == 3 && parse().lookup_max == 2, "lookup geometry parsed");
+    for (const auto value : {"0", "6", "x", "-1"}) {
+        environment["INFERNIX_DEEPSEEK_LOOKUP_MAX"] = value;
+        rejects([&] { (void)parse(); });
+    }
+    environment.erase("INFERNIX_DEEPSEEK_LOOKUP_MAX");
+    environment["INFERNIX_DEEPSEEK_LOOKUP_DRAFT"] = "2";
+    rejects([&] { (void)parse(); });
+    environment.clear();
+    environment["INFERNIX_DEEPSEEK_DSPARK_BATCHED"] = "1";
+    rejects([&] { (void)parse(); }); // batched without drafter or lookup
+    environment.clear();
+    environment["INFERNIX_DEEPSEEK_DSPARK_EXPERTS_DEVICE"] = "0";
+    rejects([&] { (void)parse(); }); // requires a loaded drafter
+    environment["INFERNIX_DEEPSEEK_DSPARK"] = "1";
+    environment["INFERNIX_DEEPSEEK_DSPARK_PATH"] = "draft.gguf";
+    require(parse().experts_device == 0, "experts device parsed");
+    environment["INFERNIX_DEEPSEEK_DSPARK_MIN_CONFIDENCE"] = "0.4";
+    require(std::abs(parse().min_confidence - 0.4F) < 1e-6F, "confidence threshold parsed");
+    for (const auto value : {"1", "-0.1", "abc", "0.4x"}) {
+        environment["INFERNIX_DEEPSEEK_DSPARK_MIN_CONFIDENCE"] = value;
+        rejects([&] { (void)parse(); });
+    }
+    require(runtime::deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_DSPARK_MIN_CONFIDENCE") &&
+                runtime::deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_LOOKUP_DRAFT") &&
+                runtime::deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_LOOKUP_NGRAM") &&
+                runtime::deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_LOOKUP_MAX") &&
+                !runtime::deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_DSPARK_EXPERTS_DEVICE"),
+            "confidence and lookup reload at runtime; expert placement is construction-only");
+}
+
 void fused_bandwidth_options() {
     namespace native = models::deepseek_v41;
     EngineOptions engine;
@@ -690,6 +742,7 @@ int main() {
         dspark_verify_cpu_expert_options();
         attention_batch_fp64_options();
         dspark_runtime_options();
+        speculative_extension_options();
         fused_bandwidth_options();
         std::cout << "DeepSeek Engine adapter CPU checks passed\n";
         return 0;

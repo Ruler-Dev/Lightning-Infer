@@ -55,10 +55,9 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
         std::fprintf(stderr, "deepseek_attention_diagnostic_only enabled=1 promotion_allowed=0\n");
     }
     const bool attention_prefill_batch = program_options.attention_prefill_batch;
+    apply_speculative_options(parsed.dspark);
+    dspark_draft_tokens_ = options.speculative.draft_tokens ? options.speculative.draft_tokens : 5;
     if (parsed.dspark.enabled) {
-        dspark_active_ = parsed.dspark.active;
-        dspark_fixed_draft_window_ = parsed.dspark.fixed_draft_window;
-        dspark_batched_ = parsed.dspark.batched;
         dspark_draft_tokens_ = options.speculative.draft_tokens
                                    ? options.speculative.draft_tokens : 5;
         const auto head_device = model.segments().back().device;
@@ -74,6 +73,19 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
         load.max_device_bytes = 2ULL << 30;
         load.host_residency = native::DSparkHostResidency::Required;
         load.max_host_resident_bytes = 8ULL << 30;
+        if (parsed.dspark.experts_device >= 0) {
+            const auto expert_found = std::find_if(devices.begin(), devices.end(),
+                [&](const auto* device) {
+                    return device && device->device == parsed.dspark.experts_device;
+                });
+            if (expert_found == devices.end()) {
+                throw std::invalid_argument("DeepSeek DSpark experts device is unavailable");
+            }
+            // Everything is device resident: the mapping need not be locked in RAM.
+            load.expert_device = *expert_found;
+            load.max_expert_device_bytes = 12ULL << 30;
+            load.host_residency = native::DSparkHostResidency::Pageable;
+        }
         load.min_host_headroom_bytes =
             (std::max<std::uint64_t>)(4ULL << 30, program_options.experts.host_reserve_bytes);
         for (const auto& budget : program_options.segment_experts) {
@@ -87,13 +99,16 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
             *dspark_model_, model, **found, capacity_, draft_options);
         std::fprintf(stderr,
                      "deepseek_dspark enabled=1 active=%d blocks=%u window=%u mapped_bytes=%llu "
-                     "host_resident_bytes=%llu device_resident_bytes=%llu program_bytes=%llu\n",
+                     "host_resident_bytes=%llu device_resident_bytes=%llu program_bytes=%llu "
+                     "expert_device=%d expert_device_bytes=%llu\n",
                      dspark_active_ ? 1 : 0, dspark_model_->config().num_hidden_layers,
                      dspark_model_->config().block_size,
                      static_cast<unsigned long long>(dspark_model_->mapped_bytes()),
                      static_cast<unsigned long long>(dspark_model_->host_resident_bytes()),
                      static_cast<unsigned long long>(dspark_model_->device_bytes()),
-                     static_cast<unsigned long long>(dspark_->device_bytes()));
+                     static_cast<unsigned long long>(dspark_->device_bytes()),
+                     dspark_model_->expert_device(),
+                     static_cast<unsigned long long>(dspark_model_->expert_device_bytes()));
     }
     native_ =
         std::make_unique<native::Program>(model, devices, capacity_, native::Program::Trace{},
@@ -335,6 +350,16 @@ std::string describe_deepseek_v41_runtime_environment(const DeepSeekRecordedEnvi
     return text.empty() ? "-" : text;
 }
 
+void DeepSeekV41Program::apply_speculative_options(const DeepSeekDSparkOptions& options) {
+    dspark_active_ = options.enabled && options.active;
+    dspark_fixed_draft_window_ = options.fixed_draft_window;
+    dspark_batched_ = options.batched;
+    dspark_min_confidence_ = options.min_confidence;
+    lookup_draft_ = options.lookup;
+    lookup_ngram_ = options.lookup_ngram;
+    lookup_max_ = options.lookup_max;
+}
+
 void DeepSeekV41Program::reload_runtime_options(const std::string& token) {
     if (physical_usage().occupied.state_slots) {
         throw std::logic_error("DeepSeek runtime reload requires an idle lane");
@@ -381,9 +406,7 @@ void DeepSeekV41Program::reload_runtime_options(const std::string& token) {
     if (dspark_) { dspark_->set_expert_upload_pipeline(parsed.dspark.expert_upload_pipeline); }
     if (attention_profile != native_->attention_profile()) { native_->reset(); }
     native_->update_runtime_options(parsed.options);
-    dspark_active_ = parsed.dspark.enabled && parsed.dspark.active;
-    dspark_fixed_draft_window_ = parsed.dspark.fixed_draft_window;
-    dspark_batched_ = parsed.dspark.batched;
+    apply_speculative_options(parsed.dspark);
     profile_counters_ = parsed.profile_counters;
     profile_          = parsed.options.profile || profile_counters_;
     if (clear) { (void)recover_after_failure(true); }

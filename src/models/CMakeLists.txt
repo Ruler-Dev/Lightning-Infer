@@ -12,6 +12,8 @@ include(deepseek_v41/cpu/sources.cmake)
 
 # ds4-imported routed-expert kernels (INFERNIX_DEEPSEEK_DS4_EXPERTS=1, third_party/ds4/IMPORTS.md).
 add_library(infernix_deepseek_ds4_experts STATIC deepseek_v41/ds4_experts.cu)
+# Sync-lean decode CPU-lane gate kernel (INFERNIX_DEEPSEEK_SYNC_LEAN=1, lane_gate.h).
+target_sources(infernix_deepseek_ds4_experts PRIVATE deepseek_v41/lane_gate.cu)
 infernix_internal_includes(infernix_deepseek_ds4_experts)
 infernix_cuda_non_rdc_archive(infernix_deepseek_ds4_experts)
 target_include_directories(infernix_deepseek_ds4_experts PUBLIC

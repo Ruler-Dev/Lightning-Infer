@@ -342,6 +342,9 @@ struct DSparkModel::Impl {
     std::vector<DSparkBlockWeights> blocks;
     std::map<std::pair<std::uint32_t, std::uint32_t>, DSparkExpertWeights> resident_experts;
     std::unique_ptr<DeviceBuffer, BufferRelease> device_buffer{nullptr, BufferRelease{}};
+    std::uint64_t expert_size = 0;
+    int expert_device_id = -1;
+    std::unique_ptr<DeviceBuffer, BufferRelease> expert_buffer{nullptr, BufferRelease{}};
 
     explicit Impl(const std::filesystem::path& path, const DSparkLoadOptions& options) : file(path) {
         const auto mapped = file.mapped_bytes();
@@ -422,7 +425,49 @@ struct DSparkModel::Impl {
         }
         acquire_host_residency(options);
         select_residency(options);
+        select_expert_residency(options);
         bind_blocks();
+    }
+
+    // Modified for Infernix (DSpark drafter placement): all routed experts of every block in one
+    // device buffer on options.expert_device. The router, shared experts and dense weights keep
+    // select_residency's placement; DSparkProgram runs the routed experts on that device.
+    void select_expert_residency(const DSparkLoadOptions& options) {
+        if (!options.expert_device) { return; }
+        std::vector<DSparkTensor*> uploads;
+        for (std::uint32_t block = 0; block < config.num_hidden_layers; ++block) {
+            for (std::uint32_t expert = 0; expert < config.num_experts; ++expert) {
+                const auto key = std::pair{block, expert};
+                if (resident_experts.contains(key)) {
+                    invalid("expert_device excludes resident_experts selections");
+                }
+                auto& weights = resident_experts.emplace(key, host_expert(block, expert)).first->second;
+                uploads.push_back(&weights.gate);
+                uploads.push_back(&weights.up);
+                uploads.push_back(&weights.down);
+            }
+        }
+        for (const auto* upload : uploads) {
+            expert_size = add(align(expert_size, 256), upload->stored_bytes.size());
+        }
+        if (!options.max_expert_device_bytes || expert_size > options.max_expert_device_bytes ||
+            expert_size > std::numeric_limits<std::size_t>::max()) {
+            invalid("resident experts exceed the explicit expert device budget");
+        }
+        const DeviceGuard guard(options.expert_device->device);
+        expert_buffer = decltype(expert_buffer)(new DeviceBuffer(static_cast<std::size_t>(expert_size)),
+                                                BufferRelease{options.expert_device->device});
+        std::uint64_t offset = 0;
+        for (auto* upload : uploads) {
+            offset = align(offset, 256);
+            expert_buffer->copy_from_host(upload->stored_bytes.data(), upload->stored_bytes.size(),
+                                          static_cast<std::size_t>(offset));
+            const auto* address = static_cast<const std::byte*>(expert_buffer->p) + offset;
+            upload->weight = operand(upload->weight.qtype, operand_shape(upload->weight), address);
+            upload->device = options.expert_device->device;
+            offset += upload->stored_bytes.size();
+        }
+        expert_device_id = options.expert_device->device;
     }
 
     void acquire_host_residency(const DSparkLoadOptions& options) {
@@ -704,6 +749,8 @@ const DSparkTensor& DSparkModel::markov_second() const { return tensor("markov_w
 std::uint64_t DSparkModel::mapped_bytes() const noexcept { return impl_->file.mapped_bytes().size(); }
 std::uint64_t DSparkModel::header_bytes() const noexcept { return impl_->header_size; }
 std::uint64_t DSparkModel::device_bytes() const noexcept { return impl_->device_size; }
+std::uint64_t DSparkModel::expert_device_bytes() const noexcept { return impl_->expert_size; }
+int DSparkModel::expert_device() const noexcept { return impl_->expert_device_id; }
 std::uint64_t DSparkModel::host_resident_bytes() const noexcept {
     return impl_->host_residency ? impl_->host_residency->bytes() : 0;
 }

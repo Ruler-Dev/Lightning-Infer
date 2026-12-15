@@ -39,11 +39,13 @@
 #include "models/deepseek_v41/cpu_lane.h"
 #include "models/deepseek_v41/decode_lean.h"
 #include "models/deepseek_v41/ds4_experts.h"
+#include "models/deepseek_v41/lane_gate.h"
 #include "models/deepseek_v41/verification_undo.h"
 #include "ops/manifold_hyper_connection/residual_finite.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -51,6 +53,7 @@
 #include <cstring>
 #include <cstdio>
 #include <exception>
+#include <new>
 #include <limits>
 #include <mutex>
 #include <numbers>
@@ -459,6 +462,44 @@ struct SegmentExecution {
     bool engram_stage_pending = false, engram_staged = false;
     std::unique_ptr<PinnedHostBuffer> logits_host;
     cudaEvent_t logits_event = nullptr;
+    // ---- sync-lean decode (ProgramToggles::sync_lean) and the sync profile ---------------------
+    // Host blocking sites of a decode step: count, how often the host really blocked, wall seconds.
+    // Reset at the start of every profiled step and printed as deepseek_sync_profile.
+    enum SyncSite : std::size_t {
+        sync_route,         // routing readback of a layer (ffn_pipelined, route_event)
+        sync_lane_join,     // host waits for the CPU lane of the layer (lean schedule)
+        sync_lane_deferred, // sync-lean: deferred lane join (next routing readback / segment end)
+        sync_cpu_out,       // reuse of the pinned CPU outputs (previous upload)
+        sync_engram,        // reuse of the pinned Engram staging block (previous upload)
+        sync_finite,        // device finite guard word
+        sync_logits,        // logits readback
+        sync_device,        // whole-stream synchronizations (wait_device: profile collection etc.)
+        sync_site_count
+    };
+    struct SyncProfile {
+        std::array<std::uint64_t, sync_site_count> calls{}, blocked{};
+        std::array<double, sync_site_count> seconds{};
+        double engram_read_seconds = 0, attention_enqueue_seconds = 0, ffn_seconds = 0;
+        std::uint64_t layers = 0, cpu_layers = 0, gated_layers = 0, cpu_routes = 0;
+    } sync_profile;
+    // Per-layer decode routing counters (cumulative): tokens, tokens with >= 1 CPU route, CPU
+    // routes. Printed as deepseek_layer_host_profile.
+    std::vector<std::uint64_t> layer_tokens, layer_cpu_tokens, layer_cpu_routes;
+    // The device-side lane gate (lane_gate.h) and the lane job it guards.
+    std::unique_ptr<PinnedHostBuffer> gate_host;
+    LaneGateWords* gate_words  = nullptr;
+    LaneGateWords* gate_device = nullptr;
+    std::uint32_t gate_sequence = 0;
+    bool gate_pending           = false; // a lane job whose gate is not enqueued yet
+    bool gate_checked = false, gate_usable = false; // one-time lane_gate_self_test result
+    struct DeferredLane {
+        bool pending = false;
+        std::uint32_t sequence = 0;
+        std::uint64_t work     = 0;
+        std::vector<std::array<Weight, 3>> weights;
+        std::vector<std::uint32_t> slots;
+        std::vector<double> seconds;
+    } deferred_lane;
     // ---- batched DSpark verification undo (Program::verify_columns, verification_undo.h) -----
     // window: per window layer, verification_max_columns ring rows saved before the pass;
     // tails: per ratio-2 tail layer, verification_max_columns copies of both tail planes taken
@@ -615,6 +656,9 @@ struct SegmentExecution {
     }
 
     ~SegmentExecution() {
+        // A deferred lane job reads deferred_lane and publishes to gate_host (declared after
+        // lane_thread, so destroyed before it joins).
+        join_deferred_lane_noexcept();
         device.bind_to_current_thread_noexcept();
         cudaStreamSynchronize(device.stream);
         for (auto* event : {route_event, cpu_out_event, finite_event, lookahead_event,
@@ -628,9 +672,20 @@ struct SegmentExecution {
     // ---- WP3: event scopes, host-wait accounting, lane buffers, device finite guard ------------
     bool event_scopes() const noexcept { return options.profile && options.toggles.event_profile; }
 
+    using SyncClock = std::chrono::steady_clock;
+
+    void note_sync(SyncSite site, SyncClock::time_point started, bool blocked) noexcept {
+        ++sync_profile.calls[site];
+        sync_profile.blocked[site] += blocked ? 1 : 0;
+        sync_profile.seconds[site] +=
+            std::chrono::duration<double>(SyncClock::now() - started).count();
+    }
+
     void wait_device() {
+        const auto started = SyncClock::now();
         device.synchronize();
         ++counters.host_syncs;
+        note_sync(sync_device, started, true);
     }
 
     void wait_event(cudaEvent_t event) {
@@ -682,6 +737,110 @@ struct SegmentExecution {
         return *lane_thread;
     }
 
+    // ---- sync-lean decode (ProgramToggles::sync_lean) -------------------------------------------
+    // A gate that holds the device behind a CPU lane job gives up after this long (WDDM resets a
+    // device whose kernel runs ~2 s); the step then fails (check_lane_gate) instead of using the
+    // unfinished outputs.
+    static constexpr std::uint64_t lane_gate_timeout_ns = 1'000'000'000ULL;
+
+    // Whether a lean layer may leave its CPU lane running behind a device gate: nothing may touch
+    // a host frame the lane reads between the lease release and the join (next routing readback
+    // or segment end), and the CPU-or-GPU choice of later routes must not depend on the lane's
+    // timing samples (host mode, never upload).
+    bool sync_lean_ready() const noexcept {
+        return lean_step && options.toggles.sync_lean && residency && cpu_policy && !trace &&
+               !audit && options.cpu_miss.mode == CpuMissMode::host &&
+               !(options.cpu_miss.host_upload_advantage > 0) && !options.experts.prefetch &&
+               !options.experts.miss_prefetch && !options.experts.background_promotions;
+    }
+
+    // Creates the gate words and checks the gate once on this device (one stream
+    // synchronization, first sync-lean layer only). A device where the check fails keeps the
+    // lean schedule (reported once on stderr).
+    bool lane_gate_usable() {
+        if (gate_checked) { return gate_usable; }
+        gate_checked = true;
+        device.bind_to_current_thread();
+        auto host   = std::make_unique<PinnedHostBuffer>(sizeof(LaneGateWords));
+        auto* words = new (host->data()) LaneGateWords{};
+        gate_device = lane_gate_device_alias(words);
+        gate_words  = words;
+        gate_host   = std::move(host);
+        const auto failure = lane_gate_self_test(gate_words, gate_device, stream());
+        gate_usable        = failure.empty();
+        if (!gate_usable) {
+            std::fprintf(stderr, "deepseek_sync_lean device=%d disabled: lane gate self-test: %s\n",
+                         device.device, failure.c_str());
+            std::fflush(stderr);
+        }
+        return gate_usable;
+    }
+
+    // One CPU expert of a decode layer: pinned layer input -> pinned output slot `slot` (the
+    // lean schedules' lane computation, also used by the deferred lane).
+    double cpu_expert_column(const std::array<Weight, 3>& weights_on_host, std::uint32_t slot) {
+        const auto hidden = std::size_t(c.hidden_size);
+        const std::span<const std::uint16_t> host_input(lane_storage->input, hidden);
+        const std::span<float> host_output(lane_storage->outputs + std::size_t(slot) * hidden,
+                                           hidden);
+        const auto started = std::chrono::steady_clock::now();
+        cpu::canonical_expert_avx2(weights_on_host[0], weights_on_host[1], weights_on_host[2],
+                                   host_input, host_output, 1, c.swiglu_limit,
+                                   options.cpu_miss.workers, options.cpu_miss.fast_blocks);
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    }
+
+    void observe_cpu_seconds(std::uint64_t work, double seconds) {
+        counters.cpu_miss_seconds += seconds;
+        cpu_policy->observe(work, std::max(seconds, 1e-9));
+        counters.calibrated_cpu_gflops = cpu_policy->cpu_gflops();
+    }
+
+    // Lane thread: computes the deferred job, then publishes its sequence number to the gate
+    // (also when a computation throws; the join rethrows that error).
+    void run_deferred_lane(std::uint32_t sequence) {
+        struct Publish {
+            LaneGateWords& words;
+            std::uint32_t sequence;
+            ~Publish() { lane_gate_publish(words, sequence); }
+        } publish{*gate_words, sequence};
+        auto& job = deferred_lane;
+        for (std::size_t n = 0; n < job.weights.size(); ++n) {
+            job.seconds[n] = cpu_expert_column(job.weights[n], job.slots[n]);
+        }
+    }
+
+    void check_lane_gate() {
+        if (!gate_words) { return; }
+        if (const auto sequence = lane_gate_timed_out(*gate_words)) {
+            throw std::runtime_error("DeepSeek sync-lean: CPU lane gate " +
+                                     std::to_string(sequence) + " timed out");
+        }
+    }
+
+    // Joins the deferred lane job (rethrows its error) and books its timing samples.
+    void join_deferred_lane() {
+        if (!deferred_lane.pending) { return; }
+        deferred_lane.pending = false;
+        const auto started    = SyncClock::now();
+        const bool busy       = cpu_lane().busy();
+        cpu_lane().wait();
+        note_sync(sync_lane_deferred, started, busy);
+        counters.cpu_lane_wait_seconds +=
+            std::chrono::duration<double>(SyncClock::now() - started).count();
+        check_lane_gate();
+        for (const auto seconds : deferred_lane.seconds) {
+            observe_cpu_seconds(deferred_lane.work, seconds);
+        }
+    }
+
+    void join_deferred_lane_noexcept() noexcept {
+        if (!deferred_lane.pending) { return; }
+        deferred_lane.pending = false;
+        gate_pending          = false;
+        if (lane_thread) { lane_thread->wait_noexcept(); }
+    }
+
     // Collects event-timed scopes (and deferred attention-op events) once the device is idle.
     void collect_profile() {
         if (!options.profile) { return; }
@@ -721,11 +880,13 @@ struct SegmentExecution {
         device.bind_to_current_thread();
         enqueue_finite_readback();
         const auto started = std::chrono::steady_clock::now();
+        bool blocked       = true;
         if (lean_step) {
-            (void)await_event(finite_event);
+            blocked = await_event(finite_event);
         } else {
             wait_event(finite_event);
         }
+        note_sync(sync_finite, started, blocked);
         finite_armed = finite_readback = false;
         const auto layer = *lane_storage->finite;
         if (options.profile) {
@@ -790,6 +951,10 @@ struct SegmentExecution {
     void scalar(Tensor target, std::int32_t value) { ops::set_i32_scalar(target, value, stream()); }
 
     void reset() {
+        join_deferred_lane_noexcept();
+        if (gate_words) {
+            std::atomic_ref<std::uint32_t>(gate_words->timed_out).store(0, std::memory_order_release);
+        }
         device.bind_to_current_thread();
         device.synchronize();
         scope_events.discard();
@@ -1000,9 +1165,11 @@ struct SegmentExecution {
         }
         if (engram_stage_layout.layers.empty()) { return; }
         if (engram_stage_pending) {
-            (void)await_event(engram_stage_event);
+            const auto started = SyncClock::now();
+            note_sync(sync_engram, started, await_event(engram_stage_event));
             engram_stage_pending = false;
         }
+        const auto reading = SyncClock::now();
         auto* host = static_cast<std::byte*>(engram_stage_host->data());
         for (const auto layer : engram_stage_layout.layers) {
             const auto index = c.engram.index(layer);
@@ -1012,6 +1179,8 @@ struct SegmentExecution {
                              {host + engram_stage_layout.offset(layer), engram_stage_layout.slot_bytes},
                              engram_workspace);
         }
+        sync_profile.engram_read_seconds +=
+            std::chrono::duration<double>(SyncClock::now() - reading).count();
         CUDA_CHECK(cudaMemcpyAsync(engram_stage_device.p, host, engram_stage_layout.total_bytes,
                                    cudaMemcpyHostToDevice, stream()));
         CUDA_CHECK(cudaEventRecord(engram_stage_event, stream()));
@@ -1746,6 +1915,14 @@ struct SegmentExecution {
     // ffn(). CPU outputs are produced by the same canonical code from the same input bytes.
     void ffn_pipelined(std::uint32_t layer, Tensor& residual, const Tensor& previous,
                        const Coefficients& coefficients, const std::string& prefix) {
+        const auto ffn_started = SyncClock::now();
+        struct FfnClock {
+            double& seconds;
+            SyncClock::time_point started;
+            ~FfnClock() {
+                seconds += std::chrono::duration<double>(SyncClock::now() - started).count();
+            }
+        } ffn_clock{sync_profile.ffn_seconds, ffn_started};
         auto scope        = workspace.scope();
         const auto before = audit ? snapshot(residual) : std::vector<float>{};
         const auto moe    = prefix + "moe/";
@@ -1789,7 +1966,9 @@ struct SegmentExecution {
         std::vector<std::int32_t> chosen(top_k);
         if (async) {
             device.flush();
+            const auto started = SyncClock::now();
             wait_event(route_event);
+            note_sync(sync_route, started, true);
             std::memcpy(chosen.data(), pinned->ids, chosen.size() * 4);
         } else {
             wait_device();
@@ -1797,6 +1976,9 @@ struct SegmentExecution {
                 cudaMemcpy(chosen.data(), ids.data, chosen.size() * 4, cudaMemcpyDeviceToHost));
             ++counters.host_syncs;
         }
+        // Sync-lean: the previous layer's lane job is past its gate on the device (this layer's
+        // routing follows it in stream order); join it before any residency call of this layer.
+        join_deferred_lane();
         if (residency) { residency->touch(layer, chosen); }
         if (staging) {
             // Every source miss of this layer is read now, in parallel; the lookahead reads of
@@ -1889,6 +2071,19 @@ struct SegmentExecution {
         const auto& kinds         = plan.kind;
         const auto& index         = plan.index;
         const std::uint32_t cpu_count = plan.cpu;
+        if (lane_input) {
+            if (layer_tokens.size() != c.num_hidden_layers) {
+                layer_tokens.assign(c.num_hidden_layers, 0);
+                layer_cpu_tokens.assign(c.num_hidden_layers, 0);
+                layer_cpu_routes.assign(c.num_hidden_layers, 0);
+            }
+            ++layer_tokens[layer];
+            layer_cpu_tokens[layer] += cpu_count ? 1 : 0;
+            layer_cpu_routes[layer] += cpu_count;
+            ++sync_profile.layers;
+            sync_profile.cpu_layers += cpu_count ? 1 : 0;
+            sync_profile.cpu_routes += cpu_count;
+        }
         std::vector<std::uint8_t> done(top_k, 0);
         const auto run_gpu = [&](std::uint32_t route) {
             const auto block = expert(layer, static_cast<std::uint32_t>(chosen[route]),
@@ -1941,37 +2136,31 @@ struct SegmentExecution {
             }
         };
         const auto work = cpu_expert_work(input);
-        const auto observe_cpu = [&](double seconds) {
-            counters.cpu_miss_seconds += seconds;
-            cpu_policy->observe(work, std::max(seconds, 1e-9));
-            counters.calibrated_cpu_gflops = cpu_policy->cpu_gflops();
-        };
+        const auto observe_cpu = [&](double seconds) { observe_cpu_seconds(work, seconds); };
         const auto compute = [&](const std::array<Weight, 3>& weights_on_host,
                                  std::uint32_t slot) {
-            const std::span<const std::uint16_t> host_input(pinned->input, hidden);
-            const std::span<float> host_output(pinned->outputs + std::size_t(slot) * hidden,
-                                               hidden);
-            const auto started = std::chrono::steady_clock::now();
-            cpu::canonical_expert_avx2(weights_on_host[0], weights_on_host[1], weights_on_host[2],
-                                       host_input, host_output, 1, c.swiglu_limit,
-                                       options.cpu_miss.workers, options.cpu_miss.fast_blocks);
-            return std::chrono::duration<double>(std::chrono::steady_clock::now() - started)
-                .count();
+            return cpu_expert_column(weights_on_host, slot);
         };
         if (cpu_count && cpu_out_pending) {
             // The previous upload from the pinned outputs must be done before they are rewritten.
             // Lean decode: it was enqueued before this layer's routing readback, which the host
             // has waited for, so the event has completed and only a query remains.
+            const auto started = SyncClock::now();
+            bool blocked       = true;
             if (lean_step) {
-                (void)await_event(cpu_out_event);
+                blocked = await_event(cpu_out_event);
             } else {
                 wait_event(cpu_out_event);
             }
+            note_sync(sync_cpu_out, started, blocked);
             cpu_out_pending = false;
         }
         // Lean decode overlaps every CPU route of the layer (the staged-miss path keeps its own
         // first-expert overlap and route order).
         const bool whole   = lean_step && cpu_count && !staging;
+        // Sync-lean: the lane job of this layer is left running behind a device gate.
+        const bool gated   = whole && sync_lean_ready() && lane_gate_usable();
+        bool deferred      = false;
         const bool overlap = !whole && (options.toggles.cpu_lane_overlap || lean_step) && cpu_count;
         std::vector<std::uint8_t> cpu_done(top_k, 0);
         std::uint32_t first_cpu = 0;
@@ -2009,7 +2198,9 @@ struct SegmentExecution {
                 device.flush();
                 run_remote();
                 const auto waited = std::chrono::steady_clock::now();
+                const bool busy   = thread.busy();
                 join.wait();
+                note_sync(sync_lane_join, waited, busy);
                 counters.cpu_lane_wait_seconds +=
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - waited)
                         .count();
@@ -2055,7 +2246,24 @@ struct SegmentExecution {
                     auto& thread = cpu_lane();
                     const bool lane_work =
                         std::find(on_lane.begin(), on_lane.end(), std::uint8_t{1}) != on_lane.end();
-                    if (lane_work) {
+                    if (lane_work && gated) {
+                        // The job owns copies of its weights and slots: this scope may end first.
+                        auto& job = deferred_lane;
+                        job.weights.clear();
+                        job.slots.clear();
+                        for (std::size_t n = 0; n < cpu_routes.size(); ++n) {
+                            if (on_lane[n]) {
+                                job.weights.push_back(held[n]);
+                                job.slots.push_back(index[cpu_routes[n]]);
+                            }
+                        }
+                        job.seconds.assign(job.weights.size(), 0.0);
+                        job.work = work;
+                        if (++gate_sequence == 0) { ++gate_sequence; }
+                        job.sequence = gate_sequence;
+                        thread.start([this, sequence = job.sequence] { run_deferred_lane(sequence); });
+                        job.pending = deferred = gate_pending = true;
+                    } else if (lane_work) {
                         thread.start([&] {
                             for (std::size_t n = 0; n < cpu_routes.size(); ++n) {
                                 if (on_lane[n]) {
@@ -2077,14 +2285,23 @@ struct SegmentExecution {
                         if (!done[gpu_order[launched]]) { run_gpu(gpu_order[launched]); }
                     }
                     device.flush();
+                    if (deferred) {
+                        // Joined after the next routing readback (join_deferred_lane); the
+                        // upload of its outputs waits for the gate enqueued below.
+                        join.detach();
+                        return;
+                    }
                     const auto waited = std::chrono::steady_clock::now();
+                    const bool busy   = thread.busy();
                     join.wait();
+                    note_sync(sync_lane_join, waited, busy);
                     counters.cpu_lane_wait_seconds +=
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - waited)
                             .count();
                 });
             for (std::size_t n = 0; n < cpu_routes.size(); ++n) {
-                observe_cpu(cpu_seconds[n]);
+                // A deferred lane route is observed when the lane is joined.
+                if (!(deferred && on_lane[n])) { observe_cpu(cpu_seconds[n]); }
                 cpu_done[cpu_routes[n]] = 1;
             }
             ++counters.cpu_lane_overlaps;
@@ -2139,6 +2356,13 @@ struct SegmentExecution {
         if (cpu_count) {
             const auto started = std::chrono::steady_clock::now();
             cpu_columns = workspace.alloc(DType::FP32, {int(c.hidden_size), int(cpu_count)});
+            if (gate_pending) {
+                // Sync-lean: the device waits here (not the host) until the lane published.
+                enqueue_lane_gate(gate_device, deferred_lane.sequence, lane_gate_timeout_ns,
+                                  stream());
+                gate_pending = false;
+                ++sync_profile.gated_layers;
+            }
             CUDA_CHECK(cudaMemcpyAsync(cpu_columns.data, pinned->outputs,
                                        std::size_t(cpu_count) * hidden * 4,
                                        cudaMemcpyHostToDevice, stream()));
@@ -2158,6 +2382,9 @@ struct SegmentExecution {
         }
         ops::manifold_hc_post(result, coefficients.post, coefficients.comb, c.hc_mult, residual,
                               stream());
+        // Sync-lean: submit the gate, the upload and the combine now (WDDM batches launches), so
+        // the device runs them as soon as the lane publishes.
+        if (deferred) { device.flush(); }
         audit_sublayer(layer, false, before, input, result, coefficients, residual, &ids, &weights);
     }
     // ---- end WP3 pipelined MoE decode ------------------------------------------------------------
@@ -3157,6 +3384,9 @@ struct SegmentExecution {
             counters.span_seconds +=
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         }
+        // Sync-lean: the last layer's lane job is joined before the segment hands off (the next
+        // segment's residency may serve this segment's host frames).
+        join_deferred_lane();
         enqueue_finite_readback();
     }
 
@@ -3174,10 +3404,15 @@ struct SegmentExecution {
             if (lean_step && !engram_staged && c.engram.index(layer) >= 0) { stage_engram(); }
             engram(layer, residual, prefix + "engram/");
             const auto attention_coefficients = coefficients(residual, prefix + "hc_attention/");
+            const auto enqueue_started = SyncClock::now();
             timed(counters.attention_seconds, [&] {
                 attention(layer, residual, has_previous ? &previous : nullptr,
                           attention_coefficients, topk, candidates, prefix);
             });
+            sync_profile.attention_enqueue_seconds +=
+                std::chrono::duration<double>(SyncClock::now() - enqueue_started).count();
+            // Sync-lean: the attention queued behind a lane gate is submitted at once.
+            if (deferred_lane.pending) { device.flush(); }
             if (!event_scopes()) { attention_ops.collect_after_sync(); }
             const auto ffn_coefficients = coefficients(residual, prefix + "hc_ffn/");
             if (lean_step && !engram_staged && layer + 1 < ownership.end &&
@@ -3293,7 +3528,8 @@ struct SegmentExecution {
         device.bind_to_current_thread();
         std::vector<float> result;
         if (logits_readback) {
-            (void)await_event(logits_event);
+            const auto started = SyncClock::now();
+            note_sync(sync_logits, started, await_event(logits_event));
             logits_readback = false;
             const auto* values = static_cast<const float*>(logits_host->data());
             result.assign(values, values + output.numel());
@@ -4065,6 +4301,7 @@ struct Program::Impl {
                          static_cast<unsigned long long>(now.cpu_lane_overlaps -
                                                          then.cpu_lane_overlaps));
         }
+        emit_sync_profile(position);
         std::fprintf(stderr,
                      "deepseek_step_profile position=%u wall_s=%.6f traced_s=%.6f untraced_s=%.6f "
                      "handoff_s=%.6f event_scopes=%d host_syncs=%llu expert_loads=%llu\n",
@@ -4072,6 +4309,64 @@ struct Program::Impl {
                      options.toggles.event_profile ? 1 : 0, static_cast<unsigned long long>(syncs),
                      static_cast<unsigned long long>(loads));
         std::fflush(stderr);
+    }
+    // Host blocking per segment for the step (SegmentExecution::SyncProfile): for each site the
+    // number of waits, how many really blocked, and the wall milliseconds the host spent in them;
+    // plus host milliseconds reading Engram rows, enqueueing attention and inside the MoE (waits
+    // included), and the step's layer mix (CPU layers, gated layers, CPU routes). Every 32 steps a
+    // cumulative per-layer line follows: tokens with >= 1 CPU route / CPU routes per layer.
+    void emit_sync_profile(std::uint32_t position) const {
+        static constexpr const char* names[] = {"route", "lane_join", "lane_deferred", "cpu_out",
+                                                "engram", "finite", "logits", "device"};
+        static_assert(std::size(names) == SegmentExecution::sync_site_count);
+        for (std::size_t index = 0; index < segments.size(); ++index) {
+            const auto& profile = segments[index]->sync_profile;
+            std::string line;
+            char item[160];
+            double blocked_ms = 0;
+            for (std::size_t site = 0; site < SegmentExecution::sync_site_count; ++site) {
+                std::snprintf(item, sizeof(item), " %s=%llu/%llu/%.3f", names[site],
+                              static_cast<unsigned long long>(profile.calls[site]),
+                              static_cast<unsigned long long>(profile.blocked[site]),
+                              profile.seconds[site] * 1e3);
+                line += item;
+                blocked_ms += profile.seconds[site] * 1e3;
+            }
+            std::fprintf(stderr,
+                         "deepseek_sync_profile position=%u segment=%zu sites(calls/blocked/ms):%s "
+                         "wait_ms=%.3f engram_read_ms=%.3f attention_enqueue_ms=%.3f ffn_ms=%.3f "
+                         "layers=%llu cpu_layers=%llu gated_layers=%llu cpu_routes=%llu "
+                         "sync_lean=%d\n",
+                         position, index, line.c_str(), blocked_ms,
+                         profile.engram_read_seconds * 1e3, profile.attention_enqueue_seconds * 1e3,
+                         profile.ffn_seconds * 1e3, static_cast<unsigned long long>(profile.layers),
+                         static_cast<unsigned long long>(profile.cpu_layers),
+                         static_cast<unsigned long long>(profile.gated_layers),
+                         static_cast<unsigned long long>(profile.cpu_routes),
+                         options.toggles.sync_lean ? 1 : 0);
+        }
+        if (steps % 32 != 0) { return; }
+        for (std::size_t index = 0; index < segments.size(); ++index) {
+            const auto& segment = *segments[index];
+            if (segment.layer_tokens.empty()) { continue; }
+            std::string line;
+            char item[96];
+            std::uint64_t tokens = 0, all_vram = 0;
+            for (auto layer = segment.ownership.begin; layer < segment.ownership.end; ++layer) {
+                std::snprintf(item, sizeof(item), " L%u=%llu/%llu/%llu", layer,
+                              static_cast<unsigned long long>(segment.layer_tokens[layer]),
+                              static_cast<unsigned long long>(segment.layer_cpu_tokens[layer]),
+                              static_cast<unsigned long long>(segment.layer_cpu_routes[layer]));
+                line += item;
+                tokens += segment.layer_tokens[layer];
+                all_vram += segment.layer_tokens[layer] - segment.layer_cpu_tokens[layer];
+            }
+            std::fprintf(stderr,
+                         "deepseek_layer_host_profile segment=%zu steps=%llu "
+                         "gpu_only_fraction=%.4f layers(tokens/cpu_tokens/cpu_routes):%s\n",
+                         index, static_cast<unsigned long long>(steps),
+                         tokens ? double(all_vram) / double(tokens) : 0.0, line.c_str());
+        }
     }
     // ---- end WP3 --------------------------------------------------------------------------------
 
@@ -4092,6 +4387,7 @@ struct Program::Impl {
         const bool step_lines =
             options.profile && (options.toggles.event_profile || options.toggles.step_profile);
         const auto before = step_lines ? step_snapshot() : StepSnapshot{};
+        for (auto& segment : segments) { segment->sync_profile = {}; }
         // Lean decode (ProgramToggles::lean_decode) for this step only; cleared on every exit.
         const bool lean = options.toggles.lean_decode;
         struct LeanScope {
@@ -4169,7 +4465,10 @@ struct Program::Impl {
             const auto output = last.enqueue_logits();
             if (lean) { last.enqueue_logits_readback(output); }
             for (auto& segment : segments) { segment->check_finite(); }
-            return last.read_logits(output);
+            auto logits = last.read_logits(output);
+            // Sync-lean: every lane gate of the step is behind the logits; none may have timed out.
+            for (auto& segment : segments) { segment->check_lane_gate(); }
+            return logits;
         });
         for (auto& segment : segments) { segment->collect_profile(); }
         if (options.dspark_taps) {

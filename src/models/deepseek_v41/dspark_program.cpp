@@ -376,6 +376,33 @@ std::uint64_t DSparkProgramState::bytes() const noexcept {
     return impl_ ? impl_->rings.size() * sizeof(std::uint16_t) : 0;
 }
 
+// Modified for Infernix (DSpark drafter placement): the routed experts resident on another
+// device (DSparkModel::expert_device) run there on their own stream and workspace. The expert
+// input and routing weights cross once per block; the routed sum crosses back once.
+struct DSparkExpertLane {
+    int device = -1;
+    cudaStream_t stream = nullptr;
+    DeviceArena workspace;
+
+    static DeviceArena arena_on(int device_value, std::size_t bytes) {
+        const DeviceGuard guard(device_value);
+        return DeviceArena(bytes);
+    }
+
+    DSparkExpertLane(int device_value, std::size_t bytes)
+        : device(device_value), workspace(arena_on(device_value, bytes)) {
+        const DeviceGuard guard(device);
+        CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    }
+    ~DSparkExpertLane() {
+        const DeviceGuard guard(device);
+        (void)cudaStreamSynchronize(stream);
+        (void)cudaStreamDestroy(stream);
+    }
+    DSparkExpertLane(const DSparkExpertLane&) = delete;
+    DSparkExpertLane& operator=(const DSparkExpertLane&) = delete;
+};
+
 struct DSparkProgram::Impl {
     struct Coefficients { Tensor pre, post, comb; };
 
@@ -390,6 +417,8 @@ struct DSparkProgram::Impl {
     std::vector<float> confidence_weights;
     std::unique_ptr<ExpertUploadPipeline> expert_upload_pipeline;
     bool expert_upload_pipeline_enabled = false;
+    std::unique_ptr<DSparkExpertLane> lane;
+    DeviceBuffer lane_one;
 
     Impl(const DSparkModel& model_value, const Model& trunk_value, DeviceContext& device_value,
          std::uint32_t context_value, DSparkProgramOptions options)
@@ -423,10 +452,104 @@ struct DSparkProgram::Impl {
         }
         frequencies.copy_from_host(host.data(), host.size() * 4);
         ring_storage.fill();
-        if (options.expert_upload_pipeline) {
+        if (model.expert_device() >= 0 && model.expert_device() != device.device) {
+            lane = std::make_unique<DSparkExpertLane>(model.expert_device(), 32ULL << 20);
+            const DeviceGuard lane_guard(lane->device);
+            lane_one = DeviceBuffer(4);
+            const float one = 1;
+            lane_one.copy_from_host(&one, 4);
+        } else if (options.expert_upload_pipeline) {
             expert_upload_pipeline = std::make_unique<ExpertUploadPipeline>(model, device);
             expert_upload_pipeline_enabled = true;
         }
+    }
+
+    // One routed-expert evaluation on (arena, stream): gate/up projections, clamped SwiGLU scaled
+    // by the routing weight, down projection. Same arithmetic as moe()'s evaluate.
+    void evaluate_expert(DeviceArena& arena, cudaStream_t on, const Tensor& batch,
+                         const Weight& gate, const Weight& up, const Weight& down, float limit,
+                         const Tensor* routing, Tensor& result) {
+        auto expert_scope = arena.scope();
+        const auto count = static_cast<std::int32_t>(batch.ne[1]);
+        const auto width = static_cast<std::int32_t>(gate.n);
+        auto gate_values = arena.alloc(DType::FP32, {width, count});
+        auto up_values = arena.alloc(DType::FP32, {width, count});
+        auto gate_up = arena.alloc(DType::FP32, {2 * width, count});
+        auto activation = arena.alloc(DType::FP32, {width, count});
+        project_device(batch, gate, gate_values, on);
+        project_device(batch, up, up_values, on);
+        CUDA_CHECK(cudaMemcpy2DAsync(gate_up.data, std::size_t(gate.n) * 8, gate_values.data,
+            std::size_t(gate.n) * 4, std::size_t(gate.n) * 4, count, cudaMemcpyDeviceToDevice, on));
+        CUDA_CHECK(cudaMemcpy2DAsync(static_cast<float*>(gate_up.data) + gate.n,
+            std::size_t(gate.n) * 8, up_values.data, std::size_t(gate.n) * 4,
+            std::size_t(gate.n) * 4, count, cudaMemcpyDeviceToDevice, on));
+        ops::clamped_swiglu_fp32(gate_up, limit, nullptr, 1, activation, on, routing);
+        project_device(activation, down, result, on);
+    }
+
+    // Routed experts of `block` on the expert lane; their sum lands in `routed` (main device,
+    // FP32 [hidden, tokens], overwritten). `input` and `scales` must be complete (moe() has
+    // synchronized the main stream for the routes).
+    void routed_on_lane(std::uint32_t block, const Tensor& input,
+                        const std::vector<std::int32_t>& host_ids, const Tensor& scales,
+                        Tensor& routed) {
+        const auto tokens = static_cast<std::uint32_t>(input.ne[1]);
+        const auto hidden = config.hidden_size, top = config.experts_per_token;
+        const DeviceGuard guard(lane->device);
+        auto& arena = lane->workspace;
+        arena.reset();
+        const auto on = lane->stream;
+        auto x = arena.alloc(DType::FP32, {int(hidden), int(tokens)});
+        auto weights = arena.alloc(DType::FP32, {int(top), int(tokens)});
+        auto sum = arena.alloc(DType::FP32, {int(hidden), int(tokens)});
+        CUDA_CHECK(cudaMemcpyPeerAsync(x.data, lane->device, input.data, device.device,
+                                       x.bytes(), on));
+        CUDA_CHECK(cudaMemcpyPeerAsync(weights.data, lane->device, scales.data, device.device,
+                                       weights.bytes(), on));
+        CUDA_CHECK(cudaMemsetAsync(sum.data, 0, sum.bytes(), on));
+        const Tensor one(lane_one.p, DType::FP32, {1});
+        std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> jobs(config.num_experts);
+        for (std::uint32_t token = 0; token < tokens; ++token) {
+            for (std::uint32_t rank = 0; rank < top; ++rank) {
+                const auto id = host_ids[std::size_t(token) * top + rank];
+                require(id >= 0 && std::uint32_t(id) < config.num_experts,
+                        "DSpark: router returned invalid expert");
+                jobs[id].emplace_back(token, rank);
+            }
+        }
+        for (std::uint32_t expert = 0; expert < config.num_experts; ++expert) {
+            const auto& routes = jobs[expert];
+            if (routes.empty()) { continue; }
+            const auto source = model.expert(block, expert);
+            require(source.gate.device == lane->device && source.up.device == lane->device &&
+                        source.down.device == lane->device,
+                    "DSpark: expert lane requires every routed expert resident on its device");
+            auto scope = arena.scope();
+            const auto count = static_cast<std::uint32_t>(routes.size());
+            auto batch = arena.alloc(DType::FP32, {int(hidden), int(count)});
+            auto routing = arena.alloc(DType::FP32, {int(count)});
+            auto result = arena.alloc(DType::FP32, {int(hidden), int(count)});
+            for (std::size_t row = 0; row < routes.size(); ++row) {
+                const auto [token, rank] = routes[row];
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(batch.data) + row * hidden,
+                    static_cast<const float*>(x.data) + std::size_t(token) * hidden,
+                    std::size_t(hidden) * 4, cudaMemcpyDeviceToDevice, on));
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(routing.data) + row,
+                    static_cast<const float*>(weights.data) + std::size_t(token) * top + rank, 4,
+                    cudaMemcpyDeviceToDevice, on));
+            }
+            evaluate_expert(arena, on, batch, source.gate.weight, source.up.weight,
+                            source.down.weight, config.swiglu_clamp_exp.at(block), &routing,
+                            result);
+            for (std::size_t row = 0; row < routes.size(); ++row) {
+                auto contribution = result.slice(1, static_cast<int>(row), 1);
+                auto target = sum.slice(1, static_cast<int>(routes[row].first), 1);
+                ops::manifold_hc_post(contribution, one, one, 1, target, on);
+            }
+        }
+        CUDA_CHECK(cudaMemcpyPeerAsync(routed.data, device.device, sum.data, lane->device,
+                                       sum.bytes(), on));
+        CUDA_CHECK(cudaStreamSynchronize(on));
     }
 
     cudaStream_t stream() const { return device.stream; }
@@ -722,6 +845,22 @@ void DSparkProgram::Impl::moe(std::uint32_t block, const Tensor& input, Tensor& 
         project_device(activation, down, result, stream());
     };
     CUDA_CHECK(cudaMemsetAsync(output.data, 0, output.bytes(), stream()));
+    if (lane) {
+        // The shared expert runs on this device while the lane computes the routed sum.
+        auto weight_scope = staging.scope();
+        const auto gate = stage(weights.shared_gate), up = stage(weights.shared_up),
+                   down = stage(weights.shared_down);
+        evaluate(input, gate, up, down, config.swiglu_clamp_shexp.at(block), nullptr, output);
+        device.flush();
+        auto routed = alloc(DType::FP32, config.hidden_size, tokens);
+        routed_on_lane(block, input, host_ids, scales, routed);
+        for (std::uint32_t token = 0; token < tokens; ++token) {
+            auto contribution = routed.slice(1, static_cast<int>(token), 1);
+            auto target = output.slice(1, static_cast<int>(token), 1);
+            ops::manifold_hc_post(contribution, one, one, 1, target, stream());
+        }
+        return;
+    }
     if (expert_upload_pipeline_enabled) {
         struct ExpertJob {
             std::uint32_t expert;
@@ -1123,7 +1262,8 @@ std::uint32_t DSparkProgram::earliest_valid_position() const noexcept {
 
 std::uint64_t DSparkProgram::device_bytes() const noexcept {
     return impl_->workspace.capacity() + impl_->staging.capacity() + impl_->ring_storage.bytes +
-           impl_->frequencies.bytes + expert_upload_pipeline_device_bytes();
+           impl_->frequencies.bytes + expert_upload_pipeline_device_bytes() +
+           (impl_->lane ? impl_->lane->workspace.capacity() + impl_->lane_one.bytes : 0);
 }
 
 }

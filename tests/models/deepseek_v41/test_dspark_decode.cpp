@@ -972,8 +972,29 @@ void anchored_rounds() {
           "classic rounds need initial logits");
 }
 
+void lookup_and_confidence() {
+    using Tokens = std::vector<std::int32_t>;
+    const Tokens history{7, 1, 2, 3, 4, 5, 9, 1, 2, 3};
+    require(dspark_lookup_draft(history, 4, 3, 5) == Tokens{4, 5, 9, 1, 2},
+            "3-gram suffix proposes the tokens after its earlier occurrence");
+    require(dspark_lookup_draft(history, 4, 3, 2) == Tokens{4, 5}, "lookup bounded by maximum");
+    const Tokens recent{1, 2, 3, 8, 1, 2, 3, 6, 1, 2, 3};
+    require(dspark_lookup_draft(recent, 3, 3, 1) == Tokens{6}, "most recent occurrence wins");
+    const Tokens longer{5, 1, 2, 3, 7, 0, 1, 2, 3, 8, 5, 1, 2, 3};
+    require(dspark_lookup_draft(longer, 4, 3, 1) == Tokens{7}, "longest n-gram first");
+    require(dspark_lookup_draft(Tokens{1, 2, 3, 4}, 4, 3, 5).empty(), "no match, no proposals");
+    require(dspark_lookup_draft(Tokens{}, 4, 3, 5).empty(), "empty history");
+    require(dspark_lookup_draft(Tokens{1, 2, 3, 1, 2, 3}, 4, 3, 5) == Tokens{1, 2, 3},
+            "the continuation stops at the end of the context");
+    const std::vector<float> confidence{0.9F, 0.5F, 0.39F, 0.8F};
+    require(dspark_confident_prefix(confidence, 0) == 4, "zero threshold keeps every draft");
+    require(dspark_confident_prefix(confidence, 0.4F) == 2, "first low confidence stops");
+    require(dspark_confident_prefix(confidence, 0.95F) == 0, "all below");
+}
+
 int main() {
     try {
+        lookup_and_confidence();
         anchored_rounds();
         greedy_prefixes(false);
         greedy_prefixes(true);

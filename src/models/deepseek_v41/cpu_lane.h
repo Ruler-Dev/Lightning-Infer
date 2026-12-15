@@ -103,6 +103,9 @@ public:
         joined_ = true;
         lane_.wait();
     }
+    // Sync-lean decode: the task no longer reads anything this scope lent it (it owns copies of
+    // its inputs and the frames stay untouched until the owner joins it later); no wait here.
+    void detach() noexcept { joined_ = true; }
 
 private:
     CpuLaneThread& lane_;

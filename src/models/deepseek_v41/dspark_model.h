@@ -134,6 +134,11 @@ struct DSparkLoadOptions {
     DSparkHostResidency host_residency = DSparkHostResidency::Pageable;
     std::uint64_t max_host_resident_bytes = 0;
     std::uint64_t min_host_headroom_bytes = 4ULL << 30;
+    // Every routed expert of every block resident on this device, in its own buffer (budget
+    // max_expert_device_bytes, independent of max_device_bytes). Null keeps the original
+    // host-resident experts uploaded per draft. INFERNIX_DEEPSEEK_DSPARK_EXPERTS_DEVICE.
+    DeviceContext* expert_device = nullptr;
+    std::uint64_t max_expert_device_bytes = 0;
 
     [[nodiscard]] std::uint64_t required_host_resident_bytes(
         std::uint64_t mapped_bytes, std::uint64_t page_bytes,
@@ -164,6 +169,9 @@ public:
     [[nodiscard]] std::uint64_t header_bytes() const noexcept;
     [[nodiscard]] std::uint64_t device_bytes() const noexcept;
     [[nodiscard]] std::uint64_t host_resident_bytes() const noexcept;
+    // Bytes and device of the all-experts resident buffer (0 / -1 without expert_device).
+    [[nodiscard]] std::uint64_t expert_device_bytes() const noexcept;
+    [[nodiscard]] int expert_device() const noexcept;
 
 private:
     struct Impl;

@@ -16,6 +16,40 @@
 
 namespace infernix::models::deepseek_v41 {
 
+// Prompt-lookup drafting (INFERNIX_DEEPSEEK_LOOKUP_DRAFT): the longest suffix of `history`
+// (max_ngram down to min_ngram tokens) that also occurs earlier, at its most recent earlier
+// occurrence, proposes the up to `maximum` tokens that followed it. Empty without a match. Only
+// the last `search_window` tokens are searched.
+inline std::vector<std::int32_t> dspark_lookup_draft(std::span<const std::int32_t> history,
+                                                    std::size_t max_ngram, std::size_t min_ngram,
+                                                    std::size_t maximum,
+                                                    std::size_t search_window = 1U << 16) {
+    std::vector<std::int32_t> result;
+    if (!maximum || !min_ngram || min_ngram > max_ngram) { return result; }
+    if (history.size() > search_window) { history = history.last(search_window); }
+    const auto size = history.size();
+    for (auto n = (std::min)(max_ngram, size ? size - 1 : 0); n >= min_ngram; --n) {
+        const auto suffix = history.last(n);
+        for (auto start = size - n; start-- > 0;) {
+            if (!std::equal(suffix.begin(), suffix.end(), history.begin() + start)) { continue; }
+            const auto first = start + n;
+            const auto last = (std::min)(size, first + maximum);
+            result.assign(history.begin() + first, history.begin() + last);
+            return result;
+        }
+    }
+    return result;
+}
+
+// Leading drafts whose confidence reaches `threshold` (INFERNIX_DEEPSEEK_DSPARK_MIN_CONFIDENCE;
+// ds4's cutoff: stop at the first row below it). threshold <= 0 keeps every draft.
+inline std::size_t dspark_confident_prefix(std::span<const float> confidence, float threshold) {
+    if (!(threshold > 0)) { return confidence.size(); }
+    std::size_t count = 0;
+    while (count < confidence.size() && confidence[count] >= threshold) { ++count; }
+    return count;
+}
+
 enum class DsparkStop { None, Eos, Context, OutputBudget, Grammar, Cancelled, OrdinaryDecodeRequired };
 
 struct DsparkDecodeLimits {

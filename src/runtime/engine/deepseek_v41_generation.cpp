@@ -37,6 +37,10 @@ struct DeepSeekV41Program::Generation {
         double snapshot_pending_seconds = 0;
         double synchronize_drafter_seconds = 0;
         std::uint64_t batched_rounds = 0;
+        // Batched rounds drafted by prompt lookup (INFERNIX_DEEPSEEK_LOOKUP_DRAFT), and DSpark
+        // drafts dropped by the confidence cutoff (INFERNIX_DEEPSEEK_DSPARK_MIN_CONFIDENCE).
+        std::uint64_t lookup_rounds = 0, lookup_drafted = 0, lookup_accepted = 0;
+        std::uint64_t confidence_cut = 0;
     };
 
     struct ScopedPhaseTimer {
@@ -78,12 +82,15 @@ struct DeepSeekV41Program::Generation {
                           : 0),
           cache(cache_bytes, 8), target(program), drafter(draft_program), controller(draft_tokens) {}
 
+    // The drafter takes part in this request (DSpark active); prompt lookup alone needs none.
+    bool drafter_live() const noexcept { return drafter && drafter_active; }
+
     void snapshot_pending(bool decode) {
         if (!proposals_active || publication) { return; }
         ScopedPhaseTimer timer{profile_enabled ? &phase_profile.snapshot_pending_seconds : nullptr};
         PendingState pending;
         pending.target = target.save_rollback_state();
-        pending.draft = drafter->save_state();
+        if (drafter_live()) { pending.draft = drafter->save_state(); }
         pending.random = random;
         pending.anchor = last_sampled;
         pending.anchor_already_fed = sampled_already_fed;
@@ -92,6 +99,7 @@ struct DeepSeekV41Program::Generation {
     }
 
     void synchronize_drafter() {
+        if (!drafter_live()) { return; }
         const auto position = target.position();
         if (position && drafter->position() == position) { return; }
         ScopedPhaseTimer timer{profile_enabled ? &phase_profile.synchronize_drafter_seconds : nullptr};
@@ -121,7 +129,7 @@ struct DeepSeekV41Program::Generation {
         std::exception_ptr failure;
         try { target.restore_rollback_state(pending.target); }
         catch (...) { failure = std::current_exception(); }
-        try { if (drafter) { drafter->restore_state(pending.draft); } }
+        try { if (drafter_live()) { drafter->restore_state(pending.draft); } }
         catch (...) { if (!failure) { failure = std::current_exception(); } }
         random = accepted ? pending.random_after.at(accepted - 1) : pending.random;
         if (failure) {
@@ -139,7 +147,7 @@ struct DeepSeekV41Program::Generation {
         }
         sampled_already_fed = accepted ? pending.outputs_fed : pending.anchor_already_fed;
         last_sampled = accepted ? sampled[accepted - 1] : pending.anchor;
-        if (drafter && retain_anchor && (pending.anchor_fed || accepted)) {
+        if (drafter_live() && retain_anchor && (pending.anchor_fed || accepted)) {
             synchronize_drafter();
         }
     }
@@ -160,6 +168,16 @@ struct DeepSeekV41Program::Generation {
             return rounds ? 1e3 * seconds / static_cast<double>(rounds) : 0.0;
         };
         const auto emitted = counters.emitted - begin.emitted;
+        // Per draft position this request: proposals and accepted proposals ("a/b/c/d/e"); the
+        // conditional acceptance at position i is accepted[i] / proposed[i].
+        const auto positions = [](const auto& now, const auto& then) {
+            std::string text;
+            for (std::size_t index = 0; index < now.size(); ++index) {
+                if (index) { text += '/'; }
+                text += std::to_string(now[index] - then[index]);
+            }
+            return text;
+        };
         std::fprintf(stderr,
                      "expert_decode_read_bytes=%llu decode_tokens=%llu request=%llu "
                      "spec_rounds=%llu spec_drafted=%llu spec_accepted=%llu spec_fallback=%llu "
@@ -173,7 +191,10 @@ struct DeepSeekV41Program::Generation {
                      "spec_controller_drafted=%llu spec_controller_accepted=%llu "
                      "spec_emitted=%llu spec_tokens_per_round=%.4f spec_ms_per_round=%.3f "
                      "spec_draft_ms_per_round=%.3f spec_verify_ms_per_round=%.3f "
-                     "spec_rollback_ms_per_round=%.3f spec_batched_rounds=%llu\n",
+                     "spec_rollback_ms_per_round=%.3f spec_batched_rounds=%llu "
+                     "spec_proposed_at=%s spec_accepted_at=%s spec_lookup_rounds=%llu "
+                     "spec_lookup_drafted=%llu spec_lookup_accepted=%llu "
+                     "spec_confidence_cut=%llu\n",
                      static_cast<unsigned long long>(profile_decode_bytes),
                      static_cast<unsigned long long>(profile_decode_tokens),
                      static_cast<unsigned long long>(pending_profile->request),
@@ -197,7 +218,13 @@ struct DeepSeekV41Program::Generation {
                      per_round(counters.draft_seconds - begin.draft_seconds),
                      per_round(counters.verify_seconds - begin.verify_seconds),
                      per_round(counters.rollback_seconds - begin.rollback_seconds),
-                     static_cast<unsigned long long>(phase_profile.batched_rounds));
+                     static_cast<unsigned long long>(phase_profile.batched_rounds),
+                     positions(counters.proposed_at, begin.proposed_at).c_str(),
+                     positions(counters.accepted_at, begin.accepted_at).c_str(),
+                     static_cast<unsigned long long>(phase_profile.lookup_rounds),
+                     static_cast<unsigned long long>(phase_profile.lookup_drafted),
+                     static_cast<unsigned long long>(phase_profile.lookup_accepted),
+                     static_cast<unsigned long long>(phase_profile.confidence_cut));
         std::fflush(stderr);
         pending_profile.reset();
     }
@@ -239,6 +266,9 @@ struct DeepSeekV41Program::Generation {
     bool profile_enabled = false;
     PhaseProfile phase_profile;
     bool proposals_active = false;
+    bool drafter_active = false;
+    // Prompt and committed tokens of the active request (prompt-lookup drafting).
+    std::vector<TokenId> history;
     TokenId last_sampled = 0;
     bool sampled_already_fed = false;
     std::optional<PendingProfile> pending_profile;
@@ -360,8 +390,10 @@ contract::ContextProgress DeepSeekV41Program::poll_context(CancellationFlagView 
     state.publication.reset();
     state.cached_logits = {};
     if (state.drafter) { state.drafter->reset(); }
-    state.proposals_active = dspark_ && dspark_active_ &&
+    state.drafter_active = dspark_ && dspark_active_;
+    state.proposals_active = (state.drafter_active || (lookup_draft_ && dspark_batched_)) &&
                              state.base.options.sampling.temperature == 0;
+    state.history.assign(state.base.tokens.begin(), state.base.tokens.end());
     state.speculative = {};
     state.profile_enabled = profile_;
     state.phase_profile = {state.controller.counters()};
@@ -502,7 +534,7 @@ std::optional<contract::PendingBatch>
 DeepSeekV41Program::decode_batched_round(std::chrono::steady_clock::time_point round_started,
                                          std::size_t remaining) {
     auto& state = *generation_;
-    if (!state.publication || !state.drafter) {
+    if (!state.publication) {
         throw std::logic_error("DeepSeek DSpark batched round without a pending publication");
     }
     auto& publication = *state.publication;
@@ -517,8 +549,10 @@ DeepSeekV41Program::decode_batched_round(std::chrono::steady_clock::time_point r
         callbacks;
     callbacks.supports_batch_verification = true;
     callbacks.supports_policy = true;
-    callbacks.fixed_draft_window = dspark_fixed_draft_window_;
+    // Lookup proposes as many tokens as it finds; the adaptive length then applies to DSpark only.
+    callbacks.fixed_draft_window = dspark_fixed_draft_window_ || lookup_draft_;
     callbacks.anchor_in_verification = true;
+    bool lookup_round = false;
     const auto anchor = state.last_sampled;
     const auto base_position = native_->position();
     std::vector<TokenId> columns;
@@ -542,11 +576,12 @@ DeepSeekV41Program::decode_batched_round(std::chrono::steady_clock::time_point r
         for (std::size_t index = 0; index < keep; ++index) { native_->step(columns.at(index)); }
     };
     callbacks.snapshot_draft = [&] {
+        if (!state.drafter_live()) { return native::DSparkProgramState{}; }
         return publication.draft.position() == state.drafter->position()
                    ? publication.draft : state.drafter->save_state();
     };
     callbacks.restore_draft = [&](const native::DSparkProgramState& snapshot) {
-        state.drafter->restore_state(snapshot);
+        if (state.drafter_live()) { state.drafter->restore_state(snapshot); }
     };
     callbacks.snapshot_policy = [&] { return PolicyState{state.random, publication.draws}; };
     callbacks.restore_policy = [&](const PolicyState& snapshot) {
@@ -555,9 +590,28 @@ DeepSeekV41Program::decode_batched_round(std::chrono::steady_clock::time_point r
     };
     callbacks.draft = [&](std::size_t maximum) {
         if (!maximum) { return std::vector<std::int32_t>{}; }
+        if (lookup_draft_ && !state.history.empty() && state.history.back() == anchor) {
+            auto found = native::dspark_lookup_draft(state.history, lookup_ngram_,
+                                                     (std::min)(lookup_ngram_, 3U),
+                                                     (std::min<std::size_t>)(maximum, lookup_max_));
+            if (!found.empty()) {
+                lookup_round = true;
+                return found;
+            }
+        }
+        if (!state.drafter_live()) { return std::vector<std::int32_t>{}; }
+        if (lookup_draft_ && !dspark_fixed_draft_window_) {
+            maximum = state.controller.choose_draft_length(maximum);
+        }
         auto proposed = state.drafter->draft(anchor, static_cast<std::uint32_t>(maximum), false);
         if (proposed.block_position != native_->position()) {
             throw std::logic_error("DeepSeek DSpark batched anchor/tap alignment mismatch");
+        }
+        const auto keep = native::dspark_confident_prefix(proposed.confidence,
+                                                          dspark_min_confidence_);
+        if (keep < proposed.tokens.size()) {
+            state.phase_profile.confidence_cut += proposed.tokens.size() - keep;
+            proposed.tokens.resize(keep);
         }
         return std::move(proposed.tokens);
     };
@@ -602,6 +656,11 @@ DeepSeekV41Program::decode_batched_round(std::chrono::steady_clock::time_point r
         throw std::logic_error("DeepSeek DSpark produced an invalid pending extent");
     }
     ++state.phase_profile.batched_rounds;
+    if (lookup_round) {
+        ++state.phase_profile.lookup_rounds;
+        state.phase_profile.lookup_drafted += result.drafted;
+        state.phase_profile.lookup_accepted += result.accepted;
+    }
     state.counts[0] = static_cast<std::int32_t>(result.tokens.size());
     std::copy(result.tokens.begin(), result.tokens.end(), state.sampled.begin());
     publication.outputs_fed = false;
@@ -662,7 +721,7 @@ DeepSeekV41Program::decode(std::span<const contract::SequenceHandle> sequences,
             auto remaining = (std::min)(budgets[0].generated_tokens_remaining,
                 state.base.facts.effective_output_tokens - state.generated);
             if (!remaining) { throw std::logic_error("DeepSeek DSpark output budget exhausted"); }
-            if (!folded && native_->position() < capacity_) {
+            if (!folded && state.drafter_live() && native_->position() < capacity_) {
                 state.synchronize_drafter();
                 using PolicyState = std::pair<std::mt19937_64, std::size_t>;
                 struct TargetCheckpoint {
@@ -729,6 +788,12 @@ DeepSeekV41Program::decode(std::span<const contract::SequenceHandle> sequences,
                                                          static_cast<std::uint32_t>(maximum));
                     if (proposed.block_position + 1 != native_->position()) {
                         throw std::logic_error("DeepSeek DSpark anchor/tap alignment mismatch");
+                    }
+                    const auto keep = native::dspark_confident_prefix(proposed.confidence,
+                                                                      dspark_min_confidence_);
+                    if (keep < proposed.tokens.size()) {
+                        state.phase_profile.confidence_cut += proposed.tokens.size() - keep;
+                        proposed.tokens.resize(keep);
                     }
                     return std::move(proposed.tokens);
                 };
@@ -891,6 +956,7 @@ contract::CommitResult DeepSeekV41Program::commit(contract::PendingBatch&& pendi
     } else {
         for (std::size_t index = 0; index < accepted; ++index) {
             ++state.frequencies.at(state.sampled[index]);
+            state.history.push_back(state.sampled[index]);
         }
         state.generated += accepted;
         if (accepted) {

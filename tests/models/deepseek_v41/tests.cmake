@@ -74,6 +74,12 @@ infernix_add_test(infernix_deepseek_v41_verification_undo_test
 # Lean decode schedule helpers (INFERNIX_DEEPSEEK_LEAN_DECODE): host only.
 infernix_add_test(infernix_deepseek_v41_decode_lean_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_decode_lean.cpp")
+# Sync-lean CPU-lane gate kernel (INFERNIX_DEEPSEEK_SYNC_LEAN): synthetic, every GPU.
+infernix_add_test(infernix_deepseek_v41_lane_gate_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lane_gate.cpp"
+  LIBRARIES infernix_deepseek_ds4_experts infernix_cuda_runtime)
+set_tests_properties(infernix_deepseek_v41_lane_gate_test PROPERTIES
+  LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 120)
 # Source-miss staging (INFERNIX_DEEPSEEK_MISS_PREFETCH) on a synthetic shard: CPU and disk only.
 infernix_add_test(infernix_deepseek_v41_miss_stager_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_miss_stager.cpp"

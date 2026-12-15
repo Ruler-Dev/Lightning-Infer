@@ -91,6 +91,15 @@ struct ProgramToggles {
     //   - the CPU-output reuse wait, the finite guard words and the logits readback become event
     //     waits (the logits through pinned memory); the sender of a segment handoff is flushed.
     bool lean_decode = false;
+    // Sync-lean decode (with lean_decode; INFERNIX_DEEPSEEK_SYNC_LEAN). The host no longer waits
+    // for the CPU lane of a layer: a device-side gate (lane_gate.h) holds the upload of the CPU
+    // outputs and the combine until the lane publishes them, and the host goes on enqueueing the
+    // next layer; it joins the lane after the next routing readback (or at the segment end). Used
+    // only when no residency work can touch a released host frame meanwhile (CPU_MISS=host with
+    // CPU_HOST_UPLOAD_ADVANTAGE=0, no expert prefetch, no miss staging, no background
+    // promotions, no trace/audit); otherwise the lean schedule runs unchanged. Same kernels, same
+    // bytes, same route-order combine: outputs are bitwise those of lean_decode.
+    bool sync_lean = false;
 
     void validate_attention_batch_fp64(bool prefill_batch, bool fp64_partitioned,
                                        bool fp32) const {

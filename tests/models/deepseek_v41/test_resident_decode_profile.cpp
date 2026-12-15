@@ -1314,6 +1314,16 @@ int self_test() {
     check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
           "LEAN_DECODE=2 rejected");
     values.erase("INFERNIX_DEEPSEEK_LEAN_DECODE");
+    check(deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_SYNC_LEAN"), "sync lean switchable");
+    check(!base.options.toggles.sync_lean, "SYNC_LEAN defaults to 0");
+    values["INFERNIX_DEEPSEEK_SYNC_LEAN"] = "1";
+    check(runtime::parse_deepseek_v41_environment(engine, fake).options.toggles.sync_lean,
+          "SYNC_LEAN=1 parsed");
+    check(runtime::deepseek_v41_environment_changes(
+              base.keys, runtime::parse_deepseek_v41_environment(engine, fake).keys)
+              .construction.empty(),
+          "SYNC_LEAN is a runtime change");
+    values.erase("INFERNIX_DEEPSEEK_SYNC_LEAN");
     check(!base.options.toggles.verify_cpu_overlap && !base.dspark.batched,
           "batched DSpark rounds and verification overlap default off");
     values["INFERNIX_DEEPSEEK_CPU_MISS_1"] = "host";
