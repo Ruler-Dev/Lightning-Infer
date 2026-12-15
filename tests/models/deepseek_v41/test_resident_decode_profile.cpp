@@ -78,6 +78,10 @@ struct Plan {
     std::uint32_t warmup_tokens = 0;
     std::string prefix_cache    = "keep";
     bool gate_each_pass         = false;
+    // "prime": every pass must equal the prime pass. "per_variant": each pass must equal the first
+    // pass of its own variant (arithmetic that differs between variants, e.g. CPU_GGML, is allowed
+    // to change greedy tokens at near-ties); the match against the prime is recorded, not gated.
+    std::string gate_mode = "prime";
     bool from_file              = false;
 
     const Variant& variant(const std::string& name) const {
@@ -465,6 +469,10 @@ Plan load_plan(const Options& options, const std::vector<Turn>& turns) {
         throw std::invalid_argument("prefix_cache must be keep or clear");
     }
     plan.gate_each_pass = document.value("archived_gate_each_pass", true);
+    plan.gate_mode      = document.value("gate", std::string("prime"));
+    if (plan.gate_mode != "prime" && plan.gate_mode != "per_variant") {
+        throw std::invalid_argument("gate must be prime or per_variant");
+    }
     if (document.contains("warmup") && !document.at("warmup").is_null()) {
         const auto& warmup = document.at("warmup");
         const auto name    = warmup.at("turn").get<std::string>();
@@ -961,6 +969,7 @@ int run_benchmark(Runner& runner, const Options& options, const std::vector<Turn
     const auto reference = load_reference(options.reference_ids);
     EnvironmentController environment(plan);
     std::vector<Canon> canon(turns.size());
+    std::map<std::string, std::map<std::size_t, std::vector<TokenId>>> variant_reference;
     bool gate_ok = true;
     std::vector<std::string> failures;
     std::map<std::string, Totals> per_variant;
@@ -1007,6 +1016,15 @@ int run_benchmark(Runner& runner, const Options& options, const std::vector<Turn
             const auto decoded = ids.size() - 1;
             const bool measure = turn.measure && !warmup;
             Json canonical_match = nullptr, expect_match = nullptr, reference_match = nullptr;
+            Json variant_match = nullptr;
+            if (plan.gate_mode == "per_variant" && !warmup) {
+                auto& seen = variant_reference[pass.variant];
+                if (const auto found = seen.find(index); found != seen.end()) {
+                    variant_match = ids == found->second;
+                } else {
+                    seen.emplace(index, ids);
+                }
+            }
             if (pass.canonical && !warmup) {
                 canon[index] = {prompt, ids, true};
             } else {
@@ -1019,7 +1037,9 @@ int run_benchmark(Runner& runner, const Options& options, const std::vector<Turn
             if (pass.canonical && !warmup && reference.contains(turn.name)) {
                 reference_match = ids == reference.at(turn.name);
             }
-            for (const auto* check : {&canonical_match, &expect_match, &reference_match}) {
+            const Json no_check = nullptr;
+            const Json* gated_canonical = plan.gate_mode == "per_variant" ? &no_check : &canonical_match;
+            for (const Json* check : std::initializer_list<const Json*>{gated_canonical, &expect_match, &reference_match, &variant_match}) {
                 if (check->is_boolean() && !check->get<bool>()) {
                     gate_ok = false;
                     mismatched.push_back(turn.name + (warmup ? "(warmup)" : ""));
@@ -1050,6 +1070,7 @@ int run_benchmark(Runner& runner, const Options& options, const std::vector<Turn
                         {"generated_ids", ids},
                         {"ids_hash", hex(hash)},
                         {"canonical_match", canonical_match},
+                        {"variant_match", variant_match},
                         {"expect_match", expect_match},
                         {"reference_match", reference_match},
                         {"finish_reason", static_cast<unsigned>(result.finish_reason)},

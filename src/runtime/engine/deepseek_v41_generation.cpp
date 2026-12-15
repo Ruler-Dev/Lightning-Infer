@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <utility>
 #include <exception>
 #include <limits>
 #include <random>
@@ -411,6 +413,21 @@ contract::PendingBatch DeepSeekV41Program::sample_pending(std::span<const float>
     try {
         state.sampled[0] = sample_deepseek_logits(logits, state.base.options.sampling,
                                                   state.frequencies, state.random);
+        // INFERNIX_DEEPSEEK_TRACE_MARGIN=1: top-2 logit margin per sampled token (gate diagnosis).
+        static const bool trace_margin = [] {
+            const char* v = std::getenv("INFERNIX_DEEPSEEK_TRACE_MARGIN");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (trace_margin) {
+            std::size_t a = 0, b = 1;
+            if (logits[b] > logits[a]) std::swap(a, b);
+            for (std::size_t i = 2; i < logits.size(); ++i) {
+                if (logits[i] > logits[a]) { b = a; a = i; }
+                else if (logits[i] > logits[b]) { b = i; }
+            }
+            std::fprintf(stderr, "deepseek_margin token=%u top1=%zu top2=%zu margin=%.6f\n",
+                         static_cast<unsigned>(state.sampled[0]), a, b, logits[a] - logits[b]);
+        }
         if (state.publication) {
             state.publication->random_after[0] = state.random;
             state.publication->draws = 1;
