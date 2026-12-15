@@ -27,7 +27,7 @@ int main(int argc, char** argv) {
         constexpr std::array formats = {
             QType::GGUF_Q8_0, QType::GGUF_Q5_K, QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS,
             QType::GGUF_IQ3_XXS, QType::GGUF_IQ1_S, QType::GGUF_IQ4_NL, QType::GGUF_IQ2_S,
-            QType::GGUF_IQ1_M, QType::GGUF_MXFP4};
+            QType::GGUF_IQ1_M, QType::GGUF_MXFP4, QType::GGUF_Q6_K, QType::GGUF_IQ3_S};
         for (const auto format : formats) {
             const auto block = gguf_block_shape(format);
             const auto width = 3ULL * block.elements;
@@ -51,6 +51,17 @@ int main(int argc, char** argv) {
                                       std::array<std::uint64_t, 2>{5, width + 1});
             });
         }
+        // Original wire layouts (llama.cpp ggml-common.h): Q6_K = ql[128] qh[64] int8 scales[16]
+        // FP16 d; IQ3_S = FP16 d qs[64] qh[8] signs[32] scales[4]; 256 values per block.
+        require(gguf_block_shape(QType::GGUF_Q6_K).elements == 256 &&
+                    gguf_block_shape(QType::GGUF_Q6_K).bytes == 128 + 64 + 16 + 2 &&
+                    gguf_block_shape(QType::GGUF_IQ3_S).elements == 256 &&
+                    gguf_block_shape(QType::GGUF_IQ3_S).bytes == 2 + 64 + 8 + 32 + 4,
+                "Q6_K/IQ3_S block shapes differ from GGML wire layouts");
+        require(artifact::format_name(QType::GGUF_Q6_K) != artifact::format_name(QType::GGUF_Q5_K) &&
+                    artifact::format_name(QType::GGUF_IQ3_S) !=
+                        artifact::format_name(QType::GGUF_IQ3_XXS),
+                "Q6_K/IQ3_S format names collide with existing formats");
         rejects<std::invalid_argument>([] {
             (void)weight_geometry(QType::BF16, QuantLayout::GgufBlocks,
                                   std::array<std::uint64_t, 2>{5, 256});

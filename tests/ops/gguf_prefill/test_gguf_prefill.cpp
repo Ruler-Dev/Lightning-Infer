@@ -16,9 +16,9 @@ namespace {
 
 constexpr std::array formats = {QType::GGUF_IQ1_M, QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS,
                                 QType::GGUF_Q5_K,  QType::GGUF_IQ2_S,   QType::GGUF_IQ3_XXS,
-                                QType::GGUF_MXFP4};
-constexpr std::array<std::string_view, 7> names = {"iq1_m", "iq2_xxs", "iq2_xs", "q5_k",
-                                                   "iq2_s", "iq3_xxs", "mxfp4"};
+                                QType::GGUF_MXFP4, QType::GGUF_Q6_K,    QType::GGUF_IQ3_S};
+constexpr std::array<std::string_view, 9> names = {"iq1_m", "iq2_xxs", "iq2_xs", "q5_k", "iq2_s",
+                                                   "iq3_xxs", "mxfp4", "q6_k", "iq3_s"};
 std::size_t baseline_bit_mismatches             = 0;
 double worst_oracle_ratio                       = 0;
 
@@ -57,6 +57,8 @@ std::vector<std::byte> fixture(QType format, int rows, int columns, bool extreme
                 bytes[offset + 49 + 2 * part] = (bytes[offset + 49 + 2 * part] & std::byte{15}) |
                                                 std::byte(((scale >> (4 * part)) & 15) << 4);
             }
+        } else if (format == QType::GGUF_Q6_K) {
+            std::memcpy(bytes.data() + offset + 208, &scale, 2);
         } else {
             std::memcpy(bytes.data() + offset, &scale, 2);
             if (format == QType::GGUF_Q5_K) {

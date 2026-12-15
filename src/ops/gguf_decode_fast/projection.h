@@ -12,13 +12,14 @@ namespace infernix::ops::detail {
  * the semantic authority remains include/infernix/ops/projection_fp32.h.
  *
  * Returns false, without inspecting tensors or launching CUDA, for formats other
- * than GGUF_IQ1_M, GGUF_IQ2_XXS, GGUF_IQ2_XS, GGUF_IQ2_S, GGUF_IQ3_XXS,
- * GGUF_MXFP4, GGUF_Q5_K and GGUF_Q8_0. For a supported format, malformed views throw
+ * than GGUF_IQ1_M, GGUF_IQ2_XXS, GGUF_IQ2_XS, GGUF_IQ2_S, GGUF_IQ3_XXS, GGUF_IQ3_S,
+ * GGUF_MXFP4, GGUF_Q5_K, GGUF_Q6_K and GGUF_Q8_0. For a supported format, malformed views throw
  * invalid_argument before launch; success enqueues the projection and returns true.
  * Original contiguous embedded-scale blocks, BF16 x[K,T], FP32 out[N,T], N,T>0,
  * K>0 divisible by the format block width (32 for MXFP4 and Q8_0, otherwise 256).
  * x/out are contiguous and 16-byte aligned; qdata is at least 2-byte aligned
- * (4 for Q5_K) and contained in payload. MXFP4 retains its 17-byte block stride;
+ * (4 for Q5_K) and contained in payload; Q6_K (210-byte blocks, FP16 d at byte 208) and
+ * IQ3_S (110-byte blocks) use 2-byte alignment. MXFP4 retains its 17-byte block stride;
  * Q8_0 uses 34-byte blocks: a 2-byte FP16 scale followed by 32 signed int8 codes.
  * All three active ranges disjoint. Every positive T, including decode/verify 1..6.
  * No workspace, allocation, synchronization, repacking, activation quantization,
@@ -42,7 +43,8 @@ namespace infernix::ops::detail {
  *
  * With INFERNIX_DEEPSEEK_GEMV_V2 != 0 (see gemv_v2.h), T=1 problems of IQ2_XXS, IQ2_XS,
  * IQ1_M, Q5_K and Q8_0 that GEMV v2 serves are launched there instead (bitwise identical
- * results); everything else keeps the kernels of this file. The grouped output_a entry below
+ * results); everything else (including IQ2_S, IQ3_XXS, IQ3_S, Q6_K, MXFP4) keeps the kernels
+ * of this file. The grouped output_a entry below
  * routes its 8 groups to one v2 launch in that case.
  */
 [[nodiscard]] bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight,

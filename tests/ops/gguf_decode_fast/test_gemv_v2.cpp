@@ -357,6 +357,13 @@ void declines() {
     const auto mode   = detail::GemvV2Mode::Fused;
     auto weight       = view(weights, 0, QType::GGUF_IQ2_S, 16, 256);
     require(!detail::try_gguf_gemv_v2(input, weight, output, nullptr, mode), "IQ2_S must decline");
+    for (const QType unserved : {QType::GGUF_IQ3_XXS, QType::GGUF_IQ3_S, QType::GGUF_Q6_K,
+                                 QType::GGUF_MXFP4}) {
+        weight = view(weights, 0, unserved, 16, 256);
+        require(!detail::try_gguf_gemv_v2(input, weight, output, nullptr, mode) &&
+                    !detail::gguf_gemv_v2_supports(unserved),
+                "formats without a GEMV v2 decoder must decline");
+    }
     weight = view(weights, 2, QType::GGUF_IQ2_XXS, 16, 256);
     require(!detail::try_gguf_gemv_v2(input, weight, output, nullptr, mode), "misaligned qdata must decline");
     weight = view(weights, 0, QType::GGUF_IQ2_XXS, 15, 256); // 15 * 66 bytes, not a multiple of 16

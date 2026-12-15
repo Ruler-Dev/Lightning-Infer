@@ -21,6 +21,8 @@ bool supported(QType format) {
     case QType::GGUF_IQ2_S:
     case QType::GGUF_IQ3_XXS:
     case QType::GGUF_MXFP4:
+    case QType::GGUF_Q6_K:
+    case QType::GGUF_IQ3_S:
         return true;
     default:
         return false;

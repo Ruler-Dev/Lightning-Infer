@@ -20,7 +20,8 @@ void gguf_prefill(const Tensor& input, const Weight& weight, Tensor& out,
 
 The two-dimensional native Weight describes original contiguous GGUF block rows
 `[N,K]`, including embedded scales. A matrix slice may start inside its declared
-parent payload. Formats are IQ1_M, IQ2_XXS, IQ2_XS, Q5_K, IQ2_S, IQ3_XXS and MXFP4.
+parent payload. Formats are IQ1_M, IQ2_XXS, IQ2_XS, Q5_K, IQ2_S, IQ3_XXS, MXFP4,
+Q6_K and IQ3_S.
 K must contain whole format blocks. N and T are positive. No role/name dispatch,
 requantization, activation quantization, expert routing, bias or scatter occurs.
 
@@ -134,7 +135,7 @@ py -3.11 -B tests/ops/gguf_prefill/test_decomposition.py
 ```
 
 GPU target `infernix_gguf_prefill_test` is ready for main's authorized build/run:
-all seven formats; T=1/15/16/17/31/32/33/65; partial N tiles; K=512 and real
+all nine formats; T=1/15/16/17/31/32/33/65; partial N tiles; K=512 and real
 expert K=5120 and K=2304; exact one-hot probes; extreme/subnormal operands; pitched gate/up
 siblings; parent weight offsets; exact minimum scratch; invalid operands; source
 preservation; canaries; slab sizes 1/15/16/17/64; token chunks; graph capture/replay

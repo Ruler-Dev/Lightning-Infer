@@ -68,7 +68,8 @@ std::vector<Case> cases(QType format) {
         result.push_back(
             {"real-down-t" + std::to_string(tokens), {5120, 2304, tokens, Pattern::Random, true}});
     }
-    if (format == QType::GGUF_IQ1_M || format == QType::GGUF_IQ2_S) {
+    if (format == QType::GGUF_IQ1_M || format == QType::GGUF_IQ2_S ||
+        format == QType::GGUF_Q6_K) {
         result.push_back({"sweep-codebook",
                           {format == QType::GGUF_IQ1_M ? 2048 : 1024, 256, 1, Pattern::Sweep}});
     }
@@ -94,6 +95,8 @@ std::string_view name(QType format) {
     case QType::GGUF_MXFP4: return "MXFP4";
     case QType::GGUF_Q5_K: return "Q5_K";
     case QType::GGUF_Q8_0: return "Q8_0";
+    case QType::GGUF_Q6_K: return "Q6_K";
+    case QType::GGUF_IQ3_S: return "IQ3_S";
     default: throw std::invalid_argument("unsupported test format");
     }
 }
@@ -214,7 +217,41 @@ std::vector<std::byte> blocks(QType format, Shape shape) {
             }
             continue;
         }
+        if (format == QType::GGUF_Q6_K) {
+            oracle::store_word(block, 208, delta);
+            if (shape.pattern == Pattern::Sweep) {
+                for (int field = 0; field < 192; ++field) {
+                    block[field] = std::byte((index + 37 * field) & 255);
+                }
+                for (int group = 0; group < 16; ++group) {
+                    block[192 + group] = std::byte((16 * index + group) & 255);
+                }
+            }
+            continue;
+        }
         oracle::store_word(block, 0, delta);
+        if (format == QType::GGUF_IQ3_S) {
+            if (shape.pattern == Pattern::Sweep) {
+                for (int group = 0; group < 8; ++group) {
+                    unsigned high = 0;
+                    for (int octet = 0; octet < 4; ++octet) {
+                        for (int second = 0; second < 2; ++second) {
+                            const unsigned grid =
+                                unsigned((index + 17 * octet + 31 * group + 257 * second) & 511);
+                            block[2 + 8 * group + 2 * octet + second] = std::byte(grid & 255);
+                            high |= (grid >> 8) << (2 * octet + second);
+                        }
+                        block[74 + 4 * group + octet] = std::byte((index + 37 * octet + group) & 255);
+                    }
+                    block[66 + group] = std::byte(high);
+                }
+                for (int pair = 0; pair < 4; ++pair) {
+                    block[106 + pair] = std::byte(((index + 2 * pair) & 15) |
+                                                  (((index / 16 + 2 * pair + 1) & 15) << 4));
+                }
+            }
+            continue;
+        }
         if (format == QType::GGUF_Q8_0) {
             if (shape.pattern == Pattern::Sweep) {
                 for (int column = 0; column < 32; ++column) {
@@ -733,6 +770,70 @@ void host_checks(std::span<const QType> formats) {
             const float expected = float(int(scales[group]) * code - 2 * int(minima[group]));
             oracle::require(oracle::represented_weight(QType::GGUF_Q5_K, q5, column) == expected,
                             "Q5_K six-bit scale/minimum/high-plane mismatch");
+        }
+    }
+    // Q6_K: every int8 scale with every 6-bit code (FP16 d = 1), placed in each quarter.
+    std::array<std::byte, 210> q6{};
+    oracle::store_word(q6, 208, 0x3C00);
+    for (unsigned packed_scale = 0; packed_scale < 256; ++packed_scale) {
+        std::fill(q6.begin() + 192, q6.begin() + 208, std::byte(packed_scale));
+        const int scale = packed_scale < 128 ? int(packed_scale) : int(packed_scale) - 256;
+        for (unsigned code = 0; code < 64; ++code) {
+            std::fill(q6.begin(), q6.begin() + 128, std::byte((code & 15) * 17));
+            std::fill(q6.begin() + 128, q6.begin() + 192, std::byte((code >> 4) * 0x55));
+            const float expected = float(scale * (int(code) - 32));
+            std::array<float, 256> decoded;
+            ops::gguf::decode_blocks(QType::GGUF_Q6_K, q6, decoded);
+            for (int column = 0; column < 256; ++column) {
+                oracle::require(oracle::represented_weight(QType::GGUF_Q6_K, q6, column) == expected &&
+                                    std::bit_cast<std::uint32_t>(decoded[column]) ==
+                                        std::bit_cast<std::uint32_t>(
+                                            oracle::represented_weight(QType::GGUF_Q6_K, q6, column)),
+                                "Q6_K int8 scale/6-bit code mismatch");
+            }
+        }
+    }
+    // Q6_K: every FP16 d (finite) with extreme scales/codes, and the scale/code placement.
+    for (unsigned bits = 0; bits < 65536; ++bits) {
+        if (((bits >> 10) & 31) == 31) { continue; }
+        oracle::store_word(q6, 208, bits);
+        for (int field = 0; field < 192; ++field) { q6[field] = std::byte((bits + 37 * field) & 255); }
+        for (int group = 0; group < 16; ++group) {
+            q6[192 + group] = std::byte(group % 2 ? 0x80 : (bits + 11 * group) & 255);
+        }
+        std::array<float, 256> decoded;
+        ops::gguf::decode_blocks(QType::GGUF_Q6_K, q6, decoded);
+        for (int column = 0; column < 256; ++column) {
+            oracle::require(std::bit_cast<std::uint32_t>(decoded[column]) ==
+                                std::bit_cast<std::uint32_t>(
+                                    oracle::represented_weight(QType::GGUF_Q6_K, q6, column)),
+                            "Q6_K FP16 d sweep mismatch");
+        }
+    }
+    // IQ3_S: every grid index, scale nibble and sign bit with FP16 d = +-1.
+    std::array<std::byte, 110> iq3{};
+    for (unsigned bits : {0x3C00U, 0xBC00U}) {
+        oracle::store_word(iq3, 0, bits);
+        for (unsigned grid = 0; grid < 512; ++grid) {
+            for (unsigned local = 0; local < 16; ++local) {
+                std::fill(iq3.begin() + 2, iq3.begin() + 66, std::byte(grid & 255));
+                std::fill(iq3.begin() + 66, iq3.begin() + 74, std::byte(grid >> 8 ? 0xFF : 0));
+                std::fill(iq3.begin() + 74, iq3.begin() + 106, std::byte((grid + local) & 255));
+                std::fill(iq3.begin() + 106, iq3.end(), std::byte(local * 17));
+                std::array<float, 256> decoded;
+                ops::gguf::decode_blocks(QType::GGUF_IQ3_S, iq3, decoded);
+                for (int column = 0; column < 256; ++column) {
+                    const unsigned magnitude = (iq3s_grid[grid] >> (8 * (column % 4))) & 255;
+                    const bool negative = (((grid + local) & 255) >> (column % 8)) & 1;
+                    const double value = oracle::half_value(bits) * (2 * local + 1) * magnitude;
+                    const float expected = float(negative ? -value : value);
+                    oracle::require(
+                        oracle::represented_weight(QType::GGUF_IQ3_S, iq3, column) == expected &&
+                            std::bit_cast<std::uint32_t>(decoded[column]) ==
+                                std::bit_cast<std::uint32_t>(expected),
+                        "IQ3_S grid/high-bit/sign/scale mismatch");
+                }
+            }
         }
     }
     constexpr std::array<int, 16> fp4 = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};

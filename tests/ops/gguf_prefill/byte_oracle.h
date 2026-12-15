@@ -66,6 +66,30 @@ inline float decode(infernix::QType format, const std::byte* source, int index) 
         const float product = scaled * (low + 16 * high);
         return product - shifted;
     }
+    if (format == QType::GGUF_Q6_K) {
+        // ggml-quants.c dequantize_row_q6_K: ql[128], qh[64], int8 scales[16], FP16 d at 208.
+        const int half_block = index / 128;
+        const int quarter    = (index % 128) / 32;
+        const int position   = index % 32;
+        const auto low  = byte(source, 64 * half_block + position + 32 * (quarter % 2));
+        const auto high = byte(source, 128 + 32 * half_block + position);
+        const int code  = int(((quarter < 2 ? low : low >> 4) & 15) |
+                             (((high >> (2 * quarter)) & 3) << 4)) - 32;
+        const auto packed_scale = byte(source, 192 + 8 * half_block + position / 16 + 2 * quarter);
+        const int scale         = packed_scale < 128 ? int(packed_scale) : int(packed_scale) - 256;
+        const float scaled      = half(word(source, 208)) * scale;
+        return scaled * code;
+    }
+    if (format == QType::GGUF_IQ3_S) {
+        // ggml-quants.c dequantize_row_iq3_s: d, qs[64], qh[8], signs[32], scales[4].
+        const int high_bit   = (byte(source, 66 + group) >> (2 * octet + within / 4)) & 1;
+        const int grid_index = byte(source, 2 + 8 * group + 2 * octet + within / 4) | (high_bit << 8);
+        const int magnitude  = (iq3s_grid[grid_index] >> (8 * (within % 4))) & 255;
+        const int local      = (byte(source, 106 + group / 2) >> (4 * (group % 2))) & 15;
+        const float scale    = half(word(source, 0)) * (1 + 2 * local);
+        const auto signs     = byte(source, 74 + 4 * group + octet);
+        return (scale * magnitude) * ((signs >> within) & 1 ? -1.0F : 1.0F);
+    }
     if (format == QType::GGUF_IQ1_M) {
         unsigned scale_bits = 0;
         for (int part = 0; part < 4; ++part) {

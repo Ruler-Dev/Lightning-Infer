@@ -8,6 +8,8 @@
 #include "ops/op_tester.h"
 
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -15,7 +17,13 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
+
+// Shared immutable GGML codebooks only (iq3s_grid, kmask_iq2xs); MIT, third_party/ggml-quants.
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
+#include "../../../third_party/ggml-quants/src/ggml-common.h"
 
 using namespace infernix;
 using namespace infernix::test;
@@ -31,6 +39,213 @@ void rejects(Callback callback) {
     } catch (const std::invalid_argument&) { return; }
     throw std::runtime_error("invalid GGUF linear input was accepted");
 }
+
+namespace cpu_oracle {
+
+// Independent row decoders written from ggml-quants.c dequantize_row_q6_K and
+// dequantize_row_iq3_s (llama.cpp a25c9865): byte-indexed wire fields, float arithmetic in the
+// reference's operation order. They share no code with ops::gguf::decode_blocks.
+unsigned byte_at(const std::byte* block, int offset) {
+    return std::to_integer<unsigned>(block[offset]);
+}
+
+float fp16(unsigned bits) {
+    const unsigned exponent = (bits >> 10) & 31;
+    const unsigned fraction = bits & 1023;
+    float magnitude;
+    if (exponent == 31) {
+        magnitude = std::bit_cast<float>(0x7F800000U | (fraction << 13));
+    } else if (exponent == 0) {
+        magnitude = static_cast<float>(std::ldexp(double(fraction), -24));
+    } else {
+        magnitude = static_cast<float>(std::ldexp(1024.0 + fraction, int(exponent) - 25));
+    }
+    return bits & 0x8000 ? -magnitude : magnitude;
+}
+
+void row_q6_K(const std::byte* x, float* y) {
+    const float d    = fp16(byte_at(x, 208) | (byte_at(x, 209) << 8));
+    const auto* ql   = x;
+    const auto* qh   = x + 128;
+    const auto* sc   = x + 192;
+    const auto scale = [](const std::byte* field, int index) {
+        return static_cast<std::int8_t>(byte_at(field, index));
+    };
+    for (int n = 0; n < 256; n += 128) {
+        for (int l = 0; l < 32; ++l) {
+            const int is    = l / 16;
+            const auto q1   = static_cast<std::int8_t>(
+                ((byte_at(ql, l + 0) & 0xF) | (((byte_at(qh, l) >> 0) & 3) << 4)) - 32);
+            const auto q2   = static_cast<std::int8_t>(
+                ((byte_at(ql, l + 32) & 0xF) | (((byte_at(qh, l) >> 2) & 3) << 4)) - 32);
+            const auto q3   = static_cast<std::int8_t>(
+                ((byte_at(ql, l + 0) >> 4) | (((byte_at(qh, l) >> 4) & 3) << 4)) - 32);
+            const auto q4   = static_cast<std::int8_t>(
+                ((byte_at(ql, l + 32) >> 4) | (((byte_at(qh, l) >> 6) & 3) << 4)) - 32);
+            y[l + 0]  = d * scale(sc, is + 0) * q1;
+            y[l + 32] = d * scale(sc, is + 2) * q2;
+            y[l + 64] = d * scale(sc, is + 4) * q3;
+            y[l + 96] = d * scale(sc, is + 6) * q4;
+        }
+        y += 128;
+        ql += 64;
+        qh += 32;
+        sc += 8;
+    }
+}
+
+void row_iq3_s(const std::byte* x, float* y) {
+    const float d = fp16(byte_at(x, 0) | (byte_at(x, 1) << 8));
+    const auto* qs     = x + 2;
+    const auto* qh     = x + 66;
+    const auto* signs  = x + 74;
+    const auto* scales = x + 106;
+    for (int ib32 = 0; ib32 < 8; ib32 += 2) {
+        const float db1 = d * (1 + 2 * (byte_at(scales, ib32 / 2) & 0xf));
+        const float db2 = d * (1 + 2 * (byte_at(scales, ib32 / 2) >> 4));
+        for (int half = 0; half < 2; ++half) {
+            const float db = half ? db2 : db1;
+            for (int l = 0; l < 4; ++l) {
+                const auto* grid1 = reinterpret_cast<const std::uint8_t*>(
+                    iq3s_grid + (byte_at(qs, 2 * l + 0) | ((byte_at(qh, half) << (8 - 2 * l)) & 256)));
+                const auto* grid2 = reinterpret_cast<const std::uint8_t*>(
+                    iq3s_grid + (byte_at(qs, 2 * l + 1) | ((byte_at(qh, half) << (7 - 2 * l)) & 256)));
+                for (int j = 0; j < 4; ++j) {
+                    y[j + 0] = db * grid1[j] * (byte_at(signs, l) & kmask_iq2xs[j + 0] ? -1.f : 1.f);
+                    y[j + 4] = db * grid2[j] * (byte_at(signs, l) & kmask_iq2xs[j + 4] ? -1.f : 1.f);
+                }
+                y += 8;
+            }
+            qs += 8;
+            signs += 4;
+        }
+        qh += 2;
+    }
+}
+
+std::size_t compared_blocks = 0;
+
+// Decodes `blocks` (copied to an odd offset so the implementation sees unaligned input) with
+// ops::gguf::decode_blocks and requires bitwise equality with the oracle for every value.
+void compare(QType format, const std::vector<std::byte>& blocks) {
+    const auto shape = gguf_block_shape(format);
+    const auto count = blocks.size() / shape.bytes;
+    std::vector<std::byte> shifted(blocks.size() + 3, std::byte{0x5A});
+    std::copy(blocks.begin(), blocks.end(), shifted.begin() + 3);
+    std::vector<float> actual(count * shape.elements, std::bit_cast<float>(0x7FC0DEADU));
+    ops::gguf::decode_blocks(format, std::span(shifted).subspan(3, blocks.size()), actual);
+    std::array<float, 256> expected;
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto* block = blocks.data() + index * shape.bytes;
+        if (format == QType::GGUF_Q6_K) {
+            row_q6_K(block, expected.data());
+        } else {
+            row_iq3_s(block, expected.data());
+        }
+        for (std::size_t value = 0; value < shape.elements; ++value) {
+            const float got = actual[index * shape.elements + value];
+            const bool same = std::bit_cast<std::uint32_t>(got) ==
+                                  std::bit_cast<std::uint32_t>(expected[value]) ||
+                              (std::isnan(got) && std::isnan(expected[value]));
+            if (!same) {
+                std::cerr << artifact::format_name(format) << " block " << index << " value "
+                          << value << " actual " << got << " expected " << expected[value]
+                          << '\n';
+                throw std::runtime_error("GGUF CPU decode differs from ggml-quants.c oracle");
+            }
+        }
+    }
+    compared_blocks += count;
+}
+
+void store_half(std::vector<std::byte>& blocks, std::size_t offset, unsigned bits) {
+    blocks[offset]     = std::byte(bits & 255);
+    blocks[offset + 1] = std::byte(bits >> 8);
+}
+
+void q6_K_cases() {
+    constexpr int bytes = 210;
+    std::minstd_rand random(0x6B);
+    // Every int8 scale x every 6-bit code at every scale slot and value position.
+    std::vector<std::byte> blocks(256 * 64 * bytes);
+    for (int scale = 0; scale < 256; ++scale) {
+        for (int code = 0; code < 64; ++code) {
+            auto* block = blocks.data() + (scale * 64 + code) * bytes;
+            for (int value = 0; value < 128; ++value) {
+                const int low  = (code + value) & 15;
+                const int high = (code + 3 * value) & 15;
+                block[value]   = std::byte(low | (high << 4));
+            }
+            for (int value = 0; value < 64; ++value) {
+                block[128 + value] = std::byte(((code >> 4) | ((code + value) & 63) << 2) & 255);
+            }
+            for (int slot = 0; slot < 16; ++slot) { block[192 + slot] = std::byte((scale + 17 * slot) & 255); }
+            const unsigned d = (scale * 64 + code) % 3 == 0 ? 0x3C00U : 0x2E66U | ((code & 1) << 15);
+            block[208] = std::byte(d & 255);
+            block[209] = std::byte(d >> 8);
+        }
+    }
+    compare(QType::GGUF_Q6_K, blocks);
+    // Every FP16 d (zero, subnormal, normal, max, infinities, NaN) with random fields.
+    blocks.assign(65536 * std::size_t(bytes), std::byte{});
+    for (auto& value : blocks) { value = std::byte(random() & 255); }
+    for (unsigned bits = 0; bits < 65536; ++bits) { store_half(blocks, bits * bytes + 208, bits); }
+    compare(QType::GGUF_Q6_K, blocks);
+    // Extreme magnitudes: max FP16 d with scale -128 and codes -32 / 31.
+    blocks.assign(4 * bytes, std::byte{});
+    for (int index = 0; index < 4; ++index) {
+        auto* block = blocks.data() + index * bytes;
+        std::fill(block, block + 192, std::byte(index % 2 ? 0xFF : 0x00));
+        std::fill(block + 192, block + 208, std::byte(index / 2 ? 0x80 : 0x7F));
+        store_half(blocks, index * bytes + 208, index % 2 ? 0x7BFFU : 0xFBFFU);
+    }
+    compare(QType::GGUF_Q6_K, blocks);
+}
+
+void iq3_s_cases() {
+    constexpr int bytes = 110;
+    std::minstd_rand random(0x35);
+    // Every 9-bit grid index in both qh positions of every octet, every sign byte, every scale
+    // nibble in both halves of each scale byte, signed FP16 d.
+    std::vector<std::byte> blocks(512 * 2 * bytes);
+    for (int grid = 0; grid < 512; ++grid) {
+        for (int variant = 0; variant < 2; ++variant) {
+            const int index = grid * 2 + variant;
+            auto* block     = blocks.data() + index * bytes;
+            for (int group = 0; group < 8; ++group) {
+                unsigned high = 0;
+                for (int slot = 0; slot < 8; ++slot) {
+                    const int entry = (grid + 61 * slot + 167 * group + 7 * variant) & 511;
+                    block[2 + 8 * group + slot] = std::byte(entry & 255);
+                    high |= unsigned(entry >> 8) << slot;
+                }
+                block[66 + group] = std::byte(high);
+                for (int octet = 0; octet < 4; ++octet) {
+                    block[74 + 4 * group + octet] = std::byte((grid + 4 * group + octet + variant * 128) & 255);
+                }
+            }
+            for (int pair = 0; pair < 4; ++pair) {
+                block[106 + pair] = std::byte(((grid + 2 * pair) & 15) | (((grid / 16 + 2 * pair + 1) & 15) << 4));
+            }
+            const unsigned d = variant ? 0xBC00U | (grid & 1023) : 0x3555U;
+            store_half(blocks, index * bytes, d);
+        }
+    }
+    compare(QType::GGUF_IQ3_S, blocks);
+    blocks.assign(65536 * std::size_t(bytes), std::byte{});
+    for (auto& value : blocks) { value = std::byte(random() & 255); }
+    for (unsigned bits = 0; bits < 65536; ++bits) { store_half(blocks, bits * bytes, bits); }
+    compare(QType::GGUF_IQ3_S, blocks);
+}
+
+void run() {
+    q6_K_cases();
+    iq3_s_cases();
+    std::cout << "GGUF Q6_K/IQ3_S CPU decode vs independent ggml-quants.c oracle: PASS, blocks="
+              << compared_blocks << '\n';
+}
+
+} // namespace cpu_oracle
 
 std::vector<std::byte> make_blocks(QType format, int rows, int columns) {
     const auto block = gguf_block_shape(format);
@@ -48,6 +263,8 @@ std::vector<std::byte> make_blocks(QType format, int rows, int columns) {
                 high       = (high & std::byte{15}) |
                              static_cast<std::byte>(((scale >> (4 * word)) & 15) << 4);
             }
+        } else if (format == QType::GGUF_Q6_K) {
+            std::memcpy(encoded.data() + offset + 208, &scale, 2);
         } else {
             std::memcpy(encoded.data() + offset, &scale, 2);
             if (format == QType::GGUF_Q5_K) {
@@ -262,6 +479,11 @@ void decode_file(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--cpu-oracle") {
+            cpu_oracle::run();
+            return 0;
+        }
+        if (argc == 1) { cpu_oracle::run(); }
         if (cuda_unavailable()) { return 77; }
         const auto* selected = std::getenv("INFERNIX_TEST_CUDA_DEVICE");
         cuda_check(cudaSetDevice(selected ? std::stoi(selected) : 0), "select CUDA device");
@@ -272,7 +494,7 @@ int main(int argc, char** argv) {
         constexpr std::array formats = {
             QType::GGUF_Q8_0,    QType::GGUF_Q5_K,  QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS,
             QType::GGUF_IQ3_XXS, QType::GGUF_IQ1_S, QType::GGUF_IQ4_NL,  QType::GGUF_IQ2_S,
-            QType::GGUF_IQ1_M,   QType::GGUF_MXFP4};
+            QType::GGUF_IQ1_M,   QType::GGUF_MXFP4, QType::GGUF_Q6_K,   QType::GGUF_IQ3_S};
         for (const auto format : formats) {
             run_projection(format, 37, 256, 1, false);
             run_projection(format, 65, 768, 9, true);

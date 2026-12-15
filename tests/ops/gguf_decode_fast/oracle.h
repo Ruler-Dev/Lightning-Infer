@@ -22,7 +22,7 @@ namespace infernix::test::gguf_fast {
 inline constexpr std::array formats = {
     QType::GGUF_IQ1_M, QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS,
     QType::GGUF_IQ2_S, QType::GGUF_IQ3_XXS, QType::GGUF_MXFP4, QType::GGUF_Q5_K,
-    QType::GGUF_Q8_0};
+    QType::GGUF_Q8_0, QType::GGUF_Q6_K, QType::GGUF_IQ3_S};
 
 inline void require(bool condition, const char* message) {
     if (!condition) { throw std::runtime_error(message); }
@@ -107,6 +107,34 @@ inline float represented_weight(QType format, std::span<const std::byte> block, 
         const unsigned high = (byte(block, 16 + column % 32) >> subgroup) & 1;
         return static_cast<float>(half_value(word(block, 0)) * scale * (low + 16 * high) -
                                   half_value(word(block, 2)) * minimum);
+    }
+    if (format == QType::GGUF_Q6_K) {
+        // ggml-quants.c dequantize_row_q6_K: y[l + 32 * quarter] of each 128-value half uses
+        // ql[l] (quarters 0, 2) or ql[l + 32] (1, 3), low then high nibble, qh[l] bits 2*quarter,
+        // and the int8 scale sc[l / 16 + 2 * quarter]; ql at 0, qh at 128, sc at 192, d at 208.
+        const int half_block = column / 128;
+        const int quarter = (column % 128) / 32;
+        const int position = column % 32;
+        const unsigned packed_low = byte(block, 64 * half_block + position + (quarter % 2 ? 32 : 0));
+        const unsigned packed_high = byte(block, 128 + 32 * half_block + position);
+        const unsigned low = quarter >= 2 ? packed_low >> 4 : packed_low & 15;
+        const int code = int(low + 16 * ((packed_high >> (2 * quarter)) & 3)) - 32;
+        const unsigned packed_scale = byte(block, 192 + 8 * half_block + position / 16 + 2 * quarter);
+        const int scale = packed_scale < 128 ? int(packed_scale) : int(packed_scale) - 256;
+        // d * scale is exact in FP32, so one rounding of the exact product is the reference value.
+        return static_cast<float>(half_value(word(block, 208)) * scale * code);
+    }
+    if (format == QType::GGUF_IQ3_S) {
+        // ggml-quants.c dequantize_row_iq3_s: d, qs[64] at 2, qh[8] at 66, signs[32] at 74,
+        // scales[4] at 106; qh bit 2*octet (+1 for the second grid entry) is the 9th index bit.
+        const unsigned second = component / 4;
+        const unsigned index = byte(block, 2 + 8 * subgroup + 2 * octet + second) +
+                               256 * ((byte(block, 66 + subgroup) >> (2 * octet + second)) & 1);
+        const unsigned magnitude = (iq3s_grid[index] >> (8 * (component % 4))) & 255;
+        const unsigned local = (byte(block, 106 + subgroup / 2) >> (4 * (subgroup % 2))) & 15;
+        const double decoded = half_value(word(block, 0)) * (1 + 2 * double(local)) * magnitude;
+        const unsigned signs = byte(block, 74 + 4 * subgroup + octet);
+        return static_cast<float>(signs & (1U << component) ? -decoded : decoded);
     }
     if (format == QType::GGUF_MXFP4) {
         constexpr std::array<int, 16> codes = {

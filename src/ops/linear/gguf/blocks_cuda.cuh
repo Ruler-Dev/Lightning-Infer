@@ -3,6 +3,7 @@
  * a25c9865fe03c954c93fd755b5d79ae86ba99750), MIT licensed.
  * Infernix adaptation: FP32 outputs, explicit wire-word half conversion,
  * scalar CUDA lane entry and GGML CPU-compatible MXFP4 exponent arithmetic.
+ * Q6_K (64 lanes) and IQ3_S (32 lanes) keep the reference operation order.
  * Original license: third_party/ggml-quants/LICENSE.
  */
 #pragma once
@@ -74,6 +75,36 @@ dequantize_q5_K(const void* source, const int64_t block, float* destination, con
         static_cast<float>(d2 * ((low_codes[0] >> 4) + (high_codes[0] & high_mask ? 16 : 0)) - m2);
     output[33] =
         static_cast<float>(d2 * ((low_codes[1] >> 4) + (high_codes[1] & high_mask ? 16 : 0)) - m2);
+}
+
+__device__ __forceinline__ static inline void
+dequantize_q6_K(const void* source, const int64_t block, float* destination, const int thread) {
+    const block_q6_K* blocks = (const block_q6_K*)source;
+
+    const int64_t half_block  = thread / 32;
+    const int64_t lane        = thread - 32 * half_block;
+    const int64_t scale_index = 8 * half_block + lane / 16;
+
+    float* output = destination + 128 * half_block + lane;
+
+    const float scale = decode_half(blocks[block].d);
+
+    const uint8_t* low_codes  = blocks[block].ql + 64 * half_block + lane;
+    const uint8_t high_codes  = blocks[block].qh[32 * half_block + lane];
+    const int8_t* group_scale = blocks[block].scales + scale_index;
+
+    output[0]  = static_cast<float>(scale * group_scale[0] *
+                                   ((int8_t)((low_codes[0] & 0xF) | (((high_codes >> 0) & 3) << 4)) -
+                                    32));
+    output[32] = static_cast<float>(scale * group_scale[2] *
+                                    ((int8_t)((low_codes[32] & 0xF) | (((high_codes >> 2) & 3) << 4)) -
+                                     32));
+    output[64] = static_cast<float>(scale * group_scale[4] *
+                                    ((int8_t)((low_codes[0] >> 4) | (((high_codes >> 4) & 3) << 4)) -
+                                     32));
+    output[96] = static_cast<float>(scale * group_scale[6] *
+                                    ((int8_t)((low_codes[32] >> 4) | (((high_codes >> 6) & 3) << 4)) -
+                                     32));
 }
 
 __device__ __forceinline__ static inline void dequantize_iq2_xxs(const void* source,
@@ -160,6 +191,34 @@ __device__ __forceinline__ static inline void dequantize_iq3_xxs(const void* sou
     const uint32_t aux32        = gas[0] | (gas[1] << 16);
     const float scale   = decode_half(blocks[block_index].d) * (0.5f + (aux32 >> 28)) * 0.5f;
     const uint8_t signs = ksigns_iq2xs[(aux32 >> 7 * lane) & 127];
+    for (int value = 0; value < 4; ++value) {
+        output[value + 0] = static_cast<float>(scale * grid1[value] *
+                                               (signs & kmask_iq2xs[value + 0] ? -1.f : 1.f));
+        output[value + 4] = static_cast<float>(scale * grid2[value] *
+                                               (signs & kmask_iq2xs[value + 4] ? -1.f : 1.f));
+    }
+}
+
+__device__ __forceinline__ static inline void dequantize_iq3_s(const void* source,
+                                                               const int64_t block_index,
+                                                               float* destination,
+                                                               const int thread) {
+
+    const block_iq3_s* blocks = (const block_iq3_s*)source;
+
+    const int64_t lane          = thread / 8;
+    const int64_t block         = thread % 8;
+    float* output               = destination + 32 * block + 8 * lane;
+    const uint8_t* packed_codes = blocks[block_index].qs + 8 * block;
+    const uint8_t* grid1 =
+        (const uint8_t*)(iq3s_grid + (packed_codes[2 * lane + 0] |
+                                      ((blocks[block_index].qh[block] << (8 - 2 * lane)) & 256)));
+    const uint8_t* grid2 =
+        (const uint8_t*)(iq3s_grid + (packed_codes[2 * lane + 1] |
+                                      ((blocks[block_index].qh[block] << (7 - 2 * lane)) & 256)));
+    const float scale   = decode_half(blocks[block_index].d) *
+                          (1 + 2 * ((blocks[block_index].scales[block / 2] >> 4 * (block % 2)) & 0xf));
+    const uint8_t signs = blocks[block_index].signs[4 * block + lane];
     for (int value = 0; value < 4; ++value) {
         output[value + 0] = static_cast<float>(scale * grid1[value] *
                                                (signs & kmask_iq2xs[value + 0] ? -1.f : 1.f));
@@ -255,6 +314,9 @@ __device__ __forceinline__ void decode_lane(QType format, const void* source, fl
     case QType::GGUF_Q5_K:
         if (lane < 64) { dequantize_q5_K(source, 0, destination, lane); }
         break;
+    case QType::GGUF_Q6_K:
+        if (lane < 64) { dequantize_q6_K(source, 0, destination, lane); }
+        break;
     case QType::GGUF_IQ2_XXS:
         if (lane < 32) { dequantize_iq2_xxs(source, 0, destination, lane); }
         break;
@@ -266,6 +328,9 @@ __device__ __forceinline__ void decode_lane(QType format, const void* source, fl
         break;
     case QType::GGUF_IQ3_XXS:
         if (lane < 32) { dequantize_iq3_xxs(source, 0, destination, lane); }
+        break;
+    case QType::GGUF_IQ3_S:
+        if (lane < 32) { dequantize_iq3_s(source, 0, destination, lane); }
         break;
     case QType::GGUF_IQ1_S:
         if (lane < 32) { dequantize_iq1_s(source, 0, destination, lane); }

@@ -64,6 +64,30 @@ __device__ __forceinline__ float decode_value(const unsigned char* source, int c
         const float scaled = __fmul_rn(half_value(wire_word(source)), float(scale));
         const float bias = __fmul_rn(half_value(wire_word(source + 2)), float(minimum));
         return __fsub_rn(__fmul_rn(scaled, float(code)), bias);
+    } else if constexpr (Format == QType::GGUF_Q6_K) {
+        // dequantize_q6_K: (d * int8 scale) * (6-bit code - 32); ql at 0, qh at 128,
+        // scales at 192, d at 208.
+        const int half_block = column / 128;
+        const int quarter = (column % 128) / 32;
+        const int position = column % 32;
+        const unsigned low = source[64 * half_block + position + 32 * (quarter % 2)];
+        const unsigned high = source[128 + 32 * half_block + position];
+        const int code = int(((quarter < 2 ? low : low >> 4) & 15U) |
+                             (((high >> (2 * quarter)) & 3U) << 4)) - 32;
+        const int scale = static_cast<std::int8_t>(
+            source[192 + 8 * half_block + position / 16 + 2 * quarter]);
+        const float scaled = __fmul_rn(half_value(wire_word(source + 208)), float(scale));
+        return __fmul_rn(scaled, float(code));
+    } else if constexpr (Format == QType::GGUF_IQ3_S) {
+        // dequantize_iq3_s: ((d * (1 + 2 * nibble)) * grid) * sign; qs at 2, qh at 66,
+        // signs at 74, scales at 106.
+        const unsigned high = (source[66 + group] >> (2 * octet + component / 4)) & 1U;
+        const unsigned index = source[2 + 8 * group + 2 * octet + component / 4] | (high << 8);
+        const unsigned magnitude = (iq3s_grid[index] >> (8 * (component % 4))) & 255U;
+        const unsigned local = (source[106 + group / 2] >> (4 * (group % 2))) & 15U;
+        const float scale = __fmul_rn(half_value(wire_word(source)), float(int(1 + 2 * local)));
+        const float value = __fmul_rn(scale, float(magnitude));
+        return __fmul_rn(value, (source[74 + 4 * group + octet] >> component) & 1U ? -1.0F : 1.0F);
     } else if constexpr (Format == QType::GGUF_MXFP4) {
         const unsigned exponent = source[0];
         const unsigned bits = exponent < 2 ? 0x00200000U << exponent : (exponent - 1) << 23;
@@ -318,6 +342,8 @@ bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight, Tensor&
     case QType::GGUF_IQ2_S:
     case QType::GGUF_IQ3_XXS:
     case QType::GGUF_Q5_K:
+    case QType::GGUF_Q6_K:
+    case QType::GGUF_IQ3_S:
     case QType::GGUF_MXFP4: break;
     default: return false;
     }
@@ -376,6 +402,8 @@ bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight, Tensor&
     case QType::GGUF_IQ2_S: launch.template operator()<QType::GGUF_IQ2_S>(); break;
     case QType::GGUF_IQ3_XXS: launch.template operator()<QType::GGUF_IQ3_XXS>(); break;
     case QType::GGUF_Q5_K: launch.template operator()<QType::GGUF_Q5_K>(); break;
+    case QType::GGUF_Q6_K: launch.template operator()<QType::GGUF_Q6_K>(); break;
+    case QType::GGUF_IQ3_S: launch.template operator()<QType::GGUF_IQ3_S>(); break;
     case QType::GGUF_MXFP4: launch.template operator()<QType::GGUF_MXFP4>(); break;
     default: break;
     }
