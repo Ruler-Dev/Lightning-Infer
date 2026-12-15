@@ -475,6 +475,29 @@ struct SegmentExecution {
     bool engram_stage_pending = false, engram_staged = false;
     // Decode-shaped verification (verify_lean): the column whose staged rows engram() reads.
     std::uint32_t engram_column = 0;
+    // Direct Engram reads (ProgramToggles::engram_direct). Decode: engram_direct_start (step start,
+    // right after the token's hashes are known) starts the reads of every Engram layer of the
+    // segment into its own pinned block; engram() waits for one layer's rows right before that
+    // layer's Engram op and uploads that slot (engram_direct_event after each upload).
+    struct EngramDirectStage {
+        EngramStagingLayout layout;
+        bool laid_out = false, active = false, upload_pending = false;
+        std::vector<EngramRows::Gather> gathers; // per slot of `layout`
+        std::vector<std::uint8_t> uploaded;      // per slot, this token
+        std::unique_ptr<PinnedHostBuffer> host;
+        DeviceBuffer device;
+    } engram_direct;
+    cudaEvent_t engram_direct_event = nullptr;
+    // Prefill (direct): every column's rows of each Engram layer of the segment, read in one
+    // batch per layer when the prompt pass starts; engram() takes a column's rows from here when
+    // the column's hashes match.
+    struct EngramPromptRows {
+        std::uint32_t begin = 0, count = 0;
+        std::vector<std::uint32_t> layers;
+        std::vector<std::vector<std::uint64_t>> rows;  // per layer: count x columns
+        std::vector<std::vector<std::byte>> bytes;     // per layer: count x columns rows
+        std::vector<EngramRows::Gather> gathers;       // per layer
+    } engram_prompt;
     std::unique_ptr<PinnedHostBuffer> logits_host;
     cudaEvent_t logits_event = nullptr;
     // ---- sync-lean decode (ProgramToggles::sync_lean) and the sync profile ---------------------
@@ -495,6 +518,11 @@ struct SegmentExecution {
         std::array<std::uint64_t, sync_site_count> calls{}, blocked{};
         std::array<double, sync_site_count> seconds{};
         double engram_read_seconds = 0, attention_enqueue_seconds = 0, ffn_seconds = 0;
+        // Engram rows of the step: host seconds blocked waiting for direct reads, and the
+        // workspace counters when the step started (rows / hits / pages of the step).
+        double engram_wait_seconds = 0;
+        EngramRows::Workspace::Counters engram_before;
+        bool engram_started = false; // engram_before was taken (decode steps)
         // Event-timed device spans (event profile only) of the kernels outside the existing
         // attention / shared / routed scopes: Engram + HC coefficients (pre), norm + router +
         // top-k + readbacks + lookahead router (route), the lane gate (device waiting for the
@@ -731,7 +759,8 @@ struct SegmentExecution {
         device.bind_to_current_thread_noexcept();
         cudaStreamSynchronize(device.stream);
         for (auto* event : {route_event, cpu_out_event, finite_event, lookahead_event,
-                            engram_stage_event, logits_event, verify_route_event,
+                            engram_stage_event, engram_direct_event, logits_event,
+                            verify_route_event,
                             verify_out_event, verify_logits_event}) {
             if (event) { (void)cudaEventDestroy(event); }
         }
@@ -1308,7 +1337,11 @@ struct SegmentExecution {
         dspark_count = 0;
     }
 
-    bool fast_layer() const noexcept { return options.toggles.fast_layer; }
+    // ProgramToggles::fast_layer restricted to the fusions of fast_layer_mask (FastLayerBit).
+    bool fast_layer(FastLayerBit bit) const noexcept {
+        return options.toggles.fast_layer &&
+               (options.toggles.fast_layer_mask & static_cast<std::uint32_t>(bit)) != 0;
+    }
 
     void* fast_scratch(DeviceBuffer& buffer, std::size_t bytes) {
         if (buffer.bytes < bytes) {
@@ -1321,7 +1354,7 @@ struct SegmentExecution {
     void project(const Tensor& input, const std::string& name, Tensor& out) {
         const auto& weight = model.weight(name);
         // Fast layer: native FP32 weights (HC, router, indexer) at T=1, bitwise the direct kernel.
-        if (fast_layer() && weight.qtype == QType::FP32 &&
+        if (fast_layer(FastLayerBit::projection_f32) && weight.qtype == QType::FP32 &&
             fast::projection_f32(input, weight, out, stream())) {
             return;
         }
@@ -1407,7 +1440,7 @@ struct SegmentExecution {
                                                    const Tensor* norm_mix,
                                                    const std::string& norm, Tensor& out,
                                                    Tensor& wide) {
-        if (!fast_layer() || residual.ne[1] != 1) { return std::nullopt; }
+        if (!fast_layer(FastLayerBit::hc_pre) || residual.ne[1] != 1) { return std::nullopt; }
         Coefficients result{alloc(DType::FP32, c.hc_mult), alloc(DType::FP32, c.hc_mult),
                             alloc(DType::FP32, c.hc_mult * c.hc_mult)};
         auto mixes        = alloc(DType::FP32, c.hc_mixes());
@@ -1444,7 +1477,7 @@ struct SegmentExecution {
     // rotary kernel itself (rotary_tail rounds FP32 input to BF16 first: the same bits).
     void cast_rotate(const Tensor& raw, Tensor& out, const Tensor& positions, const Tensor& freq,
                      int heads) {
-        if (fast_layer()) {
+        if (fast_layer(FastLayerBit::rope_fp32)) {
             const Tensor shaped_in(raw.data, raw.dtype, {raw.ne[0] / heads, heads, 1});
             Tensor shaped_out(out.data, out.dtype, {out.ne[0] / heads, heads, 1});
             ops::rotary_tail(shaped_in, positions, freq, c.rope_dim, false, shaped_out, stream());
@@ -1462,7 +1495,132 @@ struct SegmentExecution {
     // same EngramRows::read calls engram() makes, from the same hashes) into pinned memory and
     // enqueues one upload. The pinned block is rewritten only after the previous upload completed.
     void stage_engram() {
+        if (engram_direct.active) { return; } // rows already requested (engram_direct_start)
         stage_engram_columns(std::span<const std::vector<std::uint64_t>>(&hashes, 1));
+    }
+
+    // Direct Engram reads on or off as the toggle says (switchable between steps).
+    // Only segments that own an Engram layer open readers.
+    void engram_direct_mode() {
+        const bool owns = std::any_of(c.engram.layers.begin(), c.engram.layers.end(),
+                                      [&](std::uint32_t layer) {
+                                          return layer >= ownership.begin && layer < ownership.end;
+                                      });
+        const bool want = options.toggles.engram_direct && owns;
+        if (engram_rows.direct() != want) {
+            engram_rows.set_direct(want, options.engram_queue_depth);
+        }
+    }
+
+    void engram_direct_reset() noexcept {
+        for (auto& gather : engram_direct.gathers) { engram_rows.discard(gather); }
+        engram_direct.active = false;
+    }
+
+    // Decode step start (the token's hashes are known): requests the rows of every Engram layer of
+    // the segment at once; engram() collects each layer's rows right before its Engram op.
+    void engram_direct_start() {
+        engram_direct_reset();
+        sync_profile.engram_before  = engram_workspace.counters();
+        sync_profile.engram_started = true;
+        engram_direct_mode();
+        if (!engram_rows.direct()) { return; }
+        for (auto& gather : engram_prompt.gathers) { engram_rows.discard(gather); }
+        engram_prompt = {};
+        auto& stage = engram_direct;
+        if (!stage.laid_out) {
+            stage.layout   = engram_staging_layout(c.engram.layers, ownership.begin, ownership.end,
+                                                   engram_host.size());
+            stage.laid_out = true;
+            if (!stage.layout.layers.empty()) {
+                device.bind_to_current_thread();
+                stage.host   = std::make_unique<PinnedHostBuffer>(stage.layout.total_bytes);
+                stage.device = DeviceBuffer(stage.layout.total_bytes);
+                engram_direct_event = make_event();
+                stage.gathers.resize(stage.layout.layers.size());
+            }
+        }
+        if (stage.layout.layers.empty()) { return; }
+        if (stage.upload_pending) {
+            // The pinned block is rewritten only after the previous token's uploads completed.
+            const auto started = SyncClock::now();
+            note_sync(sync_engram, started, await_event(engram_direct_event));
+            stage.upload_pending = false;
+        }
+        const auto reading = SyncClock::now();
+        auto* host         = static_cast<std::byte*>(stage.host->data());
+        for (std::size_t slot = 0; slot < stage.layout.layers.size(); ++slot) {
+            const auto layer = stage.layout.layers[slot];
+            const auto index = c.engram.index(layer);
+            const auto rows  = std::span<const std::uint64_t>(hashes).subspan(
+                std::size_t(index) * c.engram.columns(), c.engram.columns());
+            stage.gathers[slot] = engram_rows.begin(
+                layer, rows, {host + stage.layout.offset(layer), stage.layout.slot_bytes},
+                engram_workspace);
+        }
+        stage.uploaded.assign(stage.layout.layers.size(), 0);
+        stage.active = true;
+        sync_profile.engram_read_seconds +=
+            std::chrono::duration<double>(SyncClock::now() - reading).count();
+    }
+
+    // Prompt pass start (direct): one gather per Engram layer of the segment with every column's
+    // rows (pages deduplicated, sorted and coalesced by the reader), before any layer runs.
+    void engram_prompt_start(std::uint32_t begin, std::uint32_t count,
+                             const std::vector<std::vector<std::uint64_t>>& hashes_of) {
+        for (auto& gather : engram_prompt.gathers) { engram_rows.discard(gather); }
+        engram_prompt = {};
+        engram_direct_mode();
+        if (!engram_rows.direct() || count == 0) { return; }
+        const auto columns = std::size_t(c.engram.columns());
+        engram_prompt.begin = begin;
+        engram_prompt.count = count;
+        for (const auto layer : c.engram.layers) {
+            if (layer < ownership.begin || layer >= ownership.end) { continue; }
+            const auto index = std::size_t(c.engram.index(layer));
+            std::vector<std::uint64_t> rows;
+            rows.reserve(count * columns);
+            for (std::uint32_t column = 0; column < count; ++column) {
+                const auto& column_rows = hashes_of.at(column);
+                rows.insert(rows.end(), column_rows.begin() + index * columns,
+                            column_rows.begin() + (index + 1) * columns);
+            }
+            engram_prompt.layers.push_back(layer);
+            engram_prompt.bytes.emplace_back(rows.size() * engram_rows.row_bytes());
+            engram_prompt.rows.push_back(std::move(rows));
+        }
+        // Spans into `bytes` stay valid: the vectors are not resized after this point.
+        for (std::size_t slot = 0; slot < engram_prompt.layers.size(); ++slot) {
+            engram_prompt.gathers.push_back(engram_rows.begin(
+                engram_prompt.layers[slot], engram_prompt.rows[slot], engram_prompt.bytes[slot],
+                engram_workspace));
+        }
+    }
+
+    // The current column's rows of `layer` from the prompt gather into engram_host, when it
+    // holds them (same position, same hashes).
+    bool engram_prompt_rows(std::uint32_t layer, std::span<const std::uint64_t> rows) {
+        const auto found =
+            std::find(engram_prompt.layers.begin(), engram_prompt.layers.end(), layer);
+        if (found == engram_prompt.layers.end() || next < engram_prompt.begin ||
+            next - engram_prompt.begin >= engram_prompt.count) {
+            return false;
+        }
+        const auto slot   = std::size_t(found - engram_prompt.layers.begin());
+        const auto column = std::size_t(next - engram_prompt.begin);
+        const auto stored = std::span<const std::uint64_t>(engram_prompt.rows[slot])
+                                .subspan(column * rows.size(), rows.size());
+        if (!std::equal(stored.begin(), stored.end(), rows.begin(), rows.end())) { return false; }
+        if (engram_prompt.gathers[slot].active) {
+            const auto started = SyncClock::now();
+            engram_rows.finish(engram_prompt.gathers[slot], engram_workspace);
+            sync_profile.engram_wait_seconds +=
+                std::chrono::duration<double>(SyncClock::now() - started).count();
+        }
+        std::memcpy(engram_host.data(),
+                    engram_prompt.bytes[slot].data() + column * engram_host.size(),
+                    engram_host.size());
+        return true;
     }
 
     // The same staging for the consecutive columns of a decode-shaped verification pass
@@ -1518,6 +1676,36 @@ struct SegmentExecution {
     void engram(std::uint32_t layer, Tensor& residual, const std::string& prefix) {
         const auto index = c.engram.index(layer);
         if (index < 0) { return; }
+        if (engram_direct.active && engram_column == 0 && engram_direct.layout.slot(layer) >= 0) {
+            // Direct decode: this layer's rows were requested at step start; wait for them now.
+            auto& stage       = engram_direct;
+            const auto slot   = std::size_t(stage.layout.slot(layer));
+            const auto offset = stage.layout.offset(layer);
+            if (!stage.uploaded[slot]) {
+                const auto waiting = SyncClock::now();
+                engram_rows.finish(stage.gathers[slot], engram_workspace);
+                sync_profile.engram_wait_seconds +=
+                    std::chrono::duration<double>(SyncClock::now() - waiting).count();
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(stage.device.p) + offset,
+                                           static_cast<std::byte*>(stage.host->data()) + offset,
+                                           stage.layout.slot_bytes, cudaMemcpyHostToDevice,
+                                           stream()));
+                CUDA_CHECK(cudaEventRecord(engram_direct_event, stream()));
+                stage.upload_pending = true;
+                stage.uploaded[slot] = 1;
+            }
+            const StoredMatrix staged{0, 0, stage.layout.slot_bytes, engram_rows.format(),
+                                      {c.engram.columns(), c.engram.head_dim}};
+            const auto packed =
+                record_weight(staged, static_cast<std::byte*>(stage.device.p) + offset);
+            auto row_vectors = alloc(DType::BF16, c.engram.columns() * c.engram.head_dim);
+            auto keys_values = alloc(DType::FP32, (c.hc_mult + 1) * c.hidden_size);
+            const EngramBlock block(model.weight(prefix + "projection"), vector(prefix + "gate"),
+                                    c.hc_mult, c.rms_norm_eps);
+            block.execute(packed, row_ids, residual, row_vectors, keys_values, stream(),
+                          engram_gemv_mode());
+            return;
+        }
         if (engram_staged && engram_stage_layout.slot(layer) >= 0) {
             // Lean decode: the rows of this token were uploaded by stage_engram().
             const StoredMatrix staged{0, 0, engram_stage_layout.slot_bytes, engram_rows.format(),
@@ -1536,7 +1724,10 @@ struct SegmentExecution {
         }
         const auto rows = std::span<const std::uint64_t>(hashes).subspan(
             std::size_t(index) * c.engram.columns(), c.engram.columns());
-        engram_rows.read(layer, rows, engram_host, engram_workspace);
+        if (!engram_prompt_rows(layer, rows)) {
+            engram_direct_mode();
+            engram_rows.read(layer, rows, engram_host, engram_workspace);
+        }
         device.synchronize();
         engram_device.copy_from_host(engram_host.data(), engram_host.size());
         const StoredMatrix stored{
@@ -1552,7 +1743,7 @@ struct SegmentExecution {
 
     // Fast layer: the Engram projection runs on GEMV v2 (bitwise projection_fp32 at T=1).
     int engram_gemv_mode() const noexcept {
-        return fast_layer() ? int(options.gemv_v2_mode ? options.gemv_v2_mode : 1) : 0;
+        return fast_layer(FastLayerBit::engram_gemv) ? int(options.gemv_v2_mode ? options.gemv_v2_mode : 1) : 0;
     }
 
     // ---- batched DSpark verification undo (Program::verify_columns / retain_verified) --------
@@ -1688,7 +1879,7 @@ struct SegmentExecution {
                                          vector(prefix + "compressor/norm"), ratio, c.rms_norm_eps);
         compressor.execute(input, position, sequence, ratio == 2 ? &tail_values : nullptr,
                            ratio == 2 ? &tail_logits : nullptr, values,
-                           ratio == 2 ? &logits : nullptr, latent, stream(), fast_layer());
+                           ratio == 2 ? &logits : nullptr, latent, stream(), fast_layer(FastLayerBit::projection_f32));
         if (ratio == 2) {
             ops::paired_ring_write(values, logits, position, sequence, source_row, tail_values,
                                    tail_logits, stream());
@@ -1779,7 +1970,7 @@ struct SegmentExecution {
         }
         auto query_a = alloc(DType::FP32, c.q_lora_rank), kv_raw = alloc(DType::FP32, c.head_dim);
         bool grouped = false;
-        if (fast_layer() && options.gemv_v2_mode && input.ne[1] == 1) {
+        if (fast_layer(FastLayerBit::grouped_qkv) && options.gemv_v2_mode && input.ne[1] == 1) {
             // query_a and kv share format and K: one GEMV v2 launch (bitwise each projection)
             attention_ops.measure("query_a_kv", stream(), [&] {
                 const auto& weight_a  = model.weight(attention + "query_a");
@@ -1802,7 +1993,7 @@ struct SegmentExecution {
         Tensor qr, kv;
         auto window = bank(layers[layer].window, c.head_dim, c.sliding_window);
         bool fused_kv = false;
-        if (fast_layer() && write_window && input.ne[1] == 1) {
+        if (fast_layer(FastLayerBit::qkv_norm) && write_window && input.ne[1] == 1) {
             // query_a/kv norms, kv rope + E4M3 round and the window write in one launch
             qr = alloc(DType::BF16, c.q_lora_rank);
             kv = alloc(DType::BF16, c.head_dim);
@@ -1964,7 +2155,7 @@ struct SegmentExecution {
                     shaped_output, stream(), false, false, false, true);
                 return;
             }
-            if (fast_layer() && options.attention_fp32) {
+            if (fast_layer(FastLayerBit::sparse_mqa) && options.attention_fp32) {
                 // FP32 partitioned kernel + output rope/round epilogue (bitwise identical)
                 const auto freq = frequencies_for(layer);
                 rotated         = fast::sparse_mqa_fp32(
@@ -2859,7 +3050,7 @@ struct SegmentExecution {
         }
         const float* columns[fast::kMaxCombineColumns]{};
         bool combined = false;
-        if (fast_layer() && top_k <= std::uint32_t(fast::kMaxCombineColumns)) {
+        if (fast_layer(FastLayerBit::combine) && top_k <= std::uint32_t(fast::kMaxCombineColumns)) {
             // the route-order accumulation and the HC post update in one launch (bitwise)
             for (std::uint32_t route = 0; route < top_k; ++route) {
                 const auto contribution =
@@ -3780,6 +3971,7 @@ struct SegmentExecution {
         device.bind_to_current_thread();
         arm_finite_check();
         PromptMoe moe(c, frame.count, local_moe);
+        engram_prompt_start(frame.begin, frame.count, frame.hashes); // direct Engram: all rows of the pass at queue depth
         std::unique_ptr<PromptAttention> attention_batch;
         if (options.attention_prefill_batch &&
             (phase == PromptExecutionPhase::Prefill || options.toggles.attention_batch_fp64) &&
@@ -3899,6 +4091,7 @@ struct SegmentExecution {
         device.bind_to_current_thread();
         workspace.reset();
         engram_staged = false; // staged rows belong to one token (stage_engram)
+        engram_direct_reset(); // so do the direct decode rows (engram_direct_start)
         scalar(token, id);
         scalar(position, static_cast<std::int32_t>(next));
         model.hasher().rows(history, {&id, 1}, hashes);
@@ -3945,7 +4138,7 @@ struct SegmentExecution {
             std::optional<Tensor> fused_input, fused_input32;
             gpu_scope(sync_profile.gpu_pre_seconds, [&] {
                 engram(layer, residual, prefix + "engram/");
-                if (fast_layer()) {
+                if (fast_layer(FastLayerBit::hc_pre)) {
                     auto input = alloc(DType::BF16, c.hidden_size),
                          wide  = alloc(DType::FP32, c.hidden_size);
                     pre_coefficients = fused_coefficients(
@@ -3978,7 +4171,7 @@ struct SegmentExecution {
             // with the FFN HC coefficients; ffn_pipelined then skips its normalize.
             std::optional<Tensor> ffn_input, ffn_input32;
             gpu_scope(sync_profile.gpu_pre_seconds, [&] {
-                if (fast_layer()) {
+                if (fast_layer(FastLayerBit::hc_pre)) {
                     auto input = alloc(DType::BF16, c.hidden_size),
                          wide  = alloc(DType::FP32, c.hidden_size);
                     post_coefficients = fused_coefficients(
@@ -5501,6 +5694,9 @@ struct Program::Impl {
         static_assert(std::size(names) == SegmentExecution::sync_site_count);
         for (std::size_t index = 0; index < segments.size(); ++index) {
             const auto& profile = segments[index]->sync_profile;
+            // Engram rows / hot hits / distinct 4 KiB pages of missed rows during the step.
+            const auto engram_now  = segments[index]->engram_workspace.counters();
+            const auto engram_then = profile.engram_started ? profile.engram_before : engram_now;
             std::string line;
             char item[160];
             double blocked_ms = 0;
@@ -5516,14 +5712,20 @@ struct Program::Impl {
                          "deepseek_sync_profile position=%u segment=%zu sites(calls/blocked/ms):%s "
                          "wait_ms=%.3f engram_read_ms=%.3f attention_enqueue_ms=%.3f ffn_ms=%.3f "
                          "layers=%llu cpu_layers=%llu gated_layers=%llu cpu_routes=%llu "
-                         "sync_lean=%d\n",
+                         "sync_lean=%d engram_wait_ms=%.3f engram_rows=%llu engram_hits=%llu "
+                         "engram_pages=%llu engram_direct=%d\n",
                          position, index, line.c_str(), blocked_ms,
                          profile.engram_read_seconds * 1e3, profile.attention_enqueue_seconds * 1e3,
                          profile.ffn_seconds * 1e3, static_cast<unsigned long long>(profile.layers),
                          static_cast<unsigned long long>(profile.cpu_layers),
                          static_cast<unsigned long long>(profile.gated_layers),
                          static_cast<unsigned long long>(profile.cpu_routes),
-                         options.toggles.sync_lean ? 1 : 0);
+                         options.toggles.sync_lean ? 1 : 0, profile.engram_wait_seconds * 1e3,
+                         static_cast<unsigned long long>(engram_now.rows - engram_then.rows),
+                         static_cast<unsigned long long>(engram_now.cache_hits -
+                                                         engram_then.cache_hits),
+                         static_cast<unsigned long long>(engram_now.blocks - engram_then.blocks),
+                         segments[index]->engram_rows.direct() ? 1 : 0);
             if (device_spans && index < device_spans->size() && event_profile_on()) {
                 const auto& spans = (*device_spans)[index];
                 const double busy = spans[1] + spans[2] + spans[3] + profile.gpu_pre_seconds +
@@ -5855,6 +6057,7 @@ struct Program::Impl {
                     segment.counters.observed_cpu_load = sample_system_cpu_load(segment.cpu_load_meter);
                 }
                 segment.begin_token(id);
+                segment.engram_direct_start(); // direct Engram reads start now (toggle)
                 if (index) {
                     auto& sender = *segments[index - 1];
                     auto& attributed =
@@ -6684,6 +6887,16 @@ std::vector<ProgramStats> Program::segment_stats() const {
         counters.engram_hits         = engram.cache_hits;
         counters.engram_misses       = engram.cache_misses;
         counters.engram_mapped_bytes = engram.bytes;
+        const auto direct                 = segment->engram_rows.direct_counters();
+        counters.engram_direct_rows       = engram.direct_rows;
+        counters.engram_direct_pages      = direct.pages;
+        counters.engram_direct_reads      = direct.reads;
+        counters.engram_direct_max_depth  = direct.max_in_flight;
+        counters.engram_direct_depth_sum  = direct.in_flight_sum;
+        counters.engram_direct_gathers    = engram.direct_gathers;
+        counters.engram_direct_blocked    = engram.direct_blocked;
+        counters.engram_direct_wait_seconds  = engram.direct_wait_seconds;
+        counters.engram_direct_batch_seconds = direct.batch_seconds;
         if (segment->residency) {
             counters.experts = segment->residency->stats();
         } else {
@@ -6768,6 +6981,16 @@ ProgramStats Program::stats() const {
         result.engram_hits += counters.engram_hits;
         result.engram_misses += counters.engram_misses;
         result.engram_mapped_bytes += counters.engram_mapped_bytes;
+        result.engram_direct_rows += counters.engram_direct_rows;
+        result.engram_direct_pages += counters.engram_direct_pages;
+        result.engram_direct_reads += counters.engram_direct_reads;
+        result.engram_direct_max_depth =
+            std::max(result.engram_direct_max_depth, counters.engram_direct_max_depth);
+        result.engram_direct_depth_sum += counters.engram_direct_depth_sum;
+        result.engram_direct_gathers += counters.engram_direct_gathers;
+        result.engram_direct_blocked += counters.engram_direct_blocked;
+        result.engram_direct_wait_seconds += counters.engram_direct_wait_seconds;
+        result.engram_direct_batch_seconds += counters.engram_direct_batch_seconds;
         result.attention_seconds += counters.attention_seconds;
         for (const auto& operation : counters.attention_ops) {
             auto found = std::find_if(result.attention_ops.begin(), result.attention_ops.end(),

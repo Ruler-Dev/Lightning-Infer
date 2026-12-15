@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/read_only_file.h"
+#include "models/deepseek_v41/engram_direct.h"
 #include "models/deepseek_v41/gguf_storage.h"
 
 #include <array>
@@ -26,6 +27,10 @@ public:
         struct Counters {
             std::uint64_t rows = 0, blocks = 0, bytes = 0;
             std::uint64_t cache_hits = 0, cache_misses = 0, evictions = 0;
+            // Direct reads (set_direct): misses read unbuffered, gathers, gathers that had to
+            // block in finish() and the seconds blocked there.
+            std::uint64_t direct_rows = 0, direct_gathers = 0, direct_blocked = 0;
+            double direct_wait_seconds = 0;
         };
 
         [[nodiscard]] const Counters& counters() const noexcept { return counters_; }
@@ -52,7 +57,20 @@ public:
         std::vector<HotRow> hot_rows_;
         std::shared_ptr<const std::byte> owner_;
         std::vector<std::uint64_t> offsets_;
+        std::vector<std::byte> direct_rows_;
         Counters counters_;
+    };
+
+    // A row read started by begin() in direct mode: hot-cache hits are already in `output`, the
+    // misses arrive with finish(). `output` must stay valid until finish() or discard().
+    struct Gather {
+        bool active          = false;
+        std::uint32_t layer  = 0;
+        std::size_t source   = 0;
+        std::uint64_t ticket = 0, blocks = 0;
+        std::vector<std::uint32_t> misses;     // indices into the request
+        std::vector<std::uint64_t> miss_rows;  // their table rows
+        std::span<std::byte> output;
     };
 
     EngramRows(const GgufStorage& storage, const EngramHash& config);
@@ -61,14 +79,34 @@ public:
     [[nodiscard]] std::size_t row_bytes() const noexcept { return row_bytes_; }
     [[nodiscard]] QType format() const noexcept { return format_; }
 
+    // Fills `output` with the stored rows (row_bytes() each, request order). Mapped reads, or
+    // unbuffered reads at queue depth when direct mode is on; the bytes are the same.
     void read(std::uint32_t layer, std::span<const std::uint64_t> rows, std::span<std::byte> output,
               Workspace& workspace) const;
+
+    // Direct mode (INFERNIX_DEEPSEEK_ENGRAM_DIRECT): misses of the hot cache are read with
+    // unbuffered reads of exactly their 4 KiB pages, `queue_depth` in flight, on an I/O thread
+    // per source file (created on first enable, kept when disabled again).
+    void set_direct(bool enabled, std::uint32_t queue_depth = EngramDirectReader::default_queue_depth);
+    [[nodiscard]] bool direct() const noexcept { return direct_; }
+    // Sum over the source files' readers (zero before the first enable).
+    [[nodiscard]] EngramDirectReader::Counters direct_counters() const;
+
+    // Direct mode only: starts reading the rows (hot-cache hits are copied at once) and returns
+    // without waiting; finish() waits for the misses and fills them in. The same rows, bytes and
+    // hot-cache contents as read(). discard() drops an unfinished gather.
+    [[nodiscard]] Gather begin(std::uint32_t layer, std::span<const std::uint64_t> rows,
+                               std::span<std::byte> output, Workspace& workspace) const;
+    void finish(Gather& gather, Workspace& workspace) const;
+    void discard(Gather& gather) const noexcept;
 
 private:
     struct Source {
         std::size_t external_file;
         ReadOnlyFile file;
         std::uint64_t bytes;
+        std::filesystem::path path;
+        std::unique_ptr<EngramDirectReader> direct;
     };
 
     struct Table {
@@ -77,10 +115,24 @@ private:
         std::uint64_t offset, rows;
     };
 
+    const Table& table_of(std::uint32_t layer, std::span<const std::uint64_t> rows,
+                          std::size_t output_bytes, const Workspace& workspace,
+                          bool bounded) const;
+    // Hot-cache set of (layer, row): returns the matching entry (hit) or the replacement victim,
+    // nullptr when the cache is empty.
+    static Workspace::HotRow* lookup_hot(Workspace& workspace, std::uint32_t layer,
+                                         std::uint64_t row, std::span<Workspace::HotRow>& set,
+                                         bool& hit);
+    static void touch_hot(std::span<Workspace::HotRow> set, Workspace::HotRow* selected,
+                          std::uint32_t layer, std::uint64_t row);
+    static void insert_hot(Workspace& workspace, std::uint32_t layer, std::uint64_t row,
+                           const std::byte* bytes, std::size_t row_bytes, bool& hit);
+
     std::size_t row_bytes_ = 0;
     QType format_          = QType::GGUF_IQ4_NL;
     std::vector<Source> sources_;
     std::vector<Table> tables_;
+    bool direct_ = false;
     std::shared_ptr<const std::byte> owner_ = std::make_shared<const std::byte>();
 };
 

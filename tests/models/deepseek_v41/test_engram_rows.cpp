@@ -291,6 +291,79 @@ void synthetic() {
                  "and extent validation: PASS\n";
 }
 
+// Direct mode (unbuffered reads at queue depth): the same bytes as the mapped service, also for
+// overlapping asynchronous gathers, gathers larger than the reader's queue, discarded gathers,
+// the unaligned table end at EOF and switching between modes.
+void direct_mode() {
+    Fixture fixture(5);
+    const GgufStorage storage(fixture.resource, fixture.config);
+    const EngramRows mapped(storage, fixture.config.engram);
+    for (const std::uint32_t depth : {1U, 3U, 64U}) {
+        EngramRows service(storage, fixture.config.engram);
+        service.set_direct(true, depth);
+        require(service.direct(), "direct mode did not switch on");
+        for (const std::size_t cache : {std::size_t{0}, std::size_t{64 * 1024}}) {
+            EngramRows::Workspace workspace(640, cache);
+            for (std::uint32_t layer = 0; layer < 2; ++layer) {
+                const auto count = fixture.config.engram.layer_rows[layer];
+                std::vector<std::uint64_t> rows(count);
+                std::iota(rows.begin(), rows.end(), 0);
+                std::reverse(rows.begin(), rows.end());
+                rows.insert(rows.end(), {0, count - 1, 0, count / 2, count / 2});
+                check(service, storage, layer, rows, workspace);
+                check(service, storage, layer, {count - 1, 0, 28}, workspace);
+            }
+            check(service, storage, 0, {}, workspace);
+            require(workspace.counters().direct_rows == workspace.counters().cache_misses,
+                    "direct mode misses were not read directly");
+            // Two overlapping gathers finished in reverse order, one larger than max_rows.
+            std::vector<std::uint64_t> first, second;
+            for (std::uint64_t index = 0; index < 2000; ++index) {
+                first.push_back((index * 7919 + 13) % 317);
+            }
+            for (std::uint64_t index = 0; index < 40; ++index) {
+                second.push_back((index * 31 + 3) % 53);
+            }
+            std::vector<std::byte> out_first(first.size() * g_row), out_second(second.size() * g_row);
+            auto gather_first  = service.begin(0, first, out_first, workspace);
+            auto gather_second = service.begin(1, second, out_second, workspace);
+            auto dropped       = service.begin(1, second, out_second, workspace);
+            service.discard(dropped);
+            service.finish(gather_second, workspace);
+            service.finish(gather_first, workspace);
+            service.finish(gather_first, workspace); // finished gathers are inert
+            EngramRows::Workspace reference(4096, 0);
+            std::vector<std::byte> expect_first(out_first.size()), expect_second(out_second.size());
+            mapped.read(0, first, expect_first, reference);
+            mapped.read(1, second, expect_second, reference);
+            require(out_first == expect_first && out_second == expect_second,
+                    "asynchronous direct gathers differ from mapped rows");
+            std::vector<std::byte> too_many(641 * g_row);
+            rejects([&] {
+                service.read(0, std::vector<std::uint64_t>(641, 0), too_many, workspace);
+            });
+            rejects([&] {
+                std::vector<std::byte> out(g_row);
+                (void)service.begin(0, std::vector<std::uint64_t>{317}, out, workspace);
+            });
+        }
+        const auto counters = service.direct_counters();
+        require(counters.reads != 0 && counters.pages >= counters.reads &&
+                    counters.max_in_flight >= 1 && counters.max_in_flight <= depth,
+                "direct reader counters or queue-depth bound differ");
+        service.set_direct(false);
+        EngramRows::Workspace after(16, 0);
+        check(service, storage, 1, {52, 0, 52}, after);
+        require(after.counters().direct_rows == 0, "mapped mode still read directly");
+        rejects([&] {
+            std::vector<std::byte> out(g_row);
+            (void)service.begin(0, std::vector<std::uint64_t>{0}, out, after);
+        });
+    }
+    std::cout << "Engram direct rows: exact bytes at QD 1/3/64, asynchronous and oversized "
+                 "gathers, discard, EOF tail, mode switch: PASS\n";
+}
+
 void actual(const std::filesystem::path& artifact) {
     infernix::artifact::Reader reader(artifact);
     const auto& text    = reader.directory().component("text");
@@ -345,6 +418,7 @@ int main(int argc, char** argv) {
             g_row  = row;
             std::cout << "Engram row format GGML " << type << " (" << row << " bytes/row)\n";
             synthetic();
+            direct_mode();
         }
         g_type = 20;
         g_row  = 144;

@@ -365,6 +365,22 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
     if (environment("INFERNIX_DEEPSEEK_ENGRAM_HOT_BYTES")) {
         options.engram_hot_bytes = unsigned_value("INFERNIX_DEEPSEEK_ENGRAM_HOT_BYTES", 0);
     }
+    // Engram hot-row cache in MiB (total over the Engram segments); ENGRAM_HOT_BYTES wins.
+    if (!environment("INFERNIX_DEEPSEEK_ENGRAM_HOT_BYTES") &&
+        environment("INFERNIX_DEEPSEEK_ENGRAM_CACHE_MIB")) {
+        const auto mib = unsigned_value("INFERNIX_DEEPSEEK_ENGRAM_CACHE_MIB", 0);
+        if (mib > (64ULL << 10)) {
+            throw std::invalid_argument("DeepSeek Engram cache exceeds 64 GiB");
+        }
+        options.engram_hot_bytes = mib << 20;
+    }
+    {
+        const auto depth = unsigned_value("INFERNIX_DEEPSEEK_ENGRAM_QD", options.engram_queue_depth);
+        if (depth == 0 || depth > 1024) {
+            throw std::invalid_argument("DeepSeek Engram queue depth must be in [1, 1024]");
+        }
+        options.engram_queue_depth = static_cast<std::uint32_t>(depth);
+    }
     options.host_runtime_bytes = unsigned_value("INFERNIX_DEEPSEEK_HOST_RUNTIME_BYTES",
                                                 options.host_runtime_bytes);
     if (options.host_runtime_bytes > (64ULL << 30)) {
@@ -413,6 +429,22 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         toggles.lane_prefetch     = flag("INFERNIX_DEEPSEEK_LANE_PREFETCH", false);
         // Exact fast decode-layer attention/HC kernels (ProgramToggles::fast_layer).
         toggles.fast_layer        = flag("INFERNIX_DEEPSEEK_FAST_LAYER", false);
+        // Unbuffered queue-depth Engram row reads (ProgramToggles::engram_direct).
+        toggles.engram_direct     = flag("INFERNIX_DEEPSEEK_ENGRAM_DIRECT", false);
+        if (const auto text = environment("INFERNIX_DEEPSEEK_FAST_LAYER_MASK")) {
+            // decimal or 0x-prefixed hexadecimal FastLayerBit mask
+            const bool hex = text->size() > 2 && (*text)[0] == '0' &&
+                             ((*text)[1] == 'x' || (*text)[1] == 'X');
+            const auto* first  = text->data() + (hex ? 2 : 0);
+            std::uint32_t mask = 0;
+            const auto result =
+                std::from_chars(first, text->data() + text->size(), mask, hex ? 16 : 10);
+            if (result.ec != std::errc{} || result.ptr != text->data() + text->size()) {
+                throw std::invalid_argument(
+                    "invalid DeepSeek option INFERNIX_DEEPSEEK_FAST_LAYER_MASK");
+            }
+            toggles.fast_layer_mask = mask;
+        }
         // Decode-shaped batched verification (ProgramToggles::verify_lean).
         toggles.verify_lean       = flag("INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN", false);
         toggles.verify_lean_column_attention =
@@ -528,12 +560,13 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "CPU_BYTES_PER_SECOND", "CPU_HOST_UPLOAD_ADVANTAGE", "HOST_SPLIT_UPLOAD"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 18> schedule{
+    static constexpr std::array<std::string_view, 20> schedule{
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
         "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
         "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64", "LEAN_DECODE",
         "DSPARK_VERIFY_OVERLAP", "SYNC_LEAN", "DSPARK_VERIFY_LEAN",
-        "DSPARK_VERIFY_LEAN_COLUMN_ATTENTION", "LANE_PREFETCH", "FAST_LAYER"};
+        "DSPARK_VERIFY_LEAN_COLUMN_ATTENTION", "LANE_PREFETCH", "FAST_LAYER",
+        "FAST_LAYER_MASK", "ENGRAM_DIRECT"};
     if (std::find(schedule.begin(), schedule.end(), key) != schedule.end()) { return true; }
     for (const auto name : per_segment) {
         if (key == name) { return true; }

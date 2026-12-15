@@ -40,6 +40,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <functional>
 #include <map>
 #include <random>
@@ -168,6 +169,83 @@ Tensor vec(Device& d, int n, float scale, float offset, unsigned seed) {
 
 Tensor col(void* p, DType t, int n) { return Tensor(p, t, {n, 1}); }
 
+// ---- real weights (raw GGUF tensor payloads written by gguf_extract.py) ---------------------
+std::vector<std::uint8_t> read_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { return {}; }
+    return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(f), {});
+}
+
+bool real_gguf(Device& d, const std::string& path, QType q, int rows, int cols, Weight& w) {
+    const auto host = read_file(path);
+    if (host.empty()) { return false; }
+    const std::size_t block = q == QType::GGUF_Q8_0 ? 32 : 256, bytes = q == QType::GGUF_Q8_0 ? 34 : 176;
+    if (host.size() != std::size_t(rows) * (cols / block) * bytes) {
+        throw std::runtime_error("bench: size mismatch " + path);
+    }
+    void* base = upload(d, host.data(), host.size());
+    w               = Weight{};
+    w.payload       = base;
+    w.payload_bytes = host.size();
+    w.qdata         = base;
+    w.qtype         = q;
+    w.layout        = QuantLayout::GgufBlocks;
+    w.n = rows, w.k = cols, w.ndim = 2;
+    w.shape[0] = w.padded_shape[0] = rows;
+    w.shape[1] = w.padded_shape[1] = cols;
+    return true;
+}
+
+// FP32 (or BF16 widened to FP32, as the engine does on load) [rows, cols] matrix.
+bool real_f32(Device& d, const std::string& path, int rows, int cols, Weight& w) {
+    const auto host = read_file(path);
+    if (host.empty()) { return false; }
+    const auto count = std::size_t(rows) * cols;
+    std::vector<float> values(count);
+    if (host.size() == count * 4) {
+        std::memcpy(values.data(), host.data(), count * 4);
+    } else if (host.size() == count * 2) {
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::uint32_t u = std::uint32_t(host[2 * i] | (host[2 * i + 1] << 8)) << 16;
+            std::memcpy(&values[i], &u, 4);
+        }
+    } else {
+        throw std::runtime_error("bench: size mismatch " + path);
+    }
+    void* p = upload(d, values.data(), count * 4);
+    w               = Weight{};
+    w.payload       = p;
+    w.payload_bytes = count * 4;
+    w.qdata         = p;
+    w.qtype         = QType::FP32;
+    w.layout        = QuantLayout::Contiguous;
+    w.n = rows, w.k = cols, w.ndim = 2;
+    w.shape[0] = w.padded_shape[0] = rows;
+    w.shape[1] = w.padded_shape[1] = cols;
+    return true;
+}
+
+bool real_vec(Device& d, const std::string& path, int n, Tensor& t) {
+    const auto host = read_file(path);
+    if (host.empty()) { return false; }
+    if (host.size() != std::size_t(n) * 4) { throw std::runtime_error("bench: size mismatch " + path); }
+    t = Tensor(upload(d, host.data(), host.size()), DType::FP32, {n, 1});
+    return true;
+}
+
+// Activation-like values: normal(0, scale) with ~0.3% outliers (x30..x300) and ~1% zeros.
+std::vector<float> heavy_floats(std::size_t n, float scale, unsigned seed) {
+    std::mt19937 r(seed);
+    std::normal_distribution<float> g(0.0F, 1.0F);
+    std::uniform_real_distribution<float> u(0.0F, 1.0F);
+    std::vector<float> v(n);
+    for (auto& x : v) {
+        const float p = u(r);
+        x = p < 0.01F ? 0.0F : p < 0.013F ? scale * g(r) * (30.0F + 270.0F * u(r)) : scale * g(r);
+    }
+    return v;
+}
+
 // Holds the GPU for `nanoseconds` so that the host can enqueue a whole layer behind it: the
 // measured ops then run back to back, without host-enqueue gaps (pure GPU time).
 __global__ void hold_kernel(unsigned long long nanoseconds) {
@@ -286,6 +364,13 @@ struct Bench {
     int device = 0, position = 1630, capacity = 4096, weight_sets = 4;
     int fused = 0;    // rounding-changing fusions (FUSED_ATTENTION)
     int fast = 0;     // exact fast kernels (FAST_LAYER, decode_layer_fast.h)
+    unsigned mask = 0xFFFFFFFFu; // FAST_LAYER_MASK bits (FastLayerBit), with fast
+    int v2 = 1;       // GEMV v2 (Fused) for the reference attention projections (gemv_v2_mode)
+    int realistic = 0; // 1: activations with outliers / large dynamic range, -1 selected rows;
+                       // 2: as 1 with four identical residual streams (layer-0 embedding)
+    int no_previous = 0; // attention input norm without a mix (first layer of segment 0)
+    std::string weights_dir; // real dense weights of one layer (gguf_extract.py output)
+    bool F(unsigned bit) const { return fast && (mask & bit) != 0; }
     Profile profile;
 
     // weights
@@ -356,6 +441,42 @@ struct Bench {
         comp_norm     = vec(d, kHeadDim, 0.1F, 1.0F, seed++);
         key_norm      = vec(d, kIndexDim, 0.1F, 1.0F, seed++);
         engram_gate   = vec(d, kHc * kHidden, 0.1F, 1.0F, seed++);
+        if (!weights_dir.empty()) {
+            const auto at = [&](const char* name) { return weights_dir + "/" + name + ".bin"; };
+            auto& w = sets[0];
+            int loaded = 0;
+            loaded += real_gguf(d, at("attn_q_a.weight"), QType::GGUF_Q8_0, kQLora, kHidden, w.q_a);
+            loaded += real_gguf(d, at("attn_kv.weight"), QType::GGUF_Q8_0, kHeadDim, kHidden, w.kv);
+            loaded += real_gguf(d, at("attn_q_b.weight"), QType::GGUF_Q5_K, kHeads * kHeadDim, kQLora, w.q_b);
+            loaded += real_gguf(d, at("attn_output_a.weight"), QType::GGUF_Q5_K, kOGroups * kOLora,
+                                kHeads * kHeadDim / kOGroups, w.o_a);
+            loaded += real_gguf(d, at("attn_output_b.weight"), QType::GGUF_Q5_K, kHidden, kOGroups * kOLora, w.o_b);
+            loaded += real_gguf(d, at("engram_kv.weight"), QType::GGUF_Q5_K, (kHc + 1) * kHidden,
+                                kEngramColumns * kEngramDim, w.engram_kv);
+            loaded += real_f32(d, at("hc_attn_fn.weight"), kMixes, kHc * kHidden, w.hc_attn_fn);
+            loaded += real_f32(d, at("hc_ffn_fn.weight"), kMixes, kHc * kHidden, w.hc_ffn_fn);
+            loaded += real_f32(d, at("ffn_gate_inp.weight"), kExperts, kHidden, w.router);
+            loaded += real_f32(d, at("indexer.attn_q_b.weight"), kIndexHeads * kIndexDim, kQLora, w.idx_query);
+            loaded += real_f32(d, at("indexer.proj.weight"), kIndexHeads, kHidden, w.idx_weights);
+            loaded += real_f32(d, at("attn_compressor_kv.weight"), kHeadDim, kHidden, w.comp_kv);
+            loaded += real_f32(d, at("attn_compressor_gate.weight"), kHeadDim, kHidden, w.comp_gate);
+            loaded += real_f32(d, at("indexer.attn_k.weight"), kIndexDim, kHeadDim, w.idx_key);
+            loaded += real_vec(d, at("attn_norm.weight"), kHidden, attn_norm);
+            loaded += real_vec(d, at("ffn_norm.weight"), kHidden, ffn_norm);
+            loaded += real_vec(d, at("attn_q_a_norm.weight"), kQLora, q_norm);
+            loaded += real_vec(d, at("attn_kv_a_norm.weight"), kHeadDim, kv_norm);
+            loaded += real_vec(d, at("attn_sinks.weight"), kHeads, sinks);
+            loaded += real_vec(d, at("hc_attn_scale.weight"), 3, hc_attn_scale);
+            loaded += real_vec(d, at("hc_attn_base.weight"), kMixes, hc_attn_base);
+            loaded += real_vec(d, at("hc_ffn_scale.weight"), 3, hc_ffn_scale);
+            loaded += real_vec(d, at("hc_ffn_base.weight"), kMixes, hc_ffn_base);
+            loaded += real_vec(d, at("exp_probs_b.bias"), kExperts, router_bias);
+            loaded += real_vec(d, at("attn_compressor_norm.weight"), kHeadDim, comp_norm);
+            loaded += real_vec(d, at("indexer.k_norm.weight"), kIndexDim, key_norm);
+            loaded += real_vec(d, at("engram_gate.weight"), kHc * kHidden, engram_gate);
+            for (auto& other : sets) { other = sets[0]; }
+            std::printf("real weights: %d tensors from %s\n", loaded, weights_dir.c_str());
+        }
         {
             std::vector<float> f(kRope / 2);
             for (int i = 0; i < kRope / 2; ++i) { f[i] = std::pow(10000.0F, -2.0F * i / kRope); }
@@ -363,10 +484,24 @@ struct Bench {
         }
         residual0 = random_floats(std::size_t(kHc) * kHidden, 1.0F, 0, seed++);
         previous0 = {0.3F, 0.2F, 0.25F, 0.25F};
+        if (realistic) {
+            // per-stream scales over three decades, outliers, zeros
+            residual0 = heavy_floats(std::size_t(kHc) * kHidden, 1.0F, seed++);
+            const float stream_scale[kHc] = {0.02F, 0.7F, 3.0F, 25.0F};
+            for (int s = 0; s < kHc; ++s) {
+                for (int f = 0; f < kHidden; ++f) { residual0[std::size_t(s) * kHidden + f] *= stream_scale[s]; }
+            }
+            previous0 = {0.91F, 0.047F, 0.031F, 0.012F};
+            if (realistic == 2) {
+                for (int s = 1; s < kHc; ++s) {
+                    std::copy_n(residual0.begin(), kHidden, residual0.begin() + std::size_t(s) * kHidden);
+                }
+            }
+        }
         residual  = Tensor(d.get(residual0.size() * 4), DType::FP32, {kHc * kHidden, 1});
         previous  = Tensor(d.get(16), DType::FP32, {kHc, 1});
         auto bf = [&](std::size_t n, float s, unsigned sd) {
-            const auto f = random_floats(n, s, 0, sd);
+            const auto f = realistic ? heavy_floats(n, s, sd) : random_floats(n, s, 0, sd);
             std::vector<std::uint16_t> out(n);
             for (std::size_t i = 0; i < n; ++i) { out[i] = bf16(f[i]); }
             return out;
@@ -384,6 +519,11 @@ struct Bench {
             std::mt19937 r(seed++);
             const int rows = std::min(capacity, position + 1);
             for (auto& t : topk0) { t = int(r() % rows); }
+            if (realistic) {
+                for (auto& t : topk0) {
+                    if (r() % 4 == 0) { t = -1; }
+                }
+            }
         }
         topk = Tensor(d.get(kTopK * 4), DType::I32, {kTopK, 1});
         const int blocks = (capacity + kBlock - 1) / kBlock;
@@ -404,13 +544,16 @@ struct Bench {
         check(cudaMemcpy(words, initial.data(), sizeof(initial), cudaMemcpyHostToDevice), "meta");
         {
             // synthetic expert outputs, shared expert output and Engram rows
-            const auto routed_h = random_floats(std::size_t(kHidden) * kRouteK, 0.05F, 0, seed++);
-            const auto shared_h = random_floats(kHidden, 0.05F, 0, seed++);
+            const auto routed_h = realistic ? heavy_floats(std::size_t(kHidden) * kRouteK, 0.05F, seed++)
+                                            : random_floats(std::size_t(kHidden) * kRouteK, 0.05F, 0, seed++);
+            const auto shared_h = realistic ? heavy_floats(kHidden, 0.05F, seed++)
+                                            : random_floats(kHidden, 0.05F, 0, seed++);
             check(cudaMemcpy(f32("routed", kHidden * kRouteK).data, routed_h.data(), routed_h.size() * 4,
                              cudaMemcpyHostToDevice), "routed");
             check(cudaMemcpy(f32("shared", kHidden).data, shared_h.data(), shared_h.size() * 4,
                              cudaMemcpyHostToDevice), "shared");
-            const auto rows_h = random_floats(std::size_t(kEngramColumns) * kEngramDim, 0.5F, 0, seed++);
+            const auto rows_h = realistic ? heavy_floats(std::size_t(kEngramColumns) * kEngramDim, 0.5F, seed++)
+                                          : random_floats(std::size_t(kEngramColumns) * kEngramDim, 0.5F, 0, seed++);
             std::vector<std::uint16_t> rows_b(rows_h.size());
             for (std::size_t i = 0; i < rows_h.size(); ++i) { rows_b[i] = bf16(rows_h[i]); }
             check(cudaMemcpy(b16("e_rows", kEngramColumns * kEngramDim).data, rows_b.data(), rows_b.size() * 2,
@@ -433,7 +576,8 @@ struct Bench {
 
     // Program::project
     void project(const Tensor& input, const Weight& w, Tensor& out, bool v2) {
-        if (v2 && ops::detail::try_gguf_gemv_v2(input, w, out, stream, ops::detail::GemvV2Mode::Fused)) {
+        if (v2 && this->v2 &&
+            ops::detail::try_gguf_gemv_v2(input, w, out, stream, ops::detail::GemvV2Mode::Fused)) {
             return;
         }
         if (input.dtype == DType::BF16 && is_gguf(w.qtype) &&
@@ -458,7 +602,7 @@ struct Bench {
                               Tensor* norm_out_f32 = nullptr) {
         Coefficients c{f32(site + "pre", kHc), f32(site + "post", kHc), f32(site + "comb", kHc * kHc)};
         auto mixes = f32(site + "mixes", kMixes);
-        if (fast) {
+        if (F(1)) {
             if (!fast::hc_pre(residual, fn, scale, base, kHc, kEps, kHcEps, kSinkhorn, mixes, c.pre,
                               c.post, c.comb, norm_mix, norm_weight, kEps, norm_out, norm_out_f32,
                               buffer(site + "scratch", fast::kHcScratchBytes), stream)) {
@@ -477,7 +621,7 @@ struct Bench {
     }
     // cast_fp32_to_bf16 + rotate; fast: rotary_tail reads the FP32 input directly (same bits).
     void cast_rotate(const Tensor& raw, Tensor& out, int heads) {
-        if (fast) {
+        if (F(8)) {
             Tensor in(raw.data, raw.dtype, {raw.ne[0] / heads, heads, 1});
             Tensor shaped(out.data, out.dtype, {out.ne[0] / heads, heads, 1});
             ops::rotary_tail(in, position_t, freq, kRope, false, shaped, stream);
@@ -487,7 +631,7 @@ struct Bench {
         rotate(out, heads);
     }
     void dense_f32(const Tensor& input, const Weight& w, Tensor& out) {
-        if (fast && fast::projection_f32(input, w, out, stream)) { return; }
+        if (F(32) && fast::projection_f32(input, w, out, stream)) { return; }
         ops::projection_fp32(input, w, out, stream);
     }
     void round(Tensor& values, ops::BlockFloatRounding type) {
@@ -498,7 +642,7 @@ struct Bench {
         const int ratio = kind.compress_ratio;
         auto values = f32("c_values", kHeadDim), logits = f32("c_logits", kHeadDim),
              latent = b16("c_latent", kHeadDim);
-        if (fast) {
+        if (F(32)) {
             dense_f32(input, W().comp_kv, values);
             if (ratio == 2) { dense_f32(input, W().comp_gate, logits); }
             ops::latent_compress(values, ratio == 2 ? &logits : nullptr, comp_norm, position_t,
@@ -565,7 +709,7 @@ struct Bench {
         auto rows = b16("e_rows", kEngramColumns * kEngramDim);
         auto keys_values = f32("e_kv", (kHc + 1) * kHidden);
         profile.measure("engram_projection", [&] {
-            if (fast && ops::detail::try_gguf_gemv_v2(rows, W().engram_kv, keys_values, stream,
+            if (F(128) && ops::detail::try_gguf_gemv_v2(rows, W().engram_kv, keys_values, stream,
                                                       ops::detail::GemvV2Mode::Fused)) {
                 return;
             }
@@ -582,21 +726,22 @@ struct Bench {
         Coefficients attention_c;
         auto input32 = f32("input32", kHidden);
         Tensor input = b16("input", kHidden);
-        profile.measure(fast ? "pre_hc_attention+input_norm" : "pre_hc_attention", [&] {
-            attention_c = fast ? coefficients(W().hc_attn_fn, hc_attn_scale, hc_attn_base, "ca_",
-                                              &previous, &attn_norm, &input, &input32)
+        profile.measure(F(1) ? "pre_hc_attention+input_norm" : "pre_hc_attention", [&] {
+            attention_c = F(1) ? coefficients(W().hc_attn_fn, hc_attn_scale, hc_attn_base, "ca_",
+                                              no_previous ? nullptr : &previous, &attn_norm, &input, &input32)
                                : coefficients(W().hc_attn_fn, hc_attn_scale, hc_attn_base, "ca_");
         });
         // ---- attention_input
-        if (!fast) {
+        if (!F(1)) {
             profile.measure("input_norm", [&] {
-                input = normalize(residual, attn_norm, "input", &input32, &previous, kHc);
+                input = normalize(residual, attn_norm, "input", &input32,
+                                  no_previous ? nullptr : &previous, kHc);
             });
         }
         auto query_a = f32("query_a", kQLora), kv_raw = f32("kv_raw", kHeadDim);
         auto qr32 = f32("qr32", kQLora);
         Tensor qr = b16("qr", kQLora), kvn = b16("kvn", kHeadDim), query;
-        if (fast) {
+        if (F(2) && v2) {
             profile.measure("query_a+kv", [&] {
                 const ops::detail::GgufGemvProblem problems[2] = {{&W().q_a, &input, &query_a},
                                                                   {&W().kv, &input, &kv_raw}};
@@ -605,6 +750,11 @@ struct Bench {
                     throw std::runtime_error("bench: grouped q_a+kv not served");
                 }
             });
+        } else {
+            profile.measure("query_a", [&] { project(input, W().q_a, query_a, true); });
+            profile.measure("kv_projection", [&] { project(input, W().kv, kv_raw, true); });
+        }
+        if (F(4)) {
             profile.measure("qkv_norm+rope+round+window", [&] {
                 if (!fast::query_kv_norm(query_a, q_norm, kv_raw, kv_norm, kEps, position_t,
                                          sequence_t, freq, kRope, qr, qr32, kvn, window, stream)) {
@@ -612,8 +762,6 @@ struct Bench {
                 }
             });
         } else {
-            profile.measure("query_a", [&] { project(input, W().q_a, query_a, true); });
-            profile.measure("kv_projection", [&] { project(input, W().kv, kv_raw, true); });
             profile.measure("query_kv_norm", [&] {
                 qr  = normalize(query_a, q_norm, "qr", &qr32, nullptr, 1);
                 kvn = normalize(kv_raw, kv_norm, "kvn", nullptr, nullptr, 1);
@@ -639,8 +787,8 @@ struct Bench {
         auto output = b16("attn_output", kHeads * kHeadDim);
         const auto shaped_query = query.reshape({kHeadDim, kHeads, 1});
         auto shaped_output      = output.reshape({kHeadDim, kHeads, 1});
-        profile.measure(fast ? "sparse_mqa+out_rope_round" : "sparse_mqa", [&] {
-            if (fast &&
+        profile.measure(F(16) ? "sparse_mqa+out_rope_round" : "sparse_mqa", [&] {
+            if (F(16) &&
                 fast::sparse_mqa_fp32(shaped_query, window, position_t, sequence_t, sinks, kWindow,
                                       selected_count ? &latents : nullptr,
                                       selected_count ? &selected_rows : nullptr,
@@ -648,7 +796,7 @@ struct Bench {
                                       stream)) {
                 return;
             }
-            if (fast) { throw std::runtime_error("bench: fast sparse_mqa not served"); }
+            if (F(16)) { throw std::runtime_error("bench: fast sparse_mqa not served"); }
             ops::sparse_mqa(shaped_query, window, position_t, sequence_t, sinks, kWindow,
                             selected_count ? &latents : nullptr,
                             selected_count ? &selected_rows : nullptr,
@@ -656,7 +804,7 @@ struct Bench {
                             ops::SparseMqaPrecision::fp32);
         });
         // ---- attention_output
-        if (!fast) {
+        if (!F(16)) {
             profile.measure("output_rope_round", [&] {
                 rotate(output, kHeads, true);
                 round(output, ops::BlockFloatRounding::E4M3_E8M0);
@@ -679,6 +827,12 @@ struct Bench {
                 outputs[group] = col(static_cast<float*>(latent.data) + group * kOLora, DType::FP32, kOLora);
                 problems[group] = {&part, &inputs[group], &outputs[group]};
             }
+            if (!v2) {
+                for (int group = 0; group < kOGroups; ++group) {
+                    project(inputs[group], weights[group], outputs[group], false);
+                }
+                return;
+            }
             if (!ops::detail::try_gguf_gemv_v2_grouped(std::span(problems).first(kOGroups), stream,
                                                        ops::detail::GemvV2Mode::Fused)) {
                 throw std::runtime_error("bench: grouped output_a not served");
@@ -697,8 +851,8 @@ struct Bench {
         Coefficients ffn_c;
         auto ffn32 = f32("ffn32", kHidden);
         Tensor normalized = b16("ffn_in", kHidden);
-        profile.measure(fast ? "pre_hc_ffn+route_norm" : "pre_hc_ffn", [&] {
-            ffn_c = fast ? coefficients(W().hc_ffn_fn, hc_ffn_scale, hc_ffn_base, "cf_", &attention_c.pre,
+        profile.measure(F(1) ? "pre_hc_ffn+route_norm" : "pre_hc_ffn", [&] {
+            ffn_c = F(1) ? coefficients(W().hc_ffn_fn, hc_ffn_scale, hc_ffn_base, "cf_", &attention_c.pre,
                                         &ffn_norm, &normalized, &ffn32)
                          : coefficients(W().hc_ffn_fn, hc_ffn_scale, hc_ffn_base, "cf_");
         });
@@ -706,7 +860,7 @@ struct Bench {
         auto logits = f32("logits", kExperts);
         auto ids = i32("ids", kRouteK);
         auto weights = f32("route_w", kRouteK);
-        if (!fast) {
+        if (!F(1)) {
             profile.measure("route_norm", [&] {
                 normalized = normalize(residual, ffn_norm, "ffn_in", &ffn32, &attention_c.pre, kHc);
             });
@@ -723,7 +877,7 @@ struct Bench {
         check(cudaMemcpyAsync(ffn_result.data, shared.data, ffn_result.bytes(), cudaMemcpyDeviceToDevice,
                               stream), "shared");
         profile.measure("combine", [&] {
-            if (fast) {
+            if (F(64)) {
                 const float* columns[kRouteK];
                 for (int route = 0; route < kRouteK; ++route) {
                     columns[route] = static_cast<const float*>(routed.data) + route * kHidden;
@@ -859,6 +1013,16 @@ int main(int argc, char** argv) {
                 bench.fused = std::stoi(next());
             } else if (a == "--fast") {
                 bench.fast = std::stoi(next());
+            } else if (a == "--mask") {
+                bench.mask = unsigned(std::stoul(next(), nullptr, 0));
+            } else if (a == "--v2") {
+                bench.v2 = std::stoi(next());
+            } else if (a == "--no-previous") {
+                bench.no_previous = std::stoi(next());
+            } else if (a == "--realistic") {
+                bench.realistic = std::stoi(next());
+            } else if (a == "--weights") {
+                bench.weights_dir = next();
             } else {
                 throw std::invalid_argument("unknown argument " + a);
             }

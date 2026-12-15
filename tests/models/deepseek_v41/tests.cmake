@@ -159,6 +159,7 @@ infernix_add_test(infernix_deepseek_v41_gguf_storage_test
 infernix_add_test(infernix_deepseek_v41_engram_rows_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engram_rows.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/engram_rows.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/engram_direct.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/gguf_storage.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/engram_hash.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/config.cpp"
@@ -167,6 +168,7 @@ infernix_add_op_test(infernix_deepseek_v41_engram_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engram.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/engram.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/engram_rows.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/engram_direct.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/gguf_storage.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/engram_hash.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/config.cpp"
@@ -261,6 +263,18 @@ if(MSVC)
 endif()
 set_tests_properties(infernix_deepseek_v41_dspark_forward_test PROPERTIES
   LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 300)
+# Engram row fetch on the real model files: mmap faults vs direct reads at queue depth (no GPU;
+# needs the artifact path, skipped without it).
+infernix_add_test(infernix_deepseek_v41_engram_direct_bench
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/bench_engram_direct.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/engram_rows.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/engram_direct.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/gguf_storage.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/engram_hash.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/config.cpp"
+  LIBRARIES infernix_artifact infernix_core)
+set_tests_properties(infernix_deepseek_v41_engram_direct_bench PROPERTIES
+  LABELS "manual" SKIP_RETURN_CODE 77)
 # ds4-imported routed-expert kernels vs ExpertBlock: bandwidth + numerics (synthetic blocks).
 infernix_add_test(infernix_deepseek_v41_ds4_experts_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/bench_ds4_experts.cu"

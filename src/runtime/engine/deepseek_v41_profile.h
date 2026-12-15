@@ -152,6 +152,24 @@ inline void emit_deepseek_v41_profile_records(
                          static_cast<unsigned long long>(state.engram_hits),
                          static_cast<unsigned long long>(state.engram_misses),
                          static_cast<unsigned long long>(state.engram_mapped_bytes));
+            if (state.engram_direct_gathers != 0) {
+                std::fprintf(stderr,
+                             "deepseek_engram_direct segment=%zu rows=%llu pages=%llu reads=%llu "
+                             "max_qd=%llu mean_qd=%.2f gathers=%llu blocked=%llu wait_ms=%.3f "
+                             "batch_ms=%.3f\n",
+                             index, static_cast<unsigned long long>(state.engram_direct_rows),
+                             static_cast<unsigned long long>(state.engram_direct_pages),
+                             static_cast<unsigned long long>(state.engram_direct_reads),
+                             static_cast<unsigned long long>(state.engram_direct_max_depth),
+                             state.engram_direct_reads
+                                 ? double(state.engram_direct_depth_sum) /
+                                       double(state.engram_direct_reads)
+                                 : 0.0,
+                             static_cast<unsigned long long>(state.engram_direct_gathers),
+                             static_cast<unsigned long long>(state.engram_direct_blocked),
+                             state.engram_direct_wait_seconds * 1e3,
+                             state.engram_direct_batch_seconds * 1e3);
+            }
             std::fprintf(
                 stderr,
                 "deepseek_profile cumulative=1 overlapping_scopes=1 phase=%s segment=%zu attention_s=%.6f "

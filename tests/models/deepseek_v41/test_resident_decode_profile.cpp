@@ -1338,6 +1338,34 @@ int self_test() {
     check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
           "LANE_PREFETCH=2 rejected");
     values.erase("INFERNIX_DEEPSEEK_LANE_PREFETCH");
+    check(deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_ENGRAM_DIRECT"),
+          "Engram direct reads switchable");
+    check(!base.options.toggles.engram_direct && base.options.engram_queue_depth == 64,
+          "ENGRAM_DIRECT defaults to 0, ENGRAM_QD to 64");
+    values["INFERNIX_DEEPSEEK_ENGRAM_DIRECT"] = "1";
+    check(runtime::parse_deepseek_v41_environment(engine, fake).options.toggles.engram_direct,
+          "ENGRAM_DIRECT=1 parsed");
+    check(runtime::deepseek_v41_environment_changes(
+              base.keys, runtime::parse_deepseek_v41_environment(engine, fake).keys)
+              .construction.empty(),
+          "ENGRAM_DIRECT is a runtime change");
+    values["INFERNIX_DEEPSEEK_ENGRAM_DIRECT"] = "2";
+    check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
+          "ENGRAM_DIRECT=2 rejected");
+    values.erase("INFERNIX_DEEPSEEK_ENGRAM_DIRECT");
+    values["INFERNIX_DEEPSEEK_ENGRAM_QD"] = "32";
+    values["INFERNIX_DEEPSEEK_ENGRAM_CACHE_MIB"] = "256";
+    {
+        const auto parsed = runtime::parse_deepseek_v41_environment(engine, fake);
+        check(parsed.options.engram_queue_depth == 32 &&
+                  parsed.options.engram_hot_bytes.value_or(0) == (256ULL << 20),
+              "ENGRAM_QD and ENGRAM_CACHE_MIB parsed");
+    }
+    values["INFERNIX_DEEPSEEK_ENGRAM_QD"] = "0";
+    check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
+          "ENGRAM_QD=0 rejected");
+    values.erase("INFERNIX_DEEPSEEK_ENGRAM_QD");
+    values.erase("INFERNIX_DEEPSEEK_ENGRAM_CACHE_MIB");
     check(!base.options.toggles.verify_cpu_overlap && !base.dspark.batched,
           "batched DSpark rounds and verification overlap default off");
     values["INFERNIX_DEEPSEEK_CPU_MISS_1"] = "host";

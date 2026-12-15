@@ -44,6 +44,18 @@ struct DSparkTargetTaps {
 // output is produced by the same kernels/canonical CPU code from the same bytes, and the routed sum
 // is accumulated in the same route order. All default to the previous behaviour and may be changed
 // between calls with Program::set_toggles (in-process A/B gates).
+// Fusions of ProgramToggles::fast_layer (bits of ProgramToggles::fast_layer_mask).
+enum class FastLayerBit : std::uint32_t {
+    hc_pre         = 1U << 0, // HC coefficients + sinkhorn + sublayer input norm, one launch
+    grouped_qkv    = 1U << 1, // query_a + kv in one grouped GEMV v2 launch
+    qkv_norm       = 1U << 2, // query/kv norms + kv rope + E4M3 round + window write
+    rope_fp32      = 1U << 3, // query / indexer-query rotary from FP32 (no cast launch)
+    sparse_mqa     = 1U << 4, // FP32 partitioned attention + output rope/round epilogue
+    projection_f32 = 1U << 5, // FP32-weight projections (HC fn, router, indexer, compressor)
+    combine        = 1U << 6, // routed combine + HC post in one launch
+    engram_gemv    = 1U << 7, // Engram projection on GEMV v2
+};
+
 struct ProgramToggles {
     // timed() scopes record CUDA event pairs that are read once per step/prefill instead of
     // synchronizing the device twice per scope (INFERNIX_DEEPSEEK_EVENT_PROFILE).
@@ -131,6 +143,15 @@ struct ProgramToggles {
     // sparse attention (ATTENTION_FP32=1) as a partition-major kernel with the output rope +
     // E4M3 round epilogue, the routed combine + HC post in one launch, Engram on GEMV v2.
     bool fast_layer = false;
+    // INFERNIX_DEEPSEEK_FAST_LAYER_MASK (decimal or 0x hex, default all): the fusions of
+    // fast_layer that are used, one FastLayerBit each (bisection of the fast layer).
+    std::uint32_t fast_layer_mask = 0xFFFFFFFFu;
+    // Engram rows that miss the hot-row cache are read with unbuffered reads of exactly their 4 KiB
+    // pages at queue depth (EngramDirectReader) instead of page faults on the file mapping; in
+    // decode the reads of every Engram layer start at step start and each layer waits for its own
+    // rows, in prefill every column's rows are gathered in one batch per layer when the prompt
+    // pass starts (INFERNIX_DEEPSEEK_ENGRAM_DIRECT). Same bytes.
+    bool engram_direct = false;
 
     void validate_attention_batch_fp64(bool prefill_batch, bool fp64_partitioned,
                                        bool fp32) const {
@@ -148,6 +169,8 @@ struct ProgramOptions {
     CpuMissOptions cpu_miss;
     std::vector<CpuMissOptions> segment_cpu_miss;
     std::optional<std::uint64_t> engram_hot_bytes;
+    // Reads in flight per Engram source file in direct mode (INFERNIX_DEEPSEEK_ENGRAM_QD).
+    std::uint32_t engram_queue_depth = 64;
     std::uint64_t host_runtime_bytes     = 3ULL << 30;
     std::uint64_t prefill_scratch_bytes  = 0;
     std::uint64_t prefill_headroom_bytes = 1ULL << 30;
@@ -179,6 +202,13 @@ struct ProgramStats {
     std::vector<AttentionOpTiming> attention_ops;
     ExpertCacheStats experts;
     std::uint64_t engram_hot_bytes = 0, engram_hits = 0, engram_misses = 0, engram_mapped_bytes = 0;
+    // Direct Engram reads (ProgramToggles::engram_direct): rows read unbuffered, distinct 4 KiB
+    // pages and device reads issued (after coalescing), largest / summed queue depth at issue,
+    // gathers and how many blocked their consumer, seconds blocked and batch latency seconds.
+    std::uint64_t engram_direct_rows = 0, engram_direct_pages = 0, engram_direct_reads = 0;
+    std::uint64_t engram_direct_max_depth = 0, engram_direct_depth_sum = 0;
+    std::uint64_t engram_direct_gathers = 0, engram_direct_blocked = 0;
+    double engram_direct_wait_seconds = 0, engram_direct_batch_seconds = 0;
     double attention_seconds = 0, shared_expert_seconds = 0, routed_compute_seconds = 0;
     double trace_seconds = 0, handoff_seconds = 0;
     std::uint64_t handoff_bytes = 0;
