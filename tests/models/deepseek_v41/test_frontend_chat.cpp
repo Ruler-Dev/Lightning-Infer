@@ -324,6 +324,9 @@ void check_fixtures(const infernix::text::JinjaTemplate& chat_template, const st
         }
         const auto rendered = frontend::render_chat(chat_template, messages, config, options);
         const std::string expected = fixture.at("expected");
+        if (rendered.output.text != expected) {
+            std::cerr << "--- expected\n" << expected << "\n--- rendered\n" << rendered.output.text << "\n---\n";
+        }
         require(rendered.output.text == expected,
                 "independent byte oracle: " + fixture.at("name").get<std::string>());
         require(rendered.starts_in_reasoning == expected.ends_with("<｜Assistant｜><think>"),

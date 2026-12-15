@@ -379,6 +379,22 @@ private:
                 op = next();
             } else if (is(token::comparison_binary_operator)) {
                 op = next();
+                auto right = parse_additive_expression();
+                if (!is(token::comparison_binary_operator)) {
+                    left = mk_stmt<binary_expression>(start_pos, op, std::move(left), std::move(right));
+                    continue;
+                }
+                // Infernix: a chained comparison, a < b <= c (Python semantics).
+                statements operands;
+                std::vector<token> ops{op};
+                operands.push_back(std::move(left));
+                operands.push_back(std::move(right));
+                while (is(token::comparison_binary_operator)) {
+                    ops.push_back(next());
+                    operands.push_back(parse_additive_expression());
+                }
+                left = mk_stmt<chained_comparison_expression>(start_pos, std::move(operands), ops);
+                continue;
             } else
                 break;
             left = mk_stmt<binary_expression>(start_pos, op, std::move(left),

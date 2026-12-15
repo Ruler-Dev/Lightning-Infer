@@ -692,6 +692,56 @@ struct spread_expression : public expression {
     }
 };
 
+// Infernix: a value computed once by chained_comparison_expression and read by its pairwise comparisons.
+struct cached_value_expression : public expression {
+    std::shared_ptr<std::vector<value>> slots;
+    size_t index = 0;
+
+    cached_value_expression(std::shared_ptr<std::vector<value>> slots, size_t index)
+        : slots(std::move(slots)), index(index) {}
+
+    std::string type() const override { return "CachedValue"; }
+
+    value execute_impl(context&) override { return (*slots)[index]; }
+
+    void visit(context& ctx) override { ctx.visitor(true, this, {}); }
+};
+
+// Infernix: Python-style a < b <= c, evaluated as (a < b) and (b <= c) with each operand computed once.
+struct chained_comparison_expression : public expression {
+    statements operands;
+    std::shared_ptr<std::vector<value>> slots;
+    statements pairs;   // binary_expression over cached_value_expression i and i + 1
+
+    chained_comparison_expression(statements&& operands_in, const std::vector<token>& ops)
+        : operands(std::move(operands_in)), slots(std::make_shared<std::vector<value>>(operands.size())) {
+        for (size_t i = 0; i < ops.size(); ++i) {
+            pairs.push_back(std::make_unique<binary_expression>(
+                ops[i], std::make_unique<cached_value_expression>(slots, i),
+                std::make_unique<cached_value_expression>(slots, i + 1)));
+        }
+    }
+
+    std::string type() const override { return "ChainedComparison"; }
+
+    value execute_impl(context& ctx) override {
+        (*slots)[0] = operands[0]->execute(ctx);
+        value result;
+        for (size_t i = 0; i < pairs.size(); ++i) {
+            (*slots)[i + 1] = operands[i + 1]->execute(ctx);
+            result = pairs[i]->execute(ctx);
+            if (!result->as_bool()) { return result; }
+        }
+        return result;
+    }
+
+    void visit(context& ctx) override {
+        std::vector<statement*> children;
+        for (auto& operand : operands) { children.push_back(operand.get()); }
+        ctx.visitor(false, this, {{"operands", children}});
+    }
+};
+
 // Infernix: **mapping in a call's argument list; each entry becomes a keyword argument.
 struct keyword_spread_expression : public expression {
     statement_ptr argument;
