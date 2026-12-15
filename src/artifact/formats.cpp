@@ -28,6 +28,8 @@ constexpr std::array kFormats = {
     std::pair{QType::GGUF_IQ2_S, std::string_view{"gguf_iq2_s"}},
     std::pair{QType::GGUF_IQ1_M, std::string_view{"gguf_iq1_m"}},
     std::pair{QType::GGUF_MXFP4, std::string_view{"gguf_mxfp4"}},
+    std::pair{QType::GGUF_Q6_K, std::string_view{"gguf_q6_k"}},
+    std::pair{QType::GGUF_IQ3_S, std::string_view{"gguf_iq3_s"}},
 };
 constexpr std::array kLayouts = {
     std::pair{QuantLayout::Contiguous, std::string_view{"contiguous_le_v1"}},

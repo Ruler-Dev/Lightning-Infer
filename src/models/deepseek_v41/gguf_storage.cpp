@@ -21,11 +21,13 @@ QType stored_format(const artifact::Json& value) {
     switch (require_u64(value, "GGML type")) {
     case 8: return QType::GGUF_Q8_0;
     case 13: return QType::GGUF_Q5_K;
+    case 14: return QType::GGUF_Q6_K;
     case 16: return QType::GGUF_IQ2_XXS;
     case 17: return QType::GGUF_IQ2_XS;
     case 18: return QType::GGUF_IQ3_XXS;
     case 19: return QType::GGUF_IQ1_S;
     case 20: return QType::GGUF_IQ4_NL;
+    case 21: return QType::GGUF_IQ3_S;
     case 22: return QType::GGUF_IQ2_S;
     case 29: return QType::GGUF_IQ1_M;
     case 39: return QType::GGUF_MXFP4;

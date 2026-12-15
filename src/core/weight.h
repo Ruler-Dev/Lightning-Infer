@@ -28,6 +28,8 @@ enum class QType : std::uint16_t {
     GGUF_IQ2_S = 17,
     GGUF_IQ1_M = 18,
     GGUF_MXFP4 = 19,
+    GGUF_Q6_K = 20,
+    GGUF_IQ3_S = 21,
 };
 
 struct GgufBlockShape {
@@ -47,6 +49,8 @@ struct GgufBlockShape {
     case QType::GGUF_IQ2_S: return {256, 82};
     case QType::GGUF_IQ1_M: return {256, 56};
     case QType::GGUF_MXFP4: return {32, 17};
+    case QType::GGUF_Q6_K: return {256, 210};
+    case QType::GGUF_IQ3_S: return {256, 110};
     default: return {};
     }
 }
