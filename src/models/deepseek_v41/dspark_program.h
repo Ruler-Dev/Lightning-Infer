@@ -71,6 +71,13 @@ public:
                              const std::array<std::span<const float>, 3>& target_residuals,
                              std::uint32_t tokens);
     DSparkDraft draft(std::int32_t last_committed_token, std::uint32_t maximum_drafts = 5);
+    // anchor_seeded false: the anchor is the token at position() whose target taps do not exist
+    // yet (it has not been fed to the target; batched verification feeds it together with the
+    // drafts). The block then starts at position() instead of position() - 1. A draft only
+    // attends the taps before its block position, so the proposals equal those of draft() after
+    // feeding the anchor and seeding its taps.
+    DSparkDraft draft(std::int32_t last_committed_token, std::uint32_t maximum_drafts,
+                      bool anchor_seeded);
     DSparkProgramState save_state() const;
     void restore_state(const DSparkProgramState& state);
     void reset();

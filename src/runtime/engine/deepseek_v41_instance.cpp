@@ -58,6 +58,7 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
     if (parsed.dspark.enabled) {
         dspark_active_ = parsed.dspark.active;
         dspark_fixed_draft_window_ = parsed.dspark.fixed_draft_window;
+        dspark_batched_ = parsed.dspark.batched;
         dspark_draft_tokens_ = options.speculative.draft_tokens
                                    ? options.speculative.draft_tokens : 5;
         const auto head_device = model.segments().back().device;
@@ -382,6 +383,7 @@ void DeepSeekV41Program::reload_runtime_options(const std::string& token) {
     native_->update_runtime_options(parsed.options);
     dspark_active_ = parsed.dspark.enabled && parsed.dspark.active;
     dspark_fixed_draft_window_ = parsed.dspark.fixed_draft_window;
+    dspark_batched_ = parsed.dspark.batched;
     profile_counters_ = parsed.profile_counters;
     profile_          = parsed.options.profile || profile_counters_;
     if (clear) { (void)recover_after_failure(true); }

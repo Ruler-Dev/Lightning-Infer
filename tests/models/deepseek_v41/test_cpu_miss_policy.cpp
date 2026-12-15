@@ -2,6 +2,7 @@
 #include "models/deepseek_v41/expert_state.h"
 
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
@@ -85,6 +86,50 @@ int main() {
         options.cpu_bytes_per_second = -1;
         rejects([&] { CpuMissPolicy invalid(options); });
         options.cpu_bytes_per_second = 0;
+        // Host mode: VRAM-resident experts always on the GPU; others on the CPU unless the
+        // upload is clearly cheaper; the sampled system load is ignored; the ggml prior is used.
+        {
+            auto host = options;
+            host.mode                  = CpuMissMode::host;
+            host.calibration_interval  = 0;
+            host.pcie_bytes_per_second = 28e9;
+            host.workers               = 11;
+            host.cpu_bytes_per_second  = ggml_cpu_bytes_per_second_prior(11);
+            require(ggml_cpu_bytes_per_second_prior(11) > fused_cpu_bytes_per_second_prior(11));
+            CpuMissPolicy policy(host);
+            const std::uint64_t bytes = 13'000'000, work = 3ULL * 4096 * 2048;
+            require(!policy.choose(bytes, work, true, true).cpu);
+            require(!policy.choose(bytes, work, true, false, .9).cpu);
+            const auto miss = policy.choose(bytes, work, false, true);
+            require(miss.cpu && !miss.budget_limited &&
+                    std::abs(miss.cpu_seconds - bytes / host.cpu_bytes_per_second) < 1e-12);
+            // A busy system (the lane's own workers) does not flip host-tier experts to uploads.
+            const auto busy = policy.choose(bytes, work, false, true, .95);
+            require(busy.cpu && std::abs(busy.cpu_seconds - miss.cpu_seconds) < 1e-15);
+            // Promotion budgets do not matter: nothing is promoted in this mode.
+            require(policy.choose(bytes, work, false, false).cpu);
+            // A slow CPU (tile kernel FLOP model, uncalibrated): upload is clearly cheaper.
+            auto slow = host;
+            slow.cpu_bytes_per_second = 0;
+            slow.cpu_gflops           = 3;
+            CpuMissPolicy tile(slow);
+            const auto upload = tile.choose(bytes, work, false, true);
+            require(!upload.cpu && upload.cpu_seconds > 2 * upload.upload_seconds);
+            slow.host_upload_advantage = 0; // never upload
+            CpuMissPolicy never(slow);
+            require(never.choose(bytes, work, false, true).cpu);
+            slow.host_upload_advantage = 1000;
+            CpuMissPolicy patient(slow);
+            require(patient.choose(bytes, work, false, true).cpu);
+            slow.host_upload_advantage  = 2;
+            slow.calibration_interval   = 4;
+            CpuMissPolicy calibrating_host(slow);
+            require(calibrating_host.choose(bytes, work, false, true).calibration);
+            require(!calibrating_host.choose(bytes, work, false, true).cpu);
+            require(!calibrating_host.choose(bytes, work, true, true).calibration);
+            slow.host_upload_advantage = -1;
+            rejects([&] { CpuMissPolicy invalid(slow); });
+        }
         CpuLoadMeter load;
         require(load.observe(100, 200, 100) == 0);
         require(load.observe(150, 250, 150) == .5);
@@ -104,7 +149,7 @@ int main() {
         const std::array invalid{first};
         rejects([&] { merge_expert_device_states(invalid, 2, 2); });
         std::puts(
-            "PASS CPU/upload costs, byte/time fallback, calibration/load, unified warm state");
+            "PASS CPU/upload costs, byte/time fallback, calibration/load, host mode, unified warm state");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

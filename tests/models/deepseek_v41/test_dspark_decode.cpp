@@ -833,8 +833,148 @@ void adapter_overhead_adaptation() {
 
 }
 
+// Batched rounds (DsparkDecodeCallbacks::anchor_in_verification): the anchor is not fed before
+// the round; verification feeds it with the drafts and returns one more row; the target keeps
+// the anchor and every emitted token but the last; append_target is never called.
+struct AnchoredFixture {
+    Fixture base;
+    std::int32_t anchor = 2;
+    State start;
+
+    AnchoredFixture() {
+        base.target = State{};
+        base.target.append(1);
+        base.draft_state = base.target;
+        start = base.target;
+    }
+
+    Callbacks callbacks(bool fixed_window) {
+        auto result = base.callbacks(fixed_window);
+        result.anchor_in_verification = true;
+        result.initial_logits = {};
+        result.verify_batch = [this](std::span<const std::int32_t> tokens) {
+            ++base.verify_calls;
+            DsparkVerification verification;
+            base.verified = {base.target};
+            base.target.append(anchor);
+            base.verified.push_back(base.target);
+            verification.next_logits.push_back(model_logits(base.target));
+            for (const auto token : tokens) {
+                base.target.append(token);
+                base.verified.push_back(base.target);
+                verification.next_logits.push_back(model_logits(base.target));
+            }
+            base.seconds += base.verify_cost;
+            base.hit("verify");
+            if (base.malformed_rows) { verification.next_logits.pop_back(); }
+            return verification;
+        };
+        result.append_target = [this](std::int32_t) {
+            ++base.append_calls;
+            throw std::runtime_error("anchored round appended a target token");
+        };
+        result.synchronize_draft = [this](std::span<const std::int32_t>) {
+            ++base.synchronize_calls;
+            base.draft_state = base.target;
+            base.hit("synchronize");
+        };
+        return result;
+    }
+
+    // The target after feeding the anchor and the first `fed` - 1 emitted tokens 3, 4, ...
+    State expected(std::size_t fed) const {
+        auto state = start;
+        if (fed) { state.append(anchor); }
+        for (std::size_t index = 0; index + 1 < fed; ++index) {
+            state.append(std::int32_t((3 + index) % 8));
+        }
+        return state;
+    }
+};
+
+void anchored_rounds() {
+    for (const bool fixed : {false, true}) {
+        for (std::size_t accepted = 0; accepted <= 5; ++accepted) {
+            AnchoredFixture fixture;
+            if (accepted < 5) { fixture.base.proposals[accepted] = 0; }
+            auto controller = fixture.base.controller();
+            auto callbacks = fixture.callbacks(fixed);
+            const auto result = controller.run(callbacks, fixture.base.limits());
+            std::vector<std::int32_t> tokens;
+            for (std::size_t index = 0; index <= accepted; ++index) {
+                tokens.push_back(std::int32_t((3 + index) % 8));
+            }
+            require(result.tokens == tokens && result.accepted == accepted &&
+                        result.drafted == 5, "anchored greedy prefix wrong");
+            require(fixture.base.target == fixture.expected(tokens.size()) &&
+                        fixture.base.draft_state == fixture.base.target,
+                    "anchored round kept a rejected column or lost an accepted one");
+            require(fixture.base.verify_calls == 1 && fixture.base.append_calls == 0,
+                    "anchored round must verify once and never append");
+            require(fixture.base.policy.draws == tokens.size(), "anchored sampler draws wrong");
+            const auto& counts = controller.counters();
+            require(counts.rounds == 1 && counts.emitted == tokens.size() &&
+                        counts.verify_calls == 1 && counts.rollback_seconds >= 0,
+                    "anchored counters wrong");
+        }
+    }
+    // Output/context boundaries: k <= available - 1 drafts, at most `available` tokens.
+    for (const bool context_boundary : {false, true}) {
+        for (std::size_t remaining = 1; remaining <= 7; ++remaining) {
+            AnchoredFixture fixture;
+            auto controller = fixture.base.controller();
+            auto callbacks = fixture.callbacks(false);
+            const auto limits =
+                context_boundary ? fixture.base.limits(100, fixture.start.tokens.size() + remaining)
+                                 : fixture.base.limits(remaining);
+            const auto result = controller.run(callbacks, limits);
+            const auto emitted = (std::min)(remaining, std::size_t(6));
+            require(result.tokens.size() == emitted, "anchored boundary overrun or lost output");
+            require(fixture.base.requested <= remaining - 1,
+                    "anchored verification exceeded its room");
+            require(fixture.base.target == fixture.expected(emitted),
+                    "anchored boundary retained a speculative column");
+            require(fixture.base.target.tokens.size() <= limits.context_capacity,
+                    "anchored round fed beyond the context");
+            if (remaining <= 6) {
+                require(result.stop == (context_boundary ? DsparkStop::Context
+                                                         : DsparkStop::OutputBudget),
+                        "anchored boundary stop reason wrong");
+            }
+        }
+    }
+    // Failures roll the target, the drafter and the policy back to the round start.
+    for (const auto* stage : {"draft", "verify", "select", "restore_target", "synchronize"}) {
+        AnchoredFixture fixture;
+        const auto initial_policy = fixture.base.policy;
+        fixture.base.failure_stage = stage;
+        auto controller = fixture.base.controller();
+        auto callbacks = fixture.callbacks(false);
+        fails([&] { (void)controller.run(callbacks, fixture.base.limits()); });
+        require(fixture.base.target == fixture.start && fixture.base.draft_state == fixture.start &&
+                    fixture.base.policy == initial_policy,
+                "anchored failure leaked speculative state");
+        require(controller.usable(), "anchored rollback must keep the controller usable");
+    }
+    AnchoredFixture malformed;
+    malformed.base.malformed_rows = true;
+    auto controller = malformed.base.controller();
+    auto callbacks = malformed.callbacks(false);
+    fails([&] { (void)controller.run(callbacks, malformed.base.limits()); },
+          "anchored verification must return proposals + 1 rows");
+    require(malformed.base.target == malformed.start, "malformed anchored rows leaked state");
+    // The classic round still requires its initial logits and append callback.
+    AnchoredFixture incomplete;
+    auto strict = incomplete.callbacks(false);
+    strict.anchor_in_verification = false;
+    auto classic = incomplete.base.controller();
+    fails([&] { (void)classic.run(strict, incomplete.base.limits()); },
+          "classic rounds need initial logits");
+}
+
 int main() {
     try {
+        anchored_rounds();
         greedy_prefixes(false);
         greedy_prefixes(true);
         boundaries(false);

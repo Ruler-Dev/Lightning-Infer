@@ -73,6 +73,11 @@ struct ProgramToggles {
     // (INFERNIX_DEEPSEEK_PREFILL_LOCAL_MOE).
     bool prefill_local_moe = false;
     bool verify_cpu_experts = true;
+    // Verification MoE: with verify_cpu_experts, every non-VRAM expert of a layer runs on the
+    // CPU lane (grouped columns) while this thread launches the shared expert and the VRAM
+    // experts; outputs and combine order unchanged (INFERNIX_DEEPSEEK_DSPARK_VERIFY_OVERLAP,
+    // default: the value of INFERNIX_DEEPSEEK_DSPARK_BATCHED).
+    bool verify_cpu_overlap = false;
     bool cpu_batch_reuse = false;
     bool attention_batch_fp64 = false;
     // Lean decode (Program::step only; INFERNIX_DEEPSEEK_LEAN_DECODE). Implies async_routing,
@@ -223,6 +228,14 @@ public:
     std::vector<float> step(std::int32_t token);
     std::vector<float> prefill(std::span<const std::int32_t> tokens);
     std::vector<std::vector<float>> verify_batch(std::span<const std::int32_t> drafts);
+    // Batched DSpark verification with truncation (verification_undo.h): feeds 1..6 columns
+    // (the round's unfed anchor, then its drafts) through the verification pass, returns one
+    // logit row per column and records what retain_verified needs. Any other state change
+    // discards the record.
+    std::vector<std::vector<float>> verify_columns(std::span<const std::int32_t> tokens);
+    // Keeps the first `keep` (1..n) columns of the last verify_columns pass, as if only those
+    // tokens had been fed: no replay. Rollback states saved after the kept prefix are invalid.
+    void retain_verified(std::uint32_t keep);
     std::uint32_t position() const noexcept;
     std::uint64_t expert_read_bytes() const noexcept;
     MemorySummary memory_summary() const;

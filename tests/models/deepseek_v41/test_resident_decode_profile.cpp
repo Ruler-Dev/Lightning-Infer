@@ -1264,6 +1264,12 @@ int self_test() {
           "CPU_BYTES_PER_SECOND_0 switchable");
     check(deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_DECODE_PIPELINE"), "WP3 pipeline");
     check(deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_LEAN_DECODE"), "lean decode switchable");
+    check(deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_DSPARK_BATCHED"),
+          "DSPARK_BATCHED switchable");
+    check(deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_DSPARK_VERIFY_OVERLAP"),
+          "DSPARK_VERIFY_OVERLAP switchable");
+    check(deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_CPU_HOST_UPLOAD_ADVANTAGE_1"),
+          "CPU_HOST_UPLOAD_ADVANTAGE_1 switchable");
     check(!deepseek_v41_runtime_switchable("INFERNIX_QWEN_PROFILE"), "foreign prefix");
 
     EngineOptions engine;
@@ -1287,6 +1293,20 @@ int self_test() {
     check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
           "LEAN_DECODE=2 rejected");
     values.erase("INFERNIX_DEEPSEEK_LEAN_DECODE");
+    check(!base.options.toggles.verify_cpu_overlap && !base.dspark.batched,
+          "batched DSpark rounds and verification overlap default off");
+    values["INFERNIX_DEEPSEEK_CPU_MISS_1"] = "host";
+    check(runtime::parse_deepseek_v41_environment(engine, fake)
+                  .options.segment_cpu_miss.at(1).mode == models::deepseek_v41::CpuMissMode::host,
+          "CPU_MISS_1=host parsed");
+    values.erase("INFERNIX_DEEPSEEK_CPU_MISS_1");
+    values["INFERNIX_DEEPSEEK_DSPARK_BATCHED"] = "1";
+    check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
+          "DSPARK_BATCHED=1 without a drafter rejected");
+    values["INFERNIX_DEEPSEEK_DSPARK_BATCHED"] = "2";
+    check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
+          "DSPARK_BATCHED=2 rejected");
+    values.erase("INFERNIX_DEEPSEEK_DSPARK_BATCHED");
     check(!base.profile_counters, "PROFILE_COUNTERS defaults to 0");
     check(base.keys.contains("INFERNIX_DEEPSEEK_CPU_WORKERS_1"), "per-segment key recorded");
     check(base.keys.contains("INFERNIX_DEEPSEEK_EXCLUSIVE_TIERS"), "construction key recorded");

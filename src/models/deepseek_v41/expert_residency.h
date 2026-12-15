@@ -179,6 +179,10 @@ public:
     // released frame. Falls back to load() with background promotions (their copy stream is not
     // the compute stream).
     std::array<Weight, 3> load(std::uint32_t layer, std::uint32_t expert, bool stream_ordered);
+    // The same load, but a miss is only streamed into the staging frame: no VRAM promotion, no
+    // demotion and no exchange (CPU_MISS=host decode uploads). A VRAM hit is unchanged.
+    std::array<Weight, 3> load(std::uint32_t layer, std::uint32_t expert, bool stream_ordered,
+                               bool hold_tiers);
     // Whether `address` lies inside the single landing frame that on_host() and load() reuse
     // for experts that no RAM frame holds (a caller must not keep such weights across a later
     // on_host() or load()).

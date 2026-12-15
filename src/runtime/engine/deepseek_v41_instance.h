@@ -7,6 +7,7 @@
 #include "runtime/engine/deepseek_v41_native_options.h"
 #include "runtime/engine/deepseek_v41_runtime_types.h"
 
+#include <chrono>
 #include <map>
 #include <optional>
 #include <string>
@@ -217,10 +218,16 @@ private:
     std::string runtime_reload_token_;
     void require_sequence(deepseek_v41_contract::SequenceHandle) const;
     deepseek_v41_contract::PendingBatch sample_pending(std::span<const float>);
+    // One INFERNIX_DEEPSEEK_DSPARK_BATCHED round (deepseek_v41_generation.cpp); nullopt when the
+    // controller requires an ordinary decode step.
+    std::optional<deepseek_v41_contract::PendingBatch>
+    decode_batched_round(std::chrono::steady_clock::time_point round_started,
+                         std::size_t remaining);
     const std::uint32_t capacity_;
     const std::uint32_t vocab_size_;
     bool dspark_active_ = false;
     bool dspark_fixed_draft_window_ = false;
+    bool dspark_batched_ = false; // INFERNIX_DEEPSEEK_DSPARK_BATCHED
     std::uint32_t dspark_draft_tokens_ = 5;
     std::unique_ptr<models::deepseek_v41::DSparkModel> dspark_model_;
     std::unique_ptr<models::deepseek_v41::DSparkProgram> dspark_;

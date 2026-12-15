@@ -547,7 +547,7 @@ struct DSparkProgram::Impl {
                    std::uint32_t block_position, Tensor& output);
     void moe(std::uint32_t block, const Tensor& input, Tensor& output);
     Tensor embeddings(std::int32_t anchor);
-    DSparkDraft draft(std::int32_t anchor, std::uint32_t maximum);
+    DSparkDraft draft(std::int32_t anchor, std::uint32_t maximum, bool anchor_seeded = true);
 };
 
 void DSparkProgram::Impl::seed(std::uint32_t begin, std::span<const float> means,
@@ -883,13 +883,17 @@ Tensor DSparkProgram::Impl::embeddings(std::int32_t anchor) {
     return output;
 }
 
-DSparkDraft DSparkProgram::Impl::draft(std::int32_t anchor, std::uint32_t maximum) {
+DSparkDraft DSparkProgram::Impl::draft(std::int32_t anchor, std::uint32_t maximum,
+                                       bool anchor_seeded) {
     require(!poisoned && next > 0 && anchor >= 0 && std::uint32_t(anchor) < config.vocab_size,
             "DSpark: draft requires a seeded, committed anchor");
     DSparkDraft result;
-    result.block_position = next - 1;
-    maximum = std::min({maximum, config.block_size, context - next});
-    if (maximum == 0 || context - next < config.block_size - 1) { return result; }
+    // The anchor's position: its taps are seeded (next - 1) or it is the next target position.
+    result.block_position = anchor_seeded ? next - 1 : next;
+    if (result.block_position >= context) { return result; }
+    const auto after = context - result.block_position; // positions from the anchor on
+    maximum = std::min({maximum, config.block_size, after - 1});
+    if (maximum == 0 || after < config.block_size) { return result; }
     require(history_begin <= result.block_position -
                 std::min(result.block_position, config.sliding_window),
             "DSpark: incomplete historical KV window; seed_rebase with retained target taps");
@@ -1017,9 +1021,14 @@ void DSparkProgram::seed_streams_rebase(
 }
 
 DSparkDraft DSparkProgram::draft(std::int32_t last_committed_token, std::uint32_t maximum_drafts) {
+    return draft(last_committed_token, maximum_drafts, true);
+}
+
+DSparkDraft DSparkProgram::draft(std::int32_t last_committed_token, std::uint32_t maximum_drafts,
+                                 bool anchor_seeded) {
     const DeviceGuard guard(impl_->device.device);
     try {
-        return impl_->draft(last_committed_token, maximum_drafts);
+        return impl_->draft(last_committed_token, maximum_drafts, anchor_seeded);
     } catch (...) {
         impl_->poisoned = true;
         if (impl_->expert_upload_pipeline) {

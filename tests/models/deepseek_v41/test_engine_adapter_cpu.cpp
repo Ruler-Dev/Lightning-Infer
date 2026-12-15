@@ -279,6 +279,33 @@ void sampling_and_contract() {
     require(native.cpu_miss.workers == 6 && native.segment_cpu_miss.size() == 2 &&
                 native.segment_cpu_miss[1].mode == models::deepseek_v41::CpuMissMode::upload,
             "global and segment CPU options");
+    {
+        // CPU_MISS=host per segment with the ggml bandwidth prior and the upload advantage.
+        environment["INFERNIX_DEEPSEEK_CPU_MISS_1"]                  = "host";
+        environment["INFERNIX_DEEPSEEK_CPU_GGML"]                    = "1";
+        environment["INFERNIX_DEEPSEEK_CPU_WORKERS_1"]               = "11";
+        environment["INFERNIX_DEEPSEEK_CPU_HOST_UPLOAD_ADVANTAGE_1"] = "3";
+        const auto host = runtime::deepseek_v41_native_options(engine, read);
+        const auto& segment = host.segment_cpu_miss.at(1);
+        require(segment.mode == models::deepseek_v41::CpuMissMode::host && segment.ggml_kernel &&
+                    segment.workers == 11 && segment.host_upload_advantage == 3 &&
+                    segment.cpu_bytes_per_second ==
+                        models::deepseek_v41::ggml_cpu_bytes_per_second_prior(11) &&
+                    host.segment_cpu_miss.at(0).mode ==
+                        models::deepseek_v41::CpuMissMode::automatic &&
+                    host.segment_cpu_miss.at(0).host_upload_advantage == 2,
+                "CPU_MISS=host takes the ggml prior and its own upload advantage");
+        require(runtime::deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_CPU_HOST_UPLOAD_ADVANTAGE") &&
+                    runtime::deepseek_v41_runtime_switchable(
+                        "INFERNIX_DEEPSEEK_CPU_HOST_UPLOAD_ADVANTAGE_1"),
+                "host upload advantage is a runtime CPU option");
+        environment["INFERNIX_DEEPSEEK_CPU_HOST_UPLOAD_ADVANTAGE_1"] = "-1";
+        rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
+        environment["INFERNIX_DEEPSEEK_CPU_MISS_1"] = "upload";
+        environment.erase("INFERNIX_DEEPSEEK_CPU_GGML");
+        environment.erase("INFERNIX_DEEPSEEK_CPU_WORKERS_1");
+        environment.erase("INFERNIX_DEEPSEEK_CPU_HOST_UPLOAD_ADVANTAGE_1");
+    }
     require(native.profile && native.profile_attention_ops,
             "per-op GPU profiling enables the existing synchronization boundary");
     require(native.fast_experts && native.fast_dense && native.cpu_miss.fast_blocks &&

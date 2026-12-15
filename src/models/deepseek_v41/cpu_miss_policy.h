@@ -8,7 +8,15 @@
 
 namespace infernix::models::deepseek_v41 {
 
-enum class CpuMissMode { disabled, automatic, cpu, upload };
+// disabled: no CPU experts. automatic: cost policy per miss (observed system load included,
+// reuse promotions allowed). cpu: every route of the segment on the CPU, VRAM-resident ones
+// included. upload: never the CPU. host (INFERNIX_DEEPSEEK_CPU_MISS[_n]=host): a VRAM-resident
+// expert always runs on the GPU; any other expert runs on the CPU (the decode CPU lane) unless
+// the cost model clearly favors an upload (CPU estimate above host_upload_advantage x the upload
+// estimate). The estimate ignores the sampled system load (the lane's own workers would inflate
+// it); a host-mode upload is streamed without moving any expert between tiers (no promotion, no
+// demotion; ExpertResidency::load(..., hold_tiers)).
+enum class CpuMissMode { disabled, automatic, cpu, upload, host };
 
 // CPU expert workers per call, caller included (cpu::canonical_projection_max_workers).
 inline constexpr std::uint32_t cpu_miss_max_workers = 11;
@@ -52,6 +60,10 @@ struct CpuMissOptions {
     // INFERNIX_DEEPSEEK_CPU_GGML: ggml (Q8 activation, integer dot) CPU expert kernel; not
     // bitwise canonical; takes precedence over fused_kernel.
     bool ggml_kernel = false;
+    // Host mode only: an expert that is not VRAM-resident is uploaded instead of computed on the
+    // CPU only when cpu_seconds > host_upload_advantage * upload_seconds; 0 never uploads.
+    // INFERNIX_DEEPSEEK_CPU_HOST_UPLOAD_ADVANTAGE[_n].
+    double host_upload_advantage = 2;
 };
 
 class CpuMissPolicy {
@@ -69,7 +81,8 @@ public:
             !std::isfinite(options.cpu_margin) || options.cpu_margin <= 0 ||
             options.cpu_margin > 1 || !options.workers ||
             options.workers > cpu_miss_max_workers ||
-            !std::isfinite(options.cpu_bytes_per_second) || options.cpu_bytes_per_second < 0) {
+            !std::isfinite(options.cpu_bytes_per_second) || options.cpu_bytes_per_second < 0 ||
+            !std::isfinite(options.host_upload_advantage) || options.host_upload_advantage < 0) {
             throw std::invalid_argument("DeepSeek CPU miss: invalid cost options");
         }
     }
@@ -81,7 +94,11 @@ public:
             throw std::invalid_argument("DeepSeek CPU miss: invalid workload");
         }
         const double operations = 2.0 * static_cast<double>(multiply_adds);
-        const double load       = std::max(options_.cpu_load, observed_load);
+        // Host mode: the lane's own CPU workers dominate the sampled system load, so only the
+        // configured load counts (otherwise the estimate would feed back into uploads).
+        const double load = options_.mode == CpuMissMode::host
+                                ? options_.cpu_load
+                                : std::max(options_.cpu_load, observed_load);
         Decision result;
         const double available = std::max(0.05, 1 - load);
         result.cpu_seconds     = options_.cpu_bytes_per_second > 0
@@ -99,6 +116,14 @@ public:
             return result;
         }
         if (device_resident) { return result; }
+        if (options_.mode == CpuMissMode::host) {
+            result.calibration =
+                options_.calibration_interval && (misses_++ % options_.calibration_interval == 0);
+            result.cpu = result.calibration || options_.host_upload_advantage <= 0 ||
+                         result.cpu_seconds <=
+                             result.upload_seconds * options_.host_upload_advantage;
+            return result;
+        }
         result.budget_limited = !promotion_allowed;
         result.calibration =
             options_.calibration_interval && (misses_++ % options_.calibration_interval == 0);

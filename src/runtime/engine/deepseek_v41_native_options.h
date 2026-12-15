@@ -23,6 +23,11 @@ struct DeepSeekDSparkOptions {
     bool active = true;
     bool fixed_draft_window = false;
     bool expert_upload_pipeline = false;
+    // Batched rounds (INFERNIX_DEEPSEEK_DSPARK_BATCHED): the round's unfed anchor and its drafts
+    // are verified in one pass (Program::verify_columns), rejected columns are truncated
+    // (Program::retain_verified) instead of restored and replayed, and the last emitted token
+    // stays unfed as the next round's anchor (no separate anchor decode step).
+    bool batched = false;
     std::filesystem::path path;
 };
 
@@ -33,6 +38,10 @@ inline DeepSeekDSparkOptions deepseek_v41_dspark_options(
     const auto active = environment("INFERNIX_DEEPSEEK_DSPARK_ACTIVE");
     const auto fixed = environment("INFERNIX_DEEPSEEK_DSPARK_FIXED_WINDOW");
     const auto upload = environment("INFERNIX_DEEPSEEK_DSPARK_UPLOAD_PIPELINE");
+    const auto batched = environment("INFERNIX_DEEPSEEK_DSPARK_BATCHED");
+    if (batched && *batched != "0" && *batched != "1") {
+        throw std::invalid_argument("INFERNIX_DEEPSEEK_DSPARK_BATCHED must be 0 or 1");
+    }
     if (enabled && *enabled != "0" && *enabled != "1") {
         throw std::invalid_argument("INFERNIX_DEEPSEEK_DSPARK must be 0 or 1");
     }
@@ -60,6 +69,10 @@ inline DeepSeekDSparkOptions deepseek_v41_dspark_options(
     result.active = !active || *active == "1";
     result.fixed_draft_window = fixed && *fixed == "1";
     result.expert_upload_pipeline = upload ? *upload == "1" : result.enabled;
+    result.batched = batched && *batched == "1";
+    if (result.batched && !result.enabled) {
+        throw std::invalid_argument("DeepSeek DSpark batched rounds require a loaded drafter");
+    }
     if (path) { result.path = *path; }
     if (result.enabled && result.path.empty()) {
         throw std::invalid_argument("DeepSeek DSpark requires a drafter path");
@@ -126,9 +139,11 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
                 cpu.mode = native::CpuMissMode::cpu;
             } else if (*mode == "upload") {
                 cpu.mode = native::CpuMissMode::upload;
+            } else if (*mode == "host") {
+                cpu.mode = native::CpuMissMode::host;
             } else {
                 throw std::invalid_argument(
-                    "DeepSeek CPU_MISS must be disabled/automatic/cpu/upload");
+                    "DeepSeek CPU_MISS must be disabled/automatic/cpu/upload/host");
             }
         }
         cpu.pcie_bytes_per_second =
@@ -138,6 +153,8 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         cpu.cpu_load   = real_value(key("CPU_LOAD"), cpu.cpu_load);
         cpu.cpu_margin = real_value(key("CPU_MARGIN"), cpu.cpu_margin);
         cpu.fast_blocks = flag(key("CPU_FAST_BLOCKS"), cpu.fast_blocks);
+        cpu.host_upload_advantage =
+            real_value(key("CPU_HOST_UPLOAD_ADVANTAGE"), cpu.host_upload_advantage);
         const auto calibration =
             unsigned_value(key("CPU_CALIBRATION_INTERVAL"), cpu.calibration_interval);
         const auto workers = unsigned_value(key("CPU_WORKERS"), cpu.workers);
@@ -151,7 +168,7 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         if (cpu.pcie_bytes_per_second < 0 || cpu.cpu_gflops <= 0 || cpu.gpu_gflops <= 0 ||
             cpu.cpu_load < 0 || cpu.cpu_load > 1 || cpu.cpu_margin <= 0 || cpu.cpu_margin > 1 ||
             !workers || workers > native::cpu_miss_max_workers || calibration > UINT32_MAX ||
-            cpu.cpu_bytes_per_second < 0) {
+            cpu.cpu_bytes_per_second < 0 || cpu.host_upload_advantage < 0) {
             throw std::invalid_argument("DeepSeek CPU miss environment option outside its domain");
         }
         cpu.workers              = static_cast<std::uint32_t>(workers);
@@ -290,6 +307,8 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
                 "INFERNIX_DEEPSEEK_DSPARK_VERIFY_CPU_EXPERTS must be 0 or 1");
         }
         toggles.verify_cpu_experts = !verify_cpu_experts || *verify_cpu_experts == "1";
+        toggles.verify_cpu_overlap = flag("INFERNIX_DEEPSEEK_DSPARK_VERIFY_OVERLAP",
+                                          flag("INFERNIX_DEEPSEEK_DSPARK_BATCHED", false));
         const auto batch_reuse = environment("INFERNIX_DEEPSEEK_CPU_BATCH_REUSE");
         if (batch_reuse && *batch_reuse != "0" && *batch_reuse != "1") {
             throw std::invalid_argument("INFERNIX_DEEPSEEK_CPU_BATCH_REUSE must be 0 or 1");
@@ -381,21 +400,22 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
     key.remove_prefix(prefix.size());
     // CPU_FUSED (WP1) and CPU_GGML are process-wide; update_runtime_options sets the CPU library
     // default kernel.
-    static constexpr std::array<std::string_view, 15> global{
+    static constexpr std::array<std::string_view, 16> global{
         "PROFILE",          "PROFILE_COUNTERS",          "FAST_EXPERTS",       "FAST_DENSE",
         "REUSE_PROMOTIONS", "BATCH_BORROWED_DECODE",     "CHECK_LAYER_FINITE", "CPU_FUSED",
         "GEMV_V2",          "ATTENTION_FP64_PARTITIONED", "ATTENTION_FP32", "DSPARK_ACTIVE", "DSPARK_FIXED_WINDOW",
-        "DSPARK_UPLOAD_PIPELINE", "CPU_GGML"};
-    static constexpr std::array<std::string_view, 10> per_segment{
+        "DSPARK_UPLOAD_PIPELINE", "CPU_GGML", "DSPARK_BATCHED"};
+    static constexpr std::array<std::string_view, 11> per_segment{
         "CPU_MISS",   "CPU_WORKERS", "CPU_FAST_BLOCKS",          "CPU_GFLOPS",           "GPU_GFLOPS",
         "CPU_LOAD",   "CPU_MARGIN",  "CPU_CALIBRATION_INTERVAL", "PCIE_BYTES_PER_SECOND",
-        "CPU_BYTES_PER_SECOND"};
+        "CPU_BYTES_PER_SECOND", "CPU_HOST_UPLOAD_ADVANTAGE"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 12> schedule{
+    static constexpr std::array<std::string_view, 13> schedule{
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
         "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
-        "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64", "LEAN_DECODE"};
+        "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64", "LEAN_DECODE",
+        "DSPARK_VERIFY_OVERLAP"};
     if (std::find(schedule.begin(), schedule.end(), key) != schedule.end()) { return true; }
     for (const auto name : per_segment) {
         if (key == name) { return true; }

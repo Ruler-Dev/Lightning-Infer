@@ -480,6 +480,9 @@ struct ExpertResidency::Impl {
 
     // Lean decode (ExpertResidency::load(..., true)): set for the duration of one load.
     bool stream_ordered = false;
+    // ExpertResidency::load(..., hold_tiers = true): set for the duration of one load; a miss is
+    // streamed without any tier move.
+    bool hold_tiers = false;
 
     void settle() {
         if (!stream_ordered || mover) {
@@ -722,7 +725,7 @@ struct ExpertResidency::Impl {
                 guarded.push_back(key);
             }
         }
-        const bool may_promote = !prompt_phase() && promotion_budget.admits(bytes);
+        const bool may_promote = !prompt_phase() && !hold_tiers && promotion_budget.admits(bytes);
         if (prompt_phase()) {
             ++counters.prompt_frozen;
         } else if (!may_promote) {
@@ -830,7 +833,7 @@ struct ExpertResidency::Impl {
         }
         ++counters.requests;
         if (!result.frame) {
-            if (mover && !prompt_phase()) { mover->note(selected); }
+            if (mover && !prompt_phase() && !hold_tiers) { mover->note(selected); }
             return weights(record, staging_bytes);
         }
         ++counters.promotion_count;
@@ -916,12 +919,14 @@ struct ExpertResidency::Impl {
             return weights(record, static_cast<std::byte*>(resident.p) + hit->offset);
         }
         if (options.exclusive_tiers) {
-            if (!retain_only && (options.transactional_exchange || prompt_phase() || mover)) {
+            if (!retain_only &&
+                (options.transactional_exchange || prompt_phase() || mover || hold_tiers)) {
                 return load_transactional(selected, record, protect);
             }
             return load_exclusive(selected, record, protect, retain_only);
         }
-        const bool promotion_allowed = !prompt_phase() && promotion_budget.admits(sizes[selected]);
+        const bool promotion_allowed =
+            !prompt_phase() && !hold_tiers && promotion_budget.admits(sizes[selected]);
         std::optional<ExpertClassCache::Lease> destination;
         if (promotion_allowed) {
             destination = gpu_cache->reserve(selected, protect);
@@ -1175,6 +1180,17 @@ std::array<Weight, 3> ExpertResidency::load(std::uint32_t layer, std::uint32_t e
         ~Ordered() { impl.stream_ordered = false; }
     } ordered{*impl_};
     return *impl_->load(layer, expert);
+}
+
+std::array<Weight, 3> ExpertResidency::load(std::uint32_t layer, std::uint32_t expert,
+                                            bool stream_ordered, bool hold_tiers) {
+    if (!hold_tiers) { return load(layer, expert, stream_ordered); }
+    struct Hold {
+        Impl& impl;
+        explicit Hold(Impl& target) : impl(target) { impl.hold_tiers = true; }
+        ~Hold() { impl.hold_tiers = false; }
+    } hold{*impl_};
+    return load(layer, expert, stream_ordered);
 }
 
 bool ExpertResidency::landing_contains(const void* address) const noexcept {

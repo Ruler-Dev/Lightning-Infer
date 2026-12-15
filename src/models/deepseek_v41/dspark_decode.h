@@ -43,6 +43,14 @@ struct DsparkDecodeCallbacks {
     bool supports_batch_verification = false;
     bool supports_policy = false;
     bool fixed_draft_window = false;
+    // Batched round (INFERNIX_DEEPSEEK_DSPARK_BATCHED): the anchor (the previous round's last
+    // token) has not been fed to the target. verify_batch feeds it together with the drafts and
+    // returns proposals.size() + 1 rows: row 0 follows the anchor, row i + 1 follows draft i.
+    // initial_logits is unused. After selection restore_target(state, n) keeps the first n
+    // verification columns (n = emitted tokens: the anchor and every emitted token except the
+    // last; 0 restores the round start) and append_target is never called: the round's last
+    // token is the next round's anchor.
+    bool anchor_in_verification = false;
     std::span<const float> initial_logits;
     std::function<TargetState()> snapshot_target;
     std::function<void(const TargetState&, std::size_t)> restore_target;
@@ -73,7 +81,9 @@ struct DsparkDecodeCounters {
     std::uint64_t cancellations = 0, failures = 0, rollbacks = 0, rollback_failures = 0;
     std::array<std::uint64_t, 5> proposed_at{};
     std::array<std::uint64_t, 5> accepted_at{};
-    double draft_seconds = 0, verify_seconds = 0, round_seconds = 0;
+    // rollback_seconds: restore_target, append_target, restore_draft and synchronize_draft of a
+    // completed round (the truncation or replay after verification).
+    double draft_seconds = 0, verify_seconds = 0, round_seconds = 0, rollback_seconds = 0;
 };
 
 class DsparkRollbackError : public std::runtime_error {
@@ -142,18 +152,22 @@ public:
             ++counters_.fallback_rounds;
             return stopped(DsparkStop::OrdinaryDecodeRequired);
         }
+        const bool anchored = callbacks.anchor_in_verification;
         if (!callbacks.snapshot_target || !callbacks.restore_target || !callbacks.snapshot_draft ||
             !callbacks.restore_draft || !callbacks.snapshot_policy || !callbacks.restore_policy ||
             !callbacks.draft || !callbacks.verify_batch || !callbacks.select ||
-            !callbacks.append_target || !callbacks.synchronize_draft ||
-            callbacks.initial_logits.empty()) {
+            (!anchored && !callbacks.append_target) || !callbacks.synchronize_draft ||
+            (!anchored && callbacks.initial_logits.empty())) {
             throw std::invalid_argument("DSpark incomplete transactional callbacks");
         }
         const auto available = (std::min)(limits.output_remaining,
                                           limits.context_capacity - limits.position);
+        // Anchored: k drafts need k + 1 verification columns (the anchor first) and may emit
+        // k + 1 tokens, so k <= available - 1 (available >= 1 here).
+        const auto draft_room = anchored ? available - 1 : available;
         const auto requested = callbacks.fixed_draft_window
-                                   ? (std::min)(available, maximum_draft_)
-                                   : choose_draft_length(available);
+                                   ? (std::min)(draft_room, maximum_draft_)
+                                   : choose_draft_length(draft_room);
         std::optional<TargetState> target;
         std::optional<DraftState> draft_state;
         std::optional<PolicyState> policy;
@@ -204,14 +218,38 @@ public:
             }
             const auto eos = std::find(proposals.begin(), proposals.end(), limits.eos_token);
             if (eos != proposals.end()) { proposals.erase(eos + 1, proposals.end()); }
-            const auto vocabulary = callbacks.initial_logits.size();
+            if (anchored && proposals.size() > draft_room) {
+                throw std::runtime_error("DSpark draft exceeds the verification room");
+            }
+            DsparkVerification verification;
+            double verify_seconds = 0;
+            const auto verify = [&] {
+                const double verify_begin = now();
+                ++counters_.verify_calls;
+                verification = callbacks.verify_batch(proposals);
+                verify_seconds = elapsed(verify_begin, now());
+                check_cancelled();
+                if (verification.next_logits.size() != proposals.size() + (anchored ? 1 : 0)) {
+                    throw std::runtime_error("DSpark requires one next-logit row per draft token");
+                }
+            };
+            if (anchored) { verify(); }
+            const auto vocabulary = anchored ? verification.next_logits.front().size()
+                                             : callbacks.initial_logits.size();
+            if (!vocabulary) { throw std::runtime_error("DSpark empty target vocabulary"); }
             for (const auto token : proposals) {
                 if (static_cast<std::size_t>(token) >= vocabulary) {
                     throw std::runtime_error("DSpark draft token outside target vocabulary");
                 }
             }
-            DsparkVerification verification;
-            double verify_seconds = 0;
+            const auto check_rows = [&] {
+                for (const auto& row : verification.next_logits) {
+                    if (row.empty() || row.size() != vocabulary) {
+                        throw std::runtime_error("DSpark inconsistent verification vocabulary");
+                    }
+                }
+            };
+            if (anchored) { check_rows(); }
             DsparkDecodeResult result;
             result.drafted = proposals.size();
             for (std::size_t index = 0; index <= proposals.size(); ++index) {
@@ -221,23 +259,13 @@ public:
                     result.stop = DsparkStop::Grammar;
                     break;
                 }
-                if (index == 1) {
-                    const double verify_begin = now();
-                    ++counters_.verify_calls;
-                    verification = callbacks.verify_batch(proposals);
-                    verify_seconds = elapsed(verify_begin, now());
-                    check_cancelled();
-                    if (verification.next_logits.size() != proposals.size()) {
-                        throw std::runtime_error("DSpark requires one next-logit row per draft token");
-                    }
-                    for (const auto& row : verification.next_logits) {
-                        if (row.empty() || row.size() != vocabulary) {
-                            throw std::runtime_error("DSpark inconsistent verification vocabulary");
-                        }
-                    }
+                if (index == 1 && !anchored) {
+                    verify();
+                    check_rows();
                 }
-                const auto row = index == 0 ? callbacks.initial_logits :
-                    std::span<const float>(verification.next_logits[index - 1]);
+                const auto row = anchored ? std::span<const float>(verification.next_logits[index])
+                                 : index == 0 ? callbacks.initial_logits
+                                              : std::span<const float>(verification.next_logits[index - 1]);
                 const auto token = callbacks.select(row, result.tokens);
                 if (token < 0 || static_cast<std::size_t>(token) >= vocabulary) {
                     throw std::runtime_error("DSpark selector returned invalid token");
@@ -257,15 +285,23 @@ public:
                 if (!accepted) { break; }
             }
             check_cancelled();
-            const auto verified_prefix = verification.next_logits.empty() ? 0 : result.accepted;
-            callbacks.restore_target(*target, verified_prefix);
-            if (result.tokens.size() > verified_prefix) {
-                check_cancelled();
-                callbacks.append_target(result.tokens.back());
+            const double rollback_begin = now();
+            if (anchored) {
+                // Fed: the anchor and every emitted token but the last (the next anchor).
+                callbacks.restore_target(*target, result.tokens.size());
+            } else {
+                const auto verified_prefix =
+                    verification.next_logits.empty() ? 0 : result.accepted;
+                callbacks.restore_target(*target, verified_prefix);
+                if (result.tokens.size() > verified_prefix) {
+                    check_cancelled();
+                    callbacks.append_target(result.tokens.back());
+                }
             }
             check_cancelled();
             callbacks.restore_draft(*draft_state);
             callbacks.synchronize_draft(result.tokens);
+            const double rollback_seconds = elapsed(rollback_begin, now());
             check_cancelled();
             if (result.stop == DsparkStop::None && callbacks.grammar_finished &&
                 callbacks.grammar_finished(result.tokens)) {
@@ -289,6 +325,7 @@ public:
             counters_.bonuses += result.bonus;
             counters_.draft_seconds += draft_seconds;
             counters_.verify_seconds += verify_seconds;
+            counters_.rollback_seconds += rollback_seconds;
             counters_.round_seconds += seconds;
             for (std::size_t index = 0; index < result.drafted; ++index) {
                 ++counters_.proposed_at[index];
