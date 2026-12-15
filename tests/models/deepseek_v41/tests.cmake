@@ -250,3 +250,9 @@ if(MSVC)
 endif()
 set_tests_properties(infernix_deepseek_v41_dspark_forward_test PROPERTIES
   LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 300)
+# ds4-imported routed-expert kernels vs ExpertBlock: bandwidth + numerics (synthetic blocks).
+infernix_add_test(infernix_deepseek_v41_ds4_experts_bench
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/bench_ds4_experts.cu"
+  LIBRARIES infernix_model_runtime infernix_deepseek_ds4_experts infernix_ops)
+set_tests_properties(infernix_deepseek_v41_ds4_experts_bench PROPERTIES
+  LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 600)

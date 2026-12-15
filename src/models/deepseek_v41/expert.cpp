@@ -1,5 +1,7 @@
 #include "models/deepseek_v41/expert.h"
 
+#include "models/deepseek_v41/ds4_experts.h"
+
 #include "infernix/ops/moe_gates.h"
 #include "infernix/ops/projection_fp32.h"
 #include "ops/gguf_decode_fast/gemv_v2.h"
@@ -8,6 +10,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace infernix::models::deepseek_v41 {
 namespace {
@@ -51,6 +54,19 @@ void ExpertBlock::execute(const Tensor& input, Tensor& gate_up, Tensor& activati
     matrix(gate_up, DType::FP32, 2 * width, tokens);
     matrix(activation, DType::BF16, width, tokens);
     matrix(output, DType::FP32, hidden, tokens);
+    // INFERNIX_DEEPSEEK_DS4_EXPERTS=1: ds4 Q8_1 integer-dot kernels (not bitwise; see
+    // ds4_experts.h). The gate_up scratch [2W, T] FP32 doubles as their Q8_1 workspace.
+    // A single T=1 expert stays on GEMV v2 when it is on (measured equal or faster alone; the
+    // ds4 gain at T=1 comes from running a layer's experts together, see program.cpp).
+    if (ds4_experts_enabled() && tokens <= 48 && (tokens > 1 || gemv_v2_mode == 0) &&
+        ds4_experts_supported(gate_, down_)) {
+        const Ds4ExpertWeights one{&gate_, &up_, &down_};
+        std::vector<Ds4ExpertWeights> columns(static_cast<std::size_t>(tokens), one);
+        if (ds4_routed_experts(input, columns, 1, nullptr, limit_, gate_up.data,
+                               std::size_t(gate_up.bytes()), output, stream)) {
+            return;
+        }
+    }
     const auto project = [&](const Tensor& source, const Weight& weight, Tensor& target) {
         const bool shape =
             (weight.n == 2304 && weight.k == 5120) || (weight.n == 5120 && weight.k == 2304);

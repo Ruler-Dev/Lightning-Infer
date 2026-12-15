@@ -38,6 +38,7 @@
 #include "core/arena.h"
 #include "models/deepseek_v41/cpu_lane.h"
 #include "models/deepseek_v41/decode_lean.h"
+#include "models/deepseek_v41/ds4_experts.h"
 #include "models/deepseek_v41/verification_undo.h"
 #include "ops/manifold_hyper_connection/residual_finite.h"
 
@@ -1898,6 +1899,47 @@ struct SegmentExecution {
             });
             done[route] = 1;
         };
+        // INFERNIX_DEEPSEEK_DS4_EXPERTS=1: the layer's not yet run VRAM-resident GPU routes in
+        // one ds4 launch set (Q8_1 integer dots, not bitwise), each into its own column; the
+        // route-order combine below is unchanged. Hit loads touch no landing frame, and the
+        // kernels are issued before any later load of this layer can write a VRAM frame.
+        const auto run_resident_gpus = [&] {
+            if (!ds4_experts_enabled() || !residency) { return; }
+            std::vector<std::uint32_t> group;
+            for (std::uint32_t route = 0; route < top_k; ++route) {
+                if (kinds[route] == Kind::gpu && !done[route] &&
+                    residency->device_resident(layer, static_cast<std::uint32_t>(chosen[route]))) {
+                    group.push_back(route);
+                }
+            }
+            if (group.size() < 2) { return; }
+            std::vector<ExpertBlock> blocks;
+            std::vector<Ds4ExpertWeights> experts;
+            std::vector<Tensor> slots;
+            std::vector<Tensor*> columns;
+            blocks.reserve(group.size());
+            slots.reserve(group.size());
+            for (const auto route : group) {
+                blocks.push_back(expert(layer, static_cast<std::uint32_t>(chosen[route]),
+                                        hold_decode_tiers()));
+                slots.push_back(column(route));
+            }
+            for (std::size_t n = 0; n < group.size(); ++n) {
+                experts.push_back({&blocks[n].gate(), &blocks[n].up(), &blocks[n].down()});
+                columns.push_back(&slots[n]);
+            }
+            const auto bytes = ds4_experts_workspace_bytes(
+                int(c.hidden_size), int(c.moe_intermediate_size), 1, int(group.size()));
+            auto scratch = workspace.alloc(DType::FP32, {int((bytes + 3) / 4)});
+            bool ran     = false;
+            timed(counters.routed_compute_seconds, [&] {
+                ran = ds4_expert_columns(input, experts, columns, c.swiglu_limit, scratch.data,
+                                         scratch.bytes(), stream());
+            });
+            if (ran) {
+                for (const auto route : group) { done[route] = 1; }
+            }
+        };
         const auto work = cpu_expert_work(input);
         const auto observe_cpu = [&](double seconds) {
             counters.cpu_miss_seconds += seconds;
@@ -1956,8 +1998,9 @@ struct SegmentExecution {
                     lane_seconds = compute(weights_on_host, index[first_cpu]);
                 });
                 CpuLaneJoin join(thread);
+                run_resident_gpus();
                 for (std::uint32_t route = 0; route < top_k; ++route) {
-                    if (kinds[route] == Kind::gpu &&
+                    if (kinds[route] == Kind::gpu && !done[route] &&
                         residency->device_resident(layer,
                                                    static_cast<std::uint32_t>(chosen[route]))) {
                         run_gpu(route);
@@ -2022,14 +2065,17 @@ struct SegmentExecution {
                         });
                     }
                     CpuLaneJoin join(thread);
+                    run_resident_gpus();
                     std::size_t launched = 0;
                     for (; launched < gpu_order.size() && resident[gpu_order[launched]];
                          ++launched) {
-                        run_gpu(gpu_order[launched]);
+                        if (!done[gpu_order[launched]]) { run_gpu(gpu_order[launched]); }
                     }
                     device.flush();
                     run_remote();
-                    for (; launched < gpu_order.size(); ++launched) { run_gpu(gpu_order[launched]); }
+                    for (; launched < gpu_order.size(); ++launched) {
+                        if (!done[gpu_order[launched]]) { run_gpu(gpu_order[launched]); }
+                    }
                     device.flush();
                     const auto waited = std::chrono::steady_clock::now();
                     join.wait();
@@ -2058,6 +2104,7 @@ struct SegmentExecution {
                                    });
             }
         };
+        run_resident_gpus();
         if (!staging) {
             for (std::uint32_t route = 0; route < top_k; ++route) { run_route(route); }
         } else {

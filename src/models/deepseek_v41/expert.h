@@ -14,6 +14,11 @@ public:
     void execute(const Tensor& input, Tensor& gate_up, Tensor& activation, Tensor& output,
                  cudaStream_t stream, int gemv_v2_mode = 0) const;
 
+    const Weight& gate() const noexcept { return gate_; }
+    const Weight& up() const noexcept { return up_; }
+    const Weight& down() const noexcept { return down_; }
+    float limit() const noexcept { return limit_; }
+
 private:
     Weight gate_, up_, down_;
     float limit_;

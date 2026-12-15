@@ -10,6 +10,14 @@ target_link_libraries(infernix_model_loading PUBLIC infernix_artifact infernix_t
 
 include(deepseek_v41/cpu/sources.cmake)
 
+# ds4-imported routed-expert kernels (INFERNIX_DEEPSEEK_DS4_EXPERTS=1, third_party/ds4/IMPORTS.md).
+add_library(infernix_deepseek_ds4_experts STATIC deepseek_v41/ds4_experts.cu)
+infernix_internal_includes(infernix_deepseek_ds4_experts)
+infernix_cuda_non_rdc_archive(infernix_deepseek_ds4_experts)
+target_include_directories(infernix_deepseek_ds4_experts PUBLIC
+  "${PROJECT_SOURCE_DIR}/third_party" "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
+target_link_libraries(infernix_deepseek_ds4_experts PRIVATE infernix_core infernix_cuda_runtime)
+
 add_library(infernix_model_runtime STATIC)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/engram.cpp)
 target_sources(infernix_model_runtime PRIVATE deepseek_v41/compressor.cpp)
@@ -30,6 +38,7 @@ target_sources(infernix_model_runtime PRIVATE deepseek_v41/program.cpp
 target_include_directories(infernix_model_runtime PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
 infernix_internal_includes(infernix_model_runtime)
 target_link_libraries(infernix_model_runtime PRIVATE infernix_deepseek_canonical_cpu)
+target_link_libraries(infernix_model_runtime PUBLIC infernix_deepseek_ds4_experts)
 target_link_libraries(infernix_model_runtime
   PUBLIC infernix_model_loading infernix_ops infernix_runtime_support
   PRIVATE infernix_media_decode infernix_jinja infernix_grammar infernix_xgrammar)
