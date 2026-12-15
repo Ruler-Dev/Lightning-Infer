@@ -37,6 +37,7 @@
 
 #include "core/arena.h"
 #include "models/deepseek_v41/cpu_lane.h"
+#include "models/deepseek_v41/decode_lean.h"
 #include "ops/manifold_hyper_connection/residual_finite.h"
 
 #include <algorithm>
@@ -443,6 +444,19 @@ struct SegmentExecution {
     std::uint32_t lookahead_layer     = 0;
     bool lookahead_enqueued           = false;
     std::vector<std::vector<std::int32_t>> lookahead_routes;
+    // ---- lean decode state (ProgramToggles::lean_decode) ----------------------------------------
+    // lean_step: set by Program::step for the duration of one lean step (prefill and verification
+    // keep their schedule). Engram rows of the token are staged in engram_stage_host (pinned) and
+    // uploaded to engram_stage_device in one copy behind engram_stage_event; engram_staged marks
+    // the current token's rows as staged. The logits leave through logits_host behind logits_event.
+    bool lean_step = false;
+    EngramStagingLayout engram_stage_layout;
+    std::unique_ptr<PinnedHostBuffer> engram_stage_host;
+    DeviceBuffer engram_stage_device;
+    cudaEvent_t engram_stage_event = nullptr;
+    bool engram_stage_pending = false, engram_staged = false;
+    std::unique_ptr<PinnedHostBuffer> logits_host;
+    cudaEvent_t logits_event = nullptr;
 
     SegmentExecution(const Model& source, DeviceContext& execution_device, DeviceSegment range,
                      std::uint32_t segment, std::uint32_t context, Trace hook, Audit audit_hook,
@@ -588,7 +602,8 @@ struct SegmentExecution {
     ~SegmentExecution() {
         device.bind_to_current_thread_noexcept();
         cudaStreamSynchronize(device.stream);
-        for (auto* event : {route_event, cpu_out_event, finite_event, lookahead_event}) {
+        for (auto* event : {route_event, cpu_out_event, finite_event, lookahead_event,
+                            engram_stage_event, logits_event}) {
             if (event) { (void)cudaEventDestroy(event); }
         }
     }
@@ -606,6 +621,17 @@ struct SegmentExecution {
     void wait_event(cudaEvent_t event) {
         CUDA_CHECK(cudaEventSynchronize(event));
         ++counters.host_syncs;
+    }
+
+    // Lean decode: waits for `event` only if it has not completed yet (a completed event costs a
+    // query, not a host sync). Returns whether the host had to block.
+    bool await_event(cudaEvent_t event) {
+        const auto status = cudaEventQuery(event);
+        if (status == cudaSuccess) { return false; }
+        if (status != cudaErrorNotReady) { CUDA_CHECK(status); }
+        (void)cudaGetLastError();
+        wait_event(event);
+        return true;
     }
 
     cudaEvent_t make_event() {
@@ -654,7 +680,8 @@ struct SegmentExecution {
 
     // Arms the on-device first-non-finite-layer word for one step or prefill segment.
     void arm_finite_check() {
-        finite_armed = !trace && options.check_layer_finite && options.toggles.device_finite_check;
+        finite_armed = !trace && options.check_layer_finite &&
+                       (options.toggles.device_finite_check || lean_step);
         finite_readback = false;
         if (!finite_armed) { return; }
         if (!finite_word.bytes) { finite_word = DeviceBuffer(256); }
@@ -679,7 +706,11 @@ struct SegmentExecution {
         device.bind_to_current_thread();
         enqueue_finite_readback();
         const auto started = std::chrono::steady_clock::now();
-        wait_event(finite_event);
+        if (lean_step) {
+            (void)await_event(finite_event);
+        } else {
+            wait_event(finite_event);
+        }
         finite_armed = finite_readback = false;
         const auto layer = *lane_storage->finite;
         if (options.profile) {
@@ -765,6 +796,7 @@ struct SegmentExecution {
         for (auto& prediction : route_prediction) { prediction.clear(); }
         lookahead_enqueued = false;
         for (auto& prediction : lookahead_routes) { prediction.clear(); }
+        engram_staged = engram_stage_pending = false;
         dspark_taps.clear();
         dspark_begin = dspark_count = 0;
     }
@@ -934,9 +966,60 @@ struct SegmentExecution {
         ops::block_float_round(values, type, values, stream());
     }
 
+    // Lean decode: reads the current token's rows of every Engram layer of this segment (the
+    // same EngramRows::read calls engram() makes, from the same hashes) into pinned memory and
+    // enqueues one upload. The pinned block is rewritten only after the previous upload completed.
+    void stage_engram() {
+        engram_staged = false;
+        if (engram_stage_layout.slot_bytes == 0) {
+            engram_stage_layout = engram_staging_layout(c.engram.layers, ownership.begin,
+                                                        ownership.end, engram_host.size());
+            if (engram_stage_layout.layers.empty()) {
+                engram_stage_layout.slot_bytes = engram_host.size(); // nothing to stage
+                return;
+            }
+            device.bind_to_current_thread();
+            engram_stage_host   = std::make_unique<PinnedHostBuffer>(engram_stage_layout.total_bytes);
+            engram_stage_device = DeviceBuffer(engram_stage_layout.total_bytes);
+            engram_stage_event  = make_event();
+        }
+        if (engram_stage_layout.layers.empty()) { return; }
+        if (engram_stage_pending) {
+            (void)await_event(engram_stage_event);
+            engram_stage_pending = false;
+        }
+        auto* host = static_cast<std::byte*>(engram_stage_host->data());
+        for (const auto layer : engram_stage_layout.layers) {
+            const auto index = c.engram.index(layer);
+            const auto rows  = std::span<const std::uint64_t>(hashes).subspan(
+                std::size_t(index) * c.engram.columns(), c.engram.columns());
+            engram_rows.read(layer, rows,
+                             {host + engram_stage_layout.offset(layer), engram_stage_layout.slot_bytes},
+                             engram_workspace);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(engram_stage_device.p, host, engram_stage_layout.total_bytes,
+                                   cudaMemcpyHostToDevice, stream()));
+        CUDA_CHECK(cudaEventRecord(engram_stage_event, stream()));
+        engram_stage_pending = engram_staged = true;
+    }
+
     void engram(std::uint32_t layer, Tensor& residual, const std::string& prefix) {
         const auto index = c.engram.index(layer);
         if (index < 0) { return; }
+        if (engram_staged && engram_stage_layout.slot(layer) >= 0) {
+            // Lean decode: the rows of this token were uploaded by stage_engram().
+            const StoredMatrix staged{0, 0, engram_stage_layout.slot_bytes, engram_rows.format(),
+                                      {c.engram.columns(), c.engram.head_dim}};
+            const auto packed = record_weight(
+                staged, static_cast<std::byte*>(engram_stage_device.p) +
+                            engram_stage_layout.offset(layer));
+            auto row_vectors = alloc(DType::BF16, c.engram.columns() * c.engram.head_dim);
+            auto keys_values = alloc(DType::FP32, (c.hc_mult + 1) * c.hidden_size);
+            const EngramBlock block(model.weight(prefix + "projection"), vector(prefix + "gate"),
+                                    c.hc_mult, c.rms_norm_eps);
+            block.execute(packed, row_ids, residual, row_vectors, keys_values, stream());
+            return;
+        }
         const auto rows = std::span<const std::uint64_t>(hashes).subspan(
             std::size_t(index) * c.engram.columns(), c.engram.columns());
         engram_rows.read(layer, rows, engram_host, engram_workspace);
@@ -1243,7 +1326,7 @@ struct SegmentExecution {
     ExpertBlock expert(std::uint32_t layer, std::uint32_t id) {
         if (residency) {
             ++counters.expert_loads;
-            const auto weights = residency->load(layer, id);
+            const auto weights = residency->load(layer, id, lean_step);
             return ExpertBlock(weights[0], weights[1], weights[2], c.swiglu_limit, options.fast_experts);
         }
         const auto stored = model.storage().expert(layer, id);
@@ -1437,7 +1520,7 @@ struct SegmentExecution {
     void ffn(std::uint32_t layer, Tensor& residual, const Tensor& previous,
              const Coefficients& coefficients, const std::string& prefix) {
         if (options.toggles.async_routing || options.toggles.cpu_lane_io ||
-            options.toggles.cpu_lane_overlap) {
+            options.toggles.cpu_lane_overlap || lean_step) {
             ffn_pipelined(layer, residual, previous, coefficients, prefix);
             return;
         }
@@ -1536,8 +1619,9 @@ struct SegmentExecution {
              result     = alloc(DType::FP32, c.hidden_size);
         const auto top_k      = c.top_k_experts;
         const auto hidden     = std::size_t(c.hidden_size);
-        const bool async      = options.toggles.async_routing;
-        const bool lane       = options.toggles.cpu_lane_io || options.toggles.cpu_lane_overlap;
+        const bool async      = options.toggles.async_routing || lean_step;
+        const bool lane       = options.toggles.cpu_lane_io || options.toggles.cpu_lane_overlap ||
+                          lean_step;
         const bool lane_input = lane && cpu_policy && residency && input.ne[1] == 1;
         LaneBuffers* pinned   = async || lane_input ? &lane_buffers() : nullptr;
         // Routing ids and (for the CPU lane) the layer input leave the device before the shared
@@ -1692,10 +1776,20 @@ struct SegmentExecution {
         };
         if (cpu_count && cpu_out_pending) {
             // The previous upload from the pinned outputs must be done before they are rewritten.
-            wait_event(cpu_out_event);
+            // Lean decode: it was enqueued before this layer's routing readback, which the host
+            // has waited for, so the event has completed and only a query remains.
+            if (lean_step) {
+                (void)await_event(cpu_out_event);
+            } else {
+                wait_event(cpu_out_event);
+            }
             cpu_out_pending = false;
         }
-        const bool overlap = options.toggles.cpu_lane_overlap && cpu_count;
+        // Lean decode overlaps every CPU route of the layer (the staged-miss path keeps its own
+        // first-expert overlap and route order).
+        const bool whole   = lean_step && cpu_count && !staging;
+        const bool overlap = !whole && (options.toggles.cpu_lane_overlap || lean_step) && cpu_count;
+        std::vector<std::uint8_t> cpu_done(top_k, 0);
         std::uint32_t first_cpu = 0;
         while (overlap && kinds[first_cpu] != Kind::cpu) { ++first_cpu; }
         if (overlap && staging) {
@@ -1737,16 +1831,85 @@ struct SegmentExecution {
                 observe_cpu(lane_seconds);
             });
             ++counters.cpu_lane_overlaps;
+            cpu_done[first_cpu] = 1;
+        }
+        if (whole) {
+            // Lean decode: every CPU route's host lease is taken (route order) before the lane
+            // starts; the lane computes them in route order while this thread launches every GPU
+            // route, VRAM hits first, and the borrowed batch. A route whose bytes landed in the
+            // shared landing frame (no RAM frame holds it) is computed at once on this thread,
+            // because later leases and loads reuse that frame. Each result goes to its own pinned
+            // slot, so the route-order combine below reads exactly the previous values.
+            const auto cpu_routes = lean_cpu_routes(kinds);
+            std::vector<std::uint8_t> resident(top_k, 0);
+            for (std::uint32_t route = 0; route < top_k; ++route) {
+                resident[route] = kinds[route] == Kind::gpu &&
+                                  residency->device_resident(
+                                      layer, static_cast<std::uint32_t>(chosen[route]));
+            }
+            const auto gpu_order = lean_gpu_launch_order(kinds, resident);
+            std::vector<std::array<Weight, 3>> held(cpu_routes.size());
+            std::vector<std::uint8_t> on_lane(cpu_routes.size(), 0);
+            std::vector<double> cpu_seconds(cpu_routes.size(), 0.0);
+            (void)hold_nested(
+                cpu_routes.size(),
+                [&](std::size_t n, const std::function<void()>& inner) {
+                    const auto route = cpu_routes[n];
+                    residency->on_host(layer, static_cast<std::uint32_t>(chosen[route]),
+                                       [&](const std::array<Weight, 3>& weights_on_host) {
+                        if (residency->landing_contains(weights_on_host[0].payload)) {
+                            cpu_seconds[n] = compute(weights_on_host, index[route]);
+                        } else {
+                            held[n]    = weights_on_host;
+                            on_lane[n] = 1;
+                        }
+                        inner();
+                    });
+                },
+                [&] {
+                    auto& thread = cpu_lane();
+                    const bool lane_work =
+                        std::find(on_lane.begin(), on_lane.end(), std::uint8_t{1}) != on_lane.end();
+                    if (lane_work) {
+                        thread.start([&] {
+                            for (std::size_t n = 0; n < cpu_routes.size(); ++n) {
+                                if (on_lane[n]) {
+                                    cpu_seconds[n] = compute(held[n], index[cpu_routes[n]]);
+                                }
+                            }
+                        });
+                    }
+                    CpuLaneJoin join(thread);
+                    std::size_t launched = 0;
+                    for (; launched < gpu_order.size() && resident[gpu_order[launched]];
+                         ++launched) {
+                        run_gpu(gpu_order[launched]);
+                    }
+                    device.flush();
+                    run_remote();
+                    for (; launched < gpu_order.size(); ++launched) { run_gpu(gpu_order[launched]); }
+                    device.flush();
+                    const auto waited = std::chrono::steady_clock::now();
+                    join.wait();
+                    counters.cpu_lane_wait_seconds +=
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - waited)
+                            .count();
+                });
+            for (std::size_t n = 0; n < cpu_routes.size(); ++n) {
+                observe_cpu(cpu_seconds[n]);
+                cpu_done[cpu_routes[n]] = 1;
+            }
+            ++counters.cpu_lane_overlaps;
         }
         run_remote();
         const auto pending_work = [&](std::uint32_t route) {
             return (kinds[route] == Kind::gpu && !done[route]) ||
-                   (kinds[route] == Kind::cpu && !(overlap && route == first_cpu));
+                   (kinds[route] == Kind::cpu && !cpu_done[route]);
         };
         const auto run_route = [&](std::uint32_t route) {
             if (kinds[route] == Kind::gpu && !done[route]) {
                 run_gpu(route);
-            } else if (kinds[route] == Kind::cpu && !(overlap && route == first_cpu)) {
+            } else if (kinds[route] == Kind::cpu && !cpu_done[route]) {
                 residency->on_host(layer, static_cast<std::uint32_t>(chosen[route]),
                                    [&](const std::array<Weight, 3>& weights_on_host) {
                                        observe_cpu(compute(weights_on_host, index[route]));
@@ -2572,6 +2735,7 @@ struct SegmentExecution {
     void begin_token(std::int32_t id) {
         device.bind_to_current_thread();
         workspace.reset();
+        engram_staged = false; // staged rows belong to one token (stage_engram)
         scalar(token, id);
         scalar(position, static_cast<std::int32_t>(next));
         model.hasher().rows(history, {&id, 1}, hashes);
@@ -2609,6 +2773,7 @@ struct SegmentExecution {
             if (options.dspark_taps && layer >= 37 && layer <= 39) {
                 capture_dspark_taps(layer, residual, next);
             }
+            if (lean_step && !engram_staged && c.engram.index(layer) >= 0) { stage_engram(); }
             engram(layer, residual, prefix + "engram/");
             const auto attention_coefficients = coefficients(residual, prefix + "hc_attention/");
             timed(counters.attention_seconds, [&] {
@@ -2617,6 +2782,12 @@ struct SegmentExecution {
             });
             if (!event_scopes()) { attention_ops.collect_after_sync(); }
             const auto ffn_coefficients = coefficients(residual, prefix + "hc_ffn/");
+            if (lean_step && !engram_staged && layer + 1 < ownership.end &&
+                c.engram.index(layer + 1) >= 0) {
+                // Lean decode: the host reads the next layer's Engram rows while the device runs
+                // this layer's attention (before the routing wait of ffn()).
+                stage_engram();
+            }
             ffn(layer, residual, attention_coefficients.pre, ffn_coefficients, prefix);
             CUDA_CHECK(cudaMemcpyAsync(previous.data, ffn_coefficients.pre.data, previous.bytes(),
                                        cudaMemcpyDeviceToDevice, stream()));
@@ -2703,10 +2874,35 @@ struct SegmentExecution {
         return output;
     }
 
+    // Lean decode: the head's output leaves through pinned memory behind logits_event; the host
+    // waits once, in read_logits.
+    bool logits_readback = false;
+
+    void enqueue_logits_readback(const Tensor& output) {
+        device.bind_to_current_thread();
+        if (!logits_host || logits_host->size() < output.bytes()) {
+            logits_host = std::make_unique<PinnedHostBuffer>(output.bytes());
+        }
+        if (!logits_event) { logits_event = make_event(); }
+        CUDA_CHECK(cudaMemcpyAsync(logits_host->data(), output.data, output.bytes(),
+                                   cudaMemcpyDeviceToHost, stream()));
+        CUDA_CHECK(cudaEventRecord(logits_event, stream()));
+        device.flush();
+        logits_readback = true;
+    }
+
     std::vector<float> read_logits(const Tensor& output) {
         device.bind_to_current_thread();
-        const auto result = snapshot(output);
-        counters.host_syncs += 2;
+        std::vector<float> result;
+        if (logits_readback) {
+            (void)await_event(logits_event);
+            logits_readback = false;
+            const auto* values = static_cast<const float*>(logits_host->data());
+            result.assign(values, values + output.numel());
+        } else {
+            result = snapshot(output);
+            counters.host_syncs += 2;
+        }
         if (!std::all_of(result.begin(), result.end(),
                          [](float value) { return std::isfinite(value); })) {
             throw std::runtime_error("DeepSeek: nonfinite vocabulary logits");
@@ -3493,6 +3689,21 @@ struct Program::Impl {
         const bool step_lines =
             options.profile && (options.toggles.event_profile || options.toggles.step_profile);
         const auto before = step_lines ? step_snapshot() : StepSnapshot{};
+        // Lean decode (ProgramToggles::lean_decode) for this step only; cleared on every exit.
+        const bool lean = options.toggles.lean_decode;
+        struct LeanScope {
+            std::vector<std::unique_ptr<SegmentExecution>>& segments;
+            LeanScope(std::vector<std::unique_ptr<SegmentExecution>>& all, bool on) : segments(all) {
+                for (auto& segment : segments) { segment->lean_step = on; }
+            }
+            ~LeanScope() {
+                for (auto& segment : segments) {
+                    segment->lean_step     = false;
+                    segment->engram_staged = false;
+                    segment->logits_readback = false;
+                }
+            }
+        } lean_scope(segments, lean);
         auto result = guard_finite([&] {
             for (std::size_t index = 0; index < segments.size(); ++index) {
                 auto& segment = *segments[index];
@@ -3527,6 +3738,13 @@ struct Program::Impl {
                     } else {
                         handoff();
                     }
+                    if (lean) {
+                        // Submit the sender's tail (last layer, residual download) now: under
+                        // WDDM it may otherwise wait in the command buffer until the sender's
+                        // next blocking call, while the receiver's stream waits for it.
+                        const DeviceGuard guard(sender.device.device);
+                        sender.device.flush();
+                    }
                     handoff_bytes += sender.carry.bytes;
                     if (options.profile && !event_scope) {
                         segment.device.synchronize();
@@ -3546,6 +3764,7 @@ struct Program::Impl {
             // host checks them; a non-finite residual is reported before non-finite logits.
             auto& last        = *segments.back();
             const auto output = last.enqueue_logits();
+            if (lean) { last.enqueue_logits_readback(output); }
             for (auto& segment : segments) { segment->check_finite(); }
             return last.read_logits(output);
         });

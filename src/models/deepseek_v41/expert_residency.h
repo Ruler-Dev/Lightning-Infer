@@ -172,6 +172,17 @@ public:
                             std::span<std::byte> destination);
     void reset_stats();
     std::array<Weight, 3> load(std::uint32_t layer, std::uint32_t expert);
+    // Lean decode (ProgramToggles::lean_decode): the same load, but the previous expert's VRAM
+    // lease is released without a device synchronization, and a promotion's staging-to-frame copy
+    // is not waited for. Every later write to a VRAM frame (upload, staging copy, demotion read)
+    // is issued on this residency's stream, so it stays ordered after the kernels that read the
+    // released frame. Falls back to load() with background promotions (their copy stream is not
+    // the compute stream).
+    std::array<Weight, 3> load(std::uint32_t layer, std::uint32_t expert, bool stream_ordered);
+    // Whether `address` lies inside the single landing frame that on_host() and load() reuse
+    // for experts that no RAM frame holds (a caller must not keep such weights across a later
+    // on_host() or load()).
+    bool landing_contains(const void* address) const noexcept;
     bool device_resident(std::uint32_t layer, std::uint32_t expert) const;
     bool promotion_allowed(std::uint32_t layer, std::uint32_t expert) const;
     void on_host(std::uint32_t layer, std::uint32_t expert,

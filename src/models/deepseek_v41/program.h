@@ -75,6 +75,17 @@ struct ProgramToggles {
     bool verify_cpu_experts = true;
     bool cpu_batch_reuse = false;
     bool attention_batch_fp64 = false;
+    // Lean decode (Program::step only; INFERNIX_DEEPSEEK_LEAN_DECODE). Implies async_routing,
+    // cpu_lane_io and the device finite guard for the step, and further:
+    //   - expert loads release the previous VRAM lease without a device synchronization
+    //     (ExpertResidency::load(..., true)); every later frame write is stream-ordered;
+    //   - every CPU expert of a layer runs on the lane while this thread launches all GPU routes
+    //     (VRAM hits first) and the borrowed batch; contributions are still added in route order;
+    //   - Engram rows of all the segment's Engram layers are read once per token at its start and
+    //     uploaded with one asynchronous copy (no per-layer synchronization);
+    //   - the CPU-output reuse wait, the finite guard words and the logits readback become event
+    //     waits (the logits through pinned memory); the sender of a segment handoff is flushed.
+    bool lean_decode = false;
 
     void validate_attention_batch_fp64(bool prefill_batch, bool fp64_partitioned,
                                        bool fp32) const {

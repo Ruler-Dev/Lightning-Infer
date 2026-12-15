@@ -68,6 +68,9 @@ infernix_add_test(infernix_deepseek_v41_expert_reuse_policy_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_reuse_policy.cpp")
 infernix_add_test(infernix_deepseek_v41_prefill_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_plan.cpp")
+# Lean decode schedule helpers (INFERNIX_DEEPSEEK_LEAN_DECODE): host only.
+infernix_add_test(infernix_deepseek_v41_decode_lean_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_decode_lean.cpp")
 # Source-miss staging (INFERNIX_DEEPSEEK_MISS_PREFETCH) on a synthetic shard: CPU and disk only.
 infernix_add_test(infernix_deepseek_v41_miss_stager_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_miss_stager.cpp"

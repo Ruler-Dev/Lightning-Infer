@@ -478,10 +478,15 @@ struct ExpertResidency::Impl {
         }
     }
 
+    // Lean decode (ExpertResidency::load(..., true)): set for the duration of one load.
+    bool stream_ordered = false;
+
     void settle() {
-        const auto started = Clock::now();
-        device.synchronize();
-        counters.wait_seconds += elapsed(started);
+        if (!stream_ordered || mover) {
+            const auto started = Clock::now();
+            device.synchronize();
+            counters.wait_seconds += elapsed(started);
+        }
         if (active) {
             gpu_cache->release(*active);
             active.reset();
@@ -660,7 +665,9 @@ struct ExpertResidency::Impl {
                         target = static_cast<std::byte*>(resident.p) + destination->offset;
                         CUDA_CHECK(cudaMemcpyAsync(target, staging.p, bytes,
                                                    cudaMemcpyDeviceToDevice, device.stream));
-                        device.synchronize();
+                        // Stream-ordered before the kernels reading the frame and the next
+                        // staging upload; lean decode does not wait for it.
+                        if (!stream_ordered) { device.synchronize(); }
                     } else {
                         ++counters.demotion_denials;
                         counters.wasted_writebacks += copied_victims.size();
@@ -1156,6 +1163,25 @@ void ExpertResidency::reset_stats() {
 std::array<Weight, 3> ExpertResidency::load(std::uint32_t layer, std::uint32_t expert) {
     impl_->device.bind_to_current_thread();
     return *impl_->load(layer, expert);
+}
+
+std::array<Weight, 3> ExpertResidency::load(std::uint32_t layer, std::uint32_t expert,
+                                            bool stream_ordered) {
+    if (!stream_ordered) { return load(layer, expert); }
+    impl_->device.bind_to_current_thread();
+    struct Ordered {
+        Impl& impl;
+        explicit Ordered(Impl& target) : impl(target) { impl.stream_ordered = true; }
+        ~Ordered() { impl.stream_ordered = false; }
+    } ordered{*impl_};
+    return *impl_->load(layer, expert);
+}
+
+bool ExpertResidency::landing_contains(const void* address) const noexcept {
+    if (!impl_->landing || !address) { return false; }
+    const auto* begin = static_cast<const std::byte*>(impl_->landing->data());
+    const auto* at    = static_cast<const std::byte*>(address);
+    return at >= begin && at < begin + impl_->landing->size();
 }
 
 bool ExpertResidency::device_resident(std::uint32_t layer, std::uint32_t expert) const {

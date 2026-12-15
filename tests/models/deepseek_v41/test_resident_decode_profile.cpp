@@ -1263,6 +1263,7 @@ int self_test() {
     check(deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_CPU_BYTES_PER_SECOND_0"),
           "CPU_BYTES_PER_SECOND_0 switchable");
     check(deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_DECODE_PIPELINE"), "WP3 pipeline");
+    check(deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_LEAN_DECODE"), "lean decode switchable");
     check(!deepseek_v41_runtime_switchable("INFERNIX_QWEN_PROFILE"), "foreign prefix");
 
     EngineOptions engine;
@@ -1274,6 +1275,18 @@ int self_test() {
     };
     const auto base = runtime::parse_deepseek_v41_environment(engine, fake);
     check(base.options.check_layer_finite, "CHECK_LAYER_FINITE defaults to 1");
+    check(!base.options.toggles.lean_decode, "LEAN_DECODE defaults to 0");
+    values["INFERNIX_DEEPSEEK_LEAN_DECODE"] = "1";
+    check(runtime::parse_deepseek_v41_environment(engine, fake).options.toggles.lean_decode,
+          "LEAN_DECODE=1 parsed");
+    check(runtime::deepseek_v41_environment_changes(
+              base.keys, runtime::parse_deepseek_v41_environment(engine, fake).keys)
+              .construction.empty(),
+          "LEAN_DECODE is a runtime change");
+    values["INFERNIX_DEEPSEEK_LEAN_DECODE"] = "2";
+    check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
+          "LEAN_DECODE=2 rejected");
+    values.erase("INFERNIX_DEEPSEEK_LEAN_DECODE");
     check(!base.profile_counters, "PROFILE_COUNTERS defaults to 0");
     check(base.keys.contains("INFERNIX_DEEPSEEK_CPU_WORKERS_1"), "per-segment key recorded");
     check(base.keys.contains("INFERNIX_DEEPSEEK_EXCLUSIVE_TIERS"), "construction key recorded");

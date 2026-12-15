@@ -282,6 +282,8 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         toggles.cpu_lane_io       = flag("INFERNIX_DEEPSEEK_CPU_LANE_IO", pipeline);
         toggles.cpu_lane_overlap  = flag("INFERNIX_DEEPSEEK_CPU_LANE_OVERLAP", pipeline);
         toggles.prefill_local_moe = flag("INFERNIX_DEEPSEEK_PREFILL_LOCAL_MOE", false);
+        // Lean decode step (ProgramToggles::lean_decode); independent of DECODE_PIPELINE.
+        toggles.lean_decode       = flag("INFERNIX_DEEPSEEK_LEAN_DECODE", false);
         const auto verify_cpu_experts = environment("INFERNIX_DEEPSEEK_DSPARK_VERIFY_CPU_EXPERTS");
         if (verify_cpu_experts && *verify_cpu_experts != "0" && *verify_cpu_experts != "1") {
             throw std::invalid_argument(
@@ -390,10 +392,10 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "CPU_BYTES_PER_SECOND"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 11> schedule{
+    static constexpr std::array<std::string_view, 12> schedule{
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
         "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
-        "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64"};
+        "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64", "LEAN_DECODE"};
     if (std::find(schedule.begin(), schedule.end(), key) != schedule.end()) { return true; }
     for (const auto name : per_segment) {
         if (key == name) { return true; }
