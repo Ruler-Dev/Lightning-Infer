@@ -45,7 +45,7 @@ public:
             return;
         }
         if (!label) { throw std::invalid_argument("DeepSeek attention profile: null label"); }
-        auto& total = totals_[label];
+        auto& total = prefix_.empty() ? totals_[label] : totals_[prefix_ + label];
 
         DeviceScope device(device_);
         if (used_ == samples_.size()) { samples_.emplace_back(); }
@@ -94,6 +94,10 @@ public:
 
     const std::map<std::string, Timing>& totals() const noexcept { return totals_; }
 
+    // Labels measured from now on are booked as prefix + label (e.g. "verify_" during a
+    // decode-shaped verification pass); empty restores the plain labels.
+    void set_prefix(std::string prefix) { prefix_ = std::move(prefix); }
+
 private:
     class DeviceScope {
     public:
@@ -128,6 +132,7 @@ private:
     bool enabled_;
     int device_;
     std::map<std::string, Timing> totals_;
+    std::string prefix_;
     std::vector<Sample> samples_;
     std::size_t used_ = 0;
     std::size_t active_ = 0;

@@ -589,6 +589,9 @@ DeepSeekV41Program::decode_batched_round(std::chrono::steady_clock::time_point r
         publication.draws = snapshot.second;
     };
     callbacks.draft = [&](std::size_t maximum) {
+        if (dspark_max_drafts_) {
+            maximum = (std::min<std::size_t>)(maximum, dspark_max_drafts_);
+        }
         if (!maximum) { return std::vector<std::int32_t>{}; }
         if (lookup_draft_ && !state.history.empty() && state.history.back() == anchor) {
             auto found = native::dspark_lookup_draft(state.history, lookup_ngram_,

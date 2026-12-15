@@ -1324,6 +1324,20 @@ int self_test() {
               .construction.empty(),
           "SYNC_LEAN is a runtime change");
     values.erase("INFERNIX_DEEPSEEK_SYNC_LEAN");
+    check(deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_LANE_PREFETCH"),
+          "lane prefetch switchable");
+    check(!base.options.toggles.lane_prefetch, "LANE_PREFETCH defaults to 0");
+    values["INFERNIX_DEEPSEEK_LANE_PREFETCH"] = "1";
+    check(runtime::parse_deepseek_v41_environment(engine, fake).options.toggles.lane_prefetch,
+          "LANE_PREFETCH=1 parsed");
+    check(runtime::deepseek_v41_environment_changes(
+              base.keys, runtime::parse_deepseek_v41_environment(engine, fake).keys)
+              .construction.empty(),
+          "LANE_PREFETCH is a runtime change");
+    values["INFERNIX_DEEPSEEK_LANE_PREFETCH"] = "2";
+    check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
+          "LANE_PREFETCH=2 rejected");
+    values.erase("INFERNIX_DEEPSEEK_LANE_PREFETCH");
     check(!base.options.toggles.verify_cpu_overlap && !base.dspark.batched,
           "batched DSpark rounds and verification overlap default off");
     values["INFERNIX_DEEPSEEK_CPU_MISS_1"] = "host";
@@ -1360,6 +1374,16 @@ int self_test() {
               "DSPARK_VERIFY_LEAN=1 implies batched rounds for LOOKUP_DRAFT=1");
     }
     values.erase("INFERNIX_DEEPSEEK_LOOKUP_DRAFT");
+    check(deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_DSPARK_MAX_DRAFTS") &&
+              base.dspark.max_drafts == 0,
+          "DSPARK_MAX_DRAFTS switchable, default off");
+    values["INFERNIX_DEEPSEEK_DSPARK_MAX_DRAFTS"] = "3";
+    check(runtime::parse_deepseek_v41_environment(engine, fake).dspark.max_drafts == 3,
+          "DSPARK_MAX_DRAFTS=3 parsed");
+    values["INFERNIX_DEEPSEEK_DSPARK_MAX_DRAFTS"] = "6";
+    check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
+          "DSPARK_MAX_DRAFTS=6 rejected");
+    values.erase("INFERNIX_DEEPSEEK_DSPARK_MAX_DRAFTS");
     values["INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN"] = "2";
     check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
           "DSPARK_VERIFY_LEAN=2 rejected");

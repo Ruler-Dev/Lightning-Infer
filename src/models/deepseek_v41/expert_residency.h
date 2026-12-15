@@ -6,6 +6,7 @@
 #include "models/deepseek_v41/gguf_storage.h"
 
 #include <array>
+#include <optional>
 #include <functional>
 #include <memory>
 
@@ -162,6 +163,11 @@ public:
     void set_host_reader(HostReader reader);
     void set_peer_services(PeerServices services);
     bool host_resident(std::uint32_t layer, std::uint32_t expert) const;
+    // Lane prefetch hint: the expert's weights in its local RAM frame, if one is ready, read
+    // without a lease, a use count or any statistic. The frame may be reused after this returns,
+    // so the pointers are only good for reads whose result does not matter (cache warming).
+    std::optional<std::array<Weight, 3>> host_weights_hint(std::uint32_t layer,
+                                                           std::uint32_t expert) const;
     bool store_host(std::uint32_t layer, std::uint32_t expert, const HostWriter& writer);
     bool copy_device_resident(std::uint32_t layer, std::uint32_t expert,
                               std::span<std::byte> destination);

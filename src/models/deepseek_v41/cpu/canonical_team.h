@@ -40,6 +40,14 @@ void canonical_cpu_team_prepare(unsigned workers);
 // Helper CPUs used for workers 1..count in default pinning order (empty if unknown).
 [[nodiscard]] std::vector<int> canonical_team_default_cpus(unsigned count);
 
+// L3-domain affinity (INFERNIX_DEEPSEEK_LANE_PREFETCH, process-wide, default off). When on, a
+// phase with TeamPhase::affine_items > 0 is claimed per L3 domain (CCD): each job's items are
+// cut into one contiguous chunk per domain and a worker takes the items of its own domain's
+// chunks first (then helps the others), so a prefetch round and the later compute round of the
+// same weights read each row on the same CCD. Changes only which worker runs an item.
+void set_canonical_team_affinity(bool enabled);
+[[nodiscard]] bool canonical_team_affinity();
+
 namespace detail {
 
 // A 0/1 environment flag (INFERNIX_DEEPSEEK_*); throws std::invalid_argument for other values.
@@ -49,7 +57,14 @@ struct TeamPhase {
     std::size_t items                                           = 0;
     void (*run)(const void* context, std::size_t item) noexcept = nullptr;
     const void* context                                         = nullptr;
+    // Items per job (items is a multiple) for L3-domain claiming (set_canonical_team_affinity);
+    // 0: plain claiming.
+    std::size_t affine_items = 0;
 };
+
+// The L3 domain of the calling thread's current CPU and the number of domains (1 if unknown).
+[[nodiscard]] unsigned current_l3_domain() noexcept;
+[[nodiscard]] unsigned l3_domain_count() noexcept;
 
 // Runs the phases with `workers` workers (caller included), serialized against other callers.
 // The calling thread must already hold the canonical floating-point environment; helpers set it

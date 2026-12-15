@@ -122,6 +122,49 @@ void validate(const CanonicalTeamOptions& options) {
 
 inline void cpu_relax() { _mm_pause(); }
 
+std::atomic<bool>& affinity_state() {
+    static std::atomic<bool> state{false};
+    return state;
+}
+
+// Logical CPU (group 0) -> L3 domain index, from the OS cache topology; empty when unknown.
+struct L3Domains {
+    std::array<std::uint8_t, 64> of{};
+    unsigned count = 1;
+};
+
+const L3Domains& l3_domains() {
+    static const L3Domains table = [] {
+        L3Domains result;
+#if defined(_WIN32)
+        DWORD length = 0;
+        GetLogicalProcessorInformationEx(RelationCache, nullptr, &length);
+        if (!length) { return result; }
+        std::vector<std::byte> buffer(length);
+        auto* first = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data());
+        if (!GetLogicalProcessorInformationEx(RelationCache, first, &length)) { return result; }
+        unsigned domains = 0;
+        for (DWORD offset = 0; offset < length;) {
+            const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(
+                buffer.data() + offset);
+            if (info->Relationship == RelationCache && info->Cache.Level == 3 &&
+                info->Cache.GroupMask.Group == 0 && info->Cache.GroupMask.Mask && domains < 8) {
+                for (unsigned cpu = 0; cpu < 64; ++cpu) {
+                    if (info->Cache.GroupMask.Mask & (KAFFINITY{1} << cpu)) {
+                        result.of[cpu] = static_cast<std::uint8_t>(domains);
+                    }
+                }
+                ++domains;
+            }
+            offset += info->Size;
+        }
+        result.count = std::max(1U, domains);
+#endif
+        return result;
+    }();
+    return table;
+}
+
 void pin_current_thread(int cpu) {
     if (cpu < 0 || cpu > 63) { return; }
 #if defined(_WIN32)
@@ -137,6 +180,7 @@ void pin_current_thread(int cpu) {
 class CanonicalTeam {
 public:
     static constexpr std::size_t max_phases = 4;
+    static constexpr unsigned max_domains   = 8;
 
     static CanonicalTeam& instance() {
         static CanonicalTeam team;
@@ -163,10 +207,16 @@ public:
         if (workers > 1) { start_helpers(workers - 1, options); }
         phase_count_  = phases.size();
         participants_ = workers;
+        domains_      = affinity_state().load(std::memory_order_relaxed)
+                            ? std::min(detail::l3_domain_count(), max_domains)
+                            : 1;
         for (std::size_t phase = 0; phase < phases.size(); ++phase) {
             phases_[phase] = phases[phase];
             next_[phase].value.store(0, std::memory_order_relaxed);
             done_[phase].value.store(0, std::memory_order_relaxed);
+            for (unsigned domain = 0; domain < max_domains; ++domain) {
+                domain_next_[phase][domain].value.store(0, std::memory_order_relaxed);
+            }
         }
         if (workers == 1) {
             participate(true);
@@ -212,14 +262,41 @@ private:
         }
     }
 
+    // Affine phase: domain d owns items [n d / D, n (d+1) / D) of every job (n items per job);
+    // a worker drains its own domain's chunks, then the other domains' in turn.
+    void participate_affine(std::size_t phase, unsigned own) noexcept {
+        const auto& current = phases_[phase];
+        const auto per_job  = current.affine_items;
+        const auto jobs     = current.items / per_job;
+        const auto domains  = domains_;
+        for (unsigned step = 0; step < domains; ++step) {
+            const auto domain = (own + step) % domains;
+            const auto start  = per_job * domain / domains;
+            const auto chunk  = per_job * (domain + 1) / domains - start;
+            if (!chunk) { continue; }
+            const auto total = jobs * chunk;
+            auto& next       = domain_next_[phase][domain].value;
+            for (auto local = next.fetch_add(1, std::memory_order_relaxed); local < total;
+                 local      = next.fetch_add(1, std::memory_order_relaxed)) {
+                current.run(current.context, local / chunk * per_job + start + local % chunk);
+                done_[phase].value.fetch_add(1, std::memory_order_release);
+            }
+        }
+    }
+
     void participate(bool caller) noexcept {
+        const unsigned own = domains_ > 1 ? detail::current_l3_domain() % domains_ : 0;
         for (std::size_t phase = 0; phase < phase_count_; ++phase) {
             const auto& current = phases_[phase];
-            for (auto item = next_[phase].value.fetch_add(1, std::memory_order_relaxed);
-                 item < current.items;
-                 item = next_[phase].value.fetch_add(1, std::memory_order_relaxed)) {
-                current.run(current.context, item);
-                done_[phase].value.fetch_add(1, std::memory_order_release);
+            if (domains_ > 1 && current.affine_items && current.items % current.affine_items == 0) {
+                participate_affine(phase, own);
+            } else {
+                for (auto item = next_[phase].value.fetch_add(1, std::memory_order_relaxed);
+                     item < current.items;
+                     item = next_[phase].value.fetch_add(1, std::memory_order_relaxed)) {
+                    current.run(current.context, item);
+                    done_[phase].value.fetch_add(1, std::memory_order_release);
+                }
             }
             if (!caller && phase + 1 == phase_count_) { return; }
             while (done_[phase].value.load(std::memory_order_acquire) < current.items) {
@@ -279,6 +356,8 @@ private:
     unsigned participants_   = 0;
     std::array<Counter, max_phases> next_{};
     std::array<Counter, max_phases> done_{};
+    std::array<std::array<Counter, max_domains>, max_phases> domain_next_{};
+    unsigned domains_ = 1;
     alignas(64) std::atomic<std::uint64_t> epoch_{0};
     alignas(64) std::atomic<std::uint64_t> closed_{0};
     alignas(64) std::atomic<int> active_{0};
@@ -356,7 +435,26 @@ std::vector<int> canonical_team_default_cpus(unsigned count) {
     return result;
 }
 
+void set_canonical_team_affinity(bool enabled) {
+    affinity_state().store(enabled, std::memory_order_relaxed);
+}
+
+bool canonical_team_affinity() { return affinity_state().load(std::memory_order_relaxed); }
+
 namespace detail {
+
+unsigned current_l3_domain() noexcept {
+#if defined(_WIN32)
+    PROCESSOR_NUMBER number{};
+    GetCurrentProcessorNumberEx(&number);
+    if (number.Group != 0 || number.Number >= 64) { return 0; }
+    return l3_domains().of[number.Number];
+#else
+    return 0;
+#endif
+}
+
+unsigned l3_domain_count() noexcept { return l3_domains().count; }
 
 bool environment_flag(const char* name, bool fallback) {
     return environment_unsigned(name, fallback ? 1 : 0, 0, 1) != 0;

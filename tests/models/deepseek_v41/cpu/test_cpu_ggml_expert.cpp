@@ -12,6 +12,7 @@
 #include "canonical_test_oracle.h"
 #include "ggml_x86_iq_kernels.h"
 #include "models/deepseek_v41/cpu/canonical_team.h"
+#include "models/deepseek_v41/cpu/canonical_expert.h"
 #include "models/deepseek_v41/cpu/ggml_expert.h"
 
 #include <cfenv>
@@ -696,6 +697,41 @@ void benchmark(int argc, char** argv) {
 
 } // namespace
 
+// L3-domain claiming (set_canonical_team_affinity) changes only which worker runs an item, and
+// the lane prefetch reads every row once and writes nothing; a set stop flag reads nothing.
+void affinity_and_prefetch_cases() {
+    const auto gate  = realistic_matrix(QType::GGUF_IQ2_XXS, 2304, 5120, 21);
+    const auto up    = realistic_matrix(QType::GGUF_IQ2_XXS, 2304, 5120, 22);
+    const auto down  = realistic_matrix(QType::GGUF_IQ2_XS, 5120, 2304, 23);
+    const auto input = realistic_input(5120, 1, 0xAFF1);
+    const bool saved = canonical_team_affinity();
+    std::printf("affinity: %u L3 domain(s), caller domain %u\n", detail::l3_domain_count(),
+                detail::current_l3_domain());
+    for (const auto kernel : {CanonicalCpuKernel::ggml, CanonicalCpuKernel::fused}) {
+        set_canonical_team_affinity(false);
+        const auto plain = run_expert(gate, up, down, input, 1, kernel, 11);
+        set_canonical_team_affinity(true);
+        for (const unsigned workers : {1U, 3U, 11U}) {
+            exact(run_expert(gate, up, down, input, 1, kernel, workers), plain);
+        }
+        const auto saved_kernel = canonical_cpu_default_kernel();
+        set_canonical_cpu_default_kernel(kernel);
+        const std::array experts{CanonicalExpertWeights{gate.view(), up.view(), down.view()},
+                                 CanonicalExpertWeights{up.view(), gate.view(), down.view()}};
+        const std::uint64_t expected =
+            2 * (gate.bytes().size() + up.bytes().size() + down.bytes().size());
+        std::atomic<bool> stop{false};
+        const auto bytes = canonical_experts_prefetch(experts, 11, &stop);
+        require(bytes == expected, "lane prefetch must read every row of every expert once");
+        stop.store(true);
+        require(canonical_experts_prefetch(experts, 11, &stop) == 0,
+                "a stopped lane prefetch reads nothing");
+        exact(run_expert(gate, up, down, input, 1, kernel, 11), plain);
+        set_canonical_cpu_default_kernel(saved_kernel);
+    }
+    set_canonical_team_affinity(saved);
+}
+
 int main(int argc, char** argv) {
     if (!canonical_fused_avx2_available() || !ggml_cpu_available()) {
         std::cout << "SKIP: ggml CPU expert path requires AVX2, FMA, F16C, BMI2 and OS YMM state\n";
@@ -723,6 +759,7 @@ int main(int argc, char** argv) {
         if (selected("projection")) { projection_cases(); }
         if (selected("expert")) { expert_cases(); }
         if (selected("batch")) { batch_and_default_cases(); }
+        if (selected("affinity")) { affinity_and_prefetch_cases(); }
         std::cout << "ggml CPU expert path agrees with the canonical path ("
                   << std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()
                   << " s)\n";

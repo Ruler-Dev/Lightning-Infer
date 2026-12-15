@@ -301,6 +301,29 @@ void sampling_and_contract() {
                 "host upload advantage is a runtime CPU option");
         environment["INFERNIX_DEEPSEEK_CPU_HOST_UPLOAD_ADVANTAGE_1"] = "-1";
         rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
+        environment.erase("INFERNIX_DEEPSEEK_CPU_HOST_UPLOAD_ADVANTAGE_1");
+        // Host split upload per segment: a count 0..6 or auto (-1); default off.
+        require(runtime::deepseek_v41_native_options(engine, read)
+                        .segment_cpu_miss.at(1).host_split_upload == 0,
+                "HOST_SPLIT_UPLOAD defaults to 0");
+        environment["INFERNIX_DEEPSEEK_HOST_SPLIT_UPLOAD_1"] = "2";
+        {
+            const auto split = runtime::deepseek_v41_native_options(engine, read);
+            require(split.segment_cpu_miss.at(1).host_split_upload == 2 &&
+                        split.segment_cpu_miss.at(0).host_split_upload == 0,
+                    "HOST_SPLIT_UPLOAD_1=2 parsed for segment 1 only");
+        }
+        environment["INFERNIX_DEEPSEEK_HOST_SPLIT_UPLOAD_1"] = "auto";
+        require(runtime::deepseek_v41_native_options(engine, read)
+                        .segment_cpu_miss.at(1).host_split_upload == -1,
+                "HOST_SPLIT_UPLOAD_1=auto parsed");
+        require(runtime::deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_HOST_SPLIT_UPLOAD_1"),
+                "host split upload is a runtime CPU option");
+        environment["INFERNIX_DEEPSEEK_HOST_SPLIT_UPLOAD_1"] = "7";
+        rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
+        environment["INFERNIX_DEEPSEEK_HOST_SPLIT_UPLOAD_1"] = "x";
+        rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
+        environment.erase("INFERNIX_DEEPSEEK_HOST_SPLIT_UPLOAD_1");
         environment["INFERNIX_DEEPSEEK_CPU_MISS_1"] = "upload";
         environment.erase("INFERNIX_DEEPSEEK_CPU_GGML");
         environment.erase("INFERNIX_DEEPSEEK_CPU_WORKERS_1");

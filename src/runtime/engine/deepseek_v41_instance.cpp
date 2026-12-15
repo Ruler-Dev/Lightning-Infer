@@ -358,6 +358,7 @@ void DeepSeekV41Program::apply_speculative_options(const DeepSeekDSparkOptions& 
     lookup_draft_ = options.lookup;
     lookup_ngram_ = options.lookup_ngram;
     lookup_max_ = options.lookup_max;
+    dspark_max_drafts_ = options.max_drafts;
 }
 
 void DeepSeekV41Program::reload_runtime_options(const std::string& token) {

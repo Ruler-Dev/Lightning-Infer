@@ -16,6 +16,7 @@
 #include "models/deepseek_v41/expert_state.h"
 #include "models/deepseek_v41/expert_host_budget.h"
 #include "models/deepseek_v41/cpu/canonical_expert.h"
+#include "models/deepseek_v41/cpu/canonical_team.h"
 #include "models/deepseek_v41/prefill_plan.h"
 #include "models/deepseek_v41/prefill_memory.h"
 #include "ops/gguf_decode_fast/projection.h"
@@ -490,8 +491,40 @@ struct SegmentExecution {
         std::array<std::uint64_t, sync_site_count> calls{}, blocked{};
         std::array<double, sync_site_count> seconds{};
         double engram_read_seconds = 0, attention_enqueue_seconds = 0, ffn_seconds = 0;
+        // Event-timed device spans (event profile only) of the kernels outside the existing
+        // attention / shared / routed scopes: Engram + HC coefficients (pre), norm + router +
+        // top-k + readbacks + lookahead router (route), the lane gate (device waiting for the
+        // CPU lane), and the CPU-output upload + route-order combine (combine).
+        double gpu_pre_seconds = 0, gpu_route_seconds = 0, gpu_gate_seconds = 0,
+               gpu_combine_seconds = 0;
         std::uint64_t layers = 0, cpu_layers = 0, gated_layers = 0, cpu_routes = 0;
+        // Host-mode split upload (CpuMissOptions::host_split_upload): CPU routes sent to the GPU.
+        std::uint64_t split_routes = 0;
     } sync_profile;
+    // Lane prefetch (ProgramToggles::lane_prefetch) statistics, cumulative (also per step in
+    // `step`): predicted routes and how many were real routes; predicted host-tier experts read
+    // by the lane and how many became real CPU routes; real CPU routes and how many of them were
+    // prefetched; bytes read, lane seconds spent reading, rounds cut short by the join, and host
+    // seconds waiting for the prediction to reach the host.
+    struct LanePrefetchStats {
+        std::uint64_t predictions = 0, prediction_hits = 0, prefetched = 0, prefetch_hits = 0,
+                      cpu_routes = 0, cpu_routes_prefetched = 0, bytes = 0, stopped = 0,
+                      rounds = 0;
+        double lane_seconds = 0, wait_seconds = 0;
+        void add(const LanePrefetchStats& other) {
+            predictions += other.predictions;
+            prediction_hits += other.prediction_hits;
+            prefetched += other.prefetched;
+            prefetch_hits += other.prefetch_hits;
+            cpu_routes += other.cpu_routes;
+            cpu_routes_prefetched += other.cpu_routes_prefetched;
+            bytes += other.bytes;
+            stopped += other.stopped;
+            rounds += other.rounds;
+            lane_seconds += other.lane_seconds;
+            wait_seconds += other.wait_seconds;
+        }
+    } prefetch_step, prefetch_total;
     // Per-layer decode routing counters (cumulative): tokens, tokens with >= 1 CPU route, CPU
     // routes. Printed as deepseek_layer_host_profile.
     std::vector<std::uint64_t> layer_tokens, layer_cpu_tokens, layer_cpu_routes;
@@ -518,6 +551,20 @@ struct SegmentExecution {
         const std::uint16_t* verify_input = nullptr;
         float* verify_output = nullptr;
     } deferred_lane;
+    // Lane prefetch: the pending deferred job, once published, waits for `ready` and reads
+    // `experts` (layer `layer`'s predicted host-tier routes) with the CPU team until `stop` (set
+    // by the join). `predicted`/`read` stay until layer `layer`'s routing scores them.
+    struct LanePrefetch {
+        bool armed          = false; // the pending deferred job prefetches after publishing
+        std::uint32_t layer = 0;
+        std::vector<std::int32_t> predicted;
+        std::vector<std::uint8_t> read; // predicted[i] was handed to the lane
+        std::vector<cpu::CanonicalExpertWeights> experts;
+        std::atomic<bool> ready{false}, stop{false}, stopped{false};
+        std::uint64_t bytes = 0; // lane-written, read after the join
+        double seconds      = 0;
+    } lane_prefetch;
+    bool lane_prefetch_only = false; // the lane runs a prefetch round without a CPU job
     // ---- batched DSpark verification undo (Program::verify_columns, verification_undo.h) -----
     // window: per window layer, verification_max_columns ring rows saved before the pass;
     // tails: per ratio-2 tail layer, verification_max_columns copies of both tail planes taken
@@ -693,6 +740,16 @@ struct SegmentExecution {
 
     using SyncClock = std::chrono::steady_clock;
 
+    // A device span for the sync profile (event profile only; otherwise just runs `function`).
+    template <typename Function>
+    void gpu_scope(double& seconds, Function&& function) {
+        if (event_scopes()) {
+            scope_events.measure(&seconds, nullptr, stream(), std::forward<Function>(function));
+        } else {
+            function();
+        }
+    }
+
     void note_sync(SyncSite site, SyncClock::time_point started, bool blocked) noexcept {
         ++sync_profile.calls[site];
         sync_profile.blocked[site] += blocked ? 1 : 0;
@@ -818,22 +875,55 @@ struct SegmentExecution {
     // Lane thread: computes the deferred job, then publishes its sequence number to the gate
     // (also when a computation throws; the join rethrows that error).
     void run_deferred_lane(std::uint32_t sequence) {
-        struct Publish {
-            LaneGateWords& words;
-            std::uint32_t sequence;
-            ~Publish() { lane_gate_publish(words, sequence); }
-        } publish{*gate_words, sequence};
-        auto& job = deferred_lane;
-        if (job.verify) {
-            for (std::size_t n = 0; n < job.weights.size(); ++n) {
-                job.seconds[n] = cpu_expert_rows(job.weights[n], job.verify_input,
-                                                 job.verify_output, job.first[n], job.rows[n]);
+        {
+            struct Publish {
+                LaneGateWords& words;
+                std::uint32_t sequence;
+                ~Publish() { lane_gate_publish(words, sequence); }
+            } publish{*gate_words, sequence};
+            auto& job = deferred_lane;
+            if (job.verify) {
+                for (std::size_t n = 0; n < job.weights.size(); ++n) {
+                    job.seconds[n] = cpu_expert_rows(job.weights[n], job.verify_input,
+                                                     job.verify_output, job.first[n], job.rows[n]);
+                }
+                return;
             }
-            return;
+            for (std::size_t n = 0; n < job.weights.size(); ++n) {
+                job.seconds[n] = cpu_expert_column(job.weights[n], job.slots[n]);
+            }
         }
-        for (std::size_t n = 0; n < job.weights.size(); ++n) {
-            job.seconds[n] = cpu_expert_column(job.weights[n], job.slots[n]);
+        // Published: the device runs on (combine, the next layer's attention) while the lane
+        // reads the next layer's predicted host experts. Reads only.
+        run_lane_prefetch();
+    }
+
+    // Lane thread: waits for publish_lane_prefetch, then reads the predicted experts.
+    void run_lane_prefetch() {
+        auto& ahead = lane_prefetch;
+        if (!ahead.armed) { return; }
+        // The host releases the round right after its launches; the deadline only guards an
+        // error path that never reaches publish_lane_prefetch (the join would wait on it).
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+        while (!ahead.ready.load(std::memory_order_acquire)) {
+            if (ahead.stop.load(std::memory_order_acquire) ||
+                std::chrono::steady_clock::now() > deadline) {
+                return;
+            }
+            std::this_thread::yield();
         }
+        if (ahead.experts.empty() || ahead.stop.load(std::memory_order_acquire)) { return; }
+        const auto started = std::chrono::steady_clock::now();
+        try {
+            ahead.bytes = cpu::canonical_experts_prefetch(ahead.experts, options.cpu_miss.workers,
+                                                          &ahead.stop);
+        } catch (...) {
+            ahead.bytes = 0; // a hint only: never fails the step
+        }
+        ahead.seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        ahead.stopped.store(ahead.stop.load(std::memory_order_acquire),
+                            std::memory_order_relaxed);
     }
 
     // Decode-shaped verification: one CPU expert on `rows` packed rows (BF16 [hidden, rows] at
@@ -862,14 +952,26 @@ struct SegmentExecution {
 
     // Joins the deferred lane job (rethrows its error) and books its timing samples.
     void join_deferred_lane() {
+        if (lane_prefetch_only) {
+            // A layer without CPU routes left only a prefetch round on the lane.
+            lane_prefetch_only = false;
+            lane_prefetch.stop.store(true, std::memory_order_release);
+            const auto started = SyncClock::now();
+            const bool busy    = cpu_lane().busy();
+            cpu_lane().wait();
+            note_sync(sync_lane_deferred, started, busy);
+            finish_lane_prefetch();
+        }
         if (!deferred_lane.pending) { return; }
         deferred_lane.pending = false;
+        lane_prefetch.stop.store(true, std::memory_order_release);
         const auto started    = SyncClock::now();
         const bool busy       = cpu_lane().busy();
         cpu_lane().wait();
         note_sync(sync_lane_deferred, started, busy);
         const auto waited = std::chrono::duration<double>(SyncClock::now() - started).count();
         counters.cpu_lane_wait_seconds += waited;
+        finish_lane_prefetch();
         check_lane_gate();
         if (deferred_lane.verify) {
             counters.verify_lane_wait_seconds += waited;
@@ -885,11 +987,114 @@ struct SegmentExecution {
     }
 
     void join_deferred_lane_noexcept() noexcept {
+        if (lane_prefetch_only) {
+            lane_prefetch_only = false;
+            lane_prefetch.stop.store(true, std::memory_order_release);
+            if (lane_thread) { lane_thread->wait_noexcept(); }
+            lane_prefetch.armed = false;
+        }
         if (!deferred_lane.pending) { return; }
         deferred_lane.pending = false;
         gate_pending          = false;
+        lane_prefetch.stop.store(true, std::memory_order_release);
         if (lane_thread) { lane_thread->wait_noexcept(); }
+        lane_prefetch.armed = false;
+        lane_prefetch.predicted.clear();
     }
+
+    // ---- lane prefetch (ProgramToggles::lane_prefetch) ------------------------------------------
+    bool lane_prefetch_ready() const noexcept {
+        return options.toggles.lane_prefetch && sync_lean_ready();
+    }
+
+    // After the join: books the lane's prefetch round (the prediction stays for scoring).
+    void finish_lane_prefetch() {
+        auto& ahead = lane_prefetch;
+        if (!ahead.armed) { return; }
+        ahead.armed = false;
+        prefetch_step.bytes += ahead.bytes;
+        prefetch_step.lane_seconds += ahead.seconds;
+        prefetch_step.rounds += ahead.bytes ? 1 : 0;
+        prefetch_step.stopped += ahead.stopped.load(std::memory_order_relaxed) ? 1 : 0;
+        ahead.experts.clear();
+    }
+
+    // The deferred job of this layer will prefetch layer + 1 (prediction enqueued by
+    // enqueue_lookahead): reset the handoff before the job starts.
+    void arm_lane_prefetch(std::uint32_t next_layer) {
+        auto& ahead = lane_prefetch;
+        ahead.armed = true;
+        ahead.layer = next_layer;
+        ahead.predicted.clear();
+        ahead.read.clear();
+        ahead.experts.clear();
+        ahead.bytes   = 0;
+        ahead.seconds = 0;
+        ahead.ready.store(false, std::memory_order_relaxed);
+        ahead.stop.store(false, std::memory_order_relaxed);
+        ahead.stopped.store(false, std::memory_order_relaxed);
+    }
+
+    // Host thread, after this layer's launches: reads the prediction of layer + 1 (the router
+    // ran right after this layer's routing readback, so the wait is short), picks the predicted
+    // routes that are not in VRAM and whose RAM frame is ready, and releases the lane to read
+    // them. Never touches residency state (no lease is kept, no statistic changes).
+    void publish_lane_prefetch() {
+        auto& ahead = lane_prefetch;
+        if (!ahead.armed) { return; }
+        if (lookahead_enqueued) {
+            const auto started = SyncClock::now();
+            CUDA_CHECK(cudaEventSynchronize(lookahead_event));
+            prefetch_step.wait_seconds +=
+                std::chrono::duration<double>(SyncClock::now() - started).count();
+            lookahead_enqueued = false;
+            ahead.predicted.resize(c.top_k_experts);
+            std::memcpy(ahead.predicted.data(), lookahead_host->data(),
+                        ahead.predicted.size() * 4);
+            ahead.read.assign(ahead.predicted.size(), 0);
+            for (std::size_t n = 0; n < ahead.predicted.size(); ++n) {
+                const auto id = ahead.predicted[n];
+                if (id < 0 || id >= static_cast<int>(c.num_experts) ||
+                    residency->device_resident(ahead.layer, static_cast<std::uint32_t>(id))) {
+                    continue;
+                }
+                if (const auto weights =
+                        residency->host_weights_hint(ahead.layer, static_cast<std::uint32_t>(id))) {
+                    ahead.experts.push_back({(*weights)[0], (*weights)[1], (*weights)[2]});
+                    ahead.read[n] = 1;
+                }
+            }
+        }
+        ahead.ready.store(true, std::memory_order_release);
+    }
+
+    // At layer `layer`'s real routing (after the join): scores its prediction.
+    void score_lane_prefetch(std::uint32_t layer, std::span<const std::int32_t> chosen,
+                             std::span<const DecodeRouteKind> kinds) {
+        auto& ahead = lane_prefetch;
+        for (std::size_t route = 0; route < chosen.size(); ++route) {
+            if (kinds[route] != DecodeRouteKind::cpu) { continue; }
+            ++prefetch_step.cpu_routes;
+            if (ahead.layer != layer || ahead.predicted.empty()) { continue; }
+            for (std::size_t n = 0; n < ahead.predicted.size(); ++n) {
+                if (ahead.read[n] && ahead.predicted[n] == chosen[route]) {
+                    ++prefetch_step.cpu_routes_prefetched;
+                    break;
+                }
+            }
+        }
+        if (ahead.layer != layer || ahead.predicted.empty()) { return; }
+        for (std::size_t n = 0; n < ahead.predicted.size(); ++n) {
+            const bool hit = std::find(chosen.begin(), chosen.end(), ahead.predicted[n]) !=
+                             chosen.end();
+            ++prefetch_step.predictions;
+            prefetch_step.prediction_hits += hit;
+            prefetch_step.prefetched += ahead.read[n];
+            prefetch_step.prefetch_hits += hit && ahead.read[n];
+        }
+        ahead.predicted.clear();
+    }
+    // ---- end lane prefetch ----------------------------------------------------------------------
 
     // Collects event-timed scopes (and deferred attention-op events) once the device is idle.
     void collect_profile() {
@@ -1026,6 +1231,7 @@ struct SegmentExecution {
         for (auto& prediction : route_prediction) { prediction.clear(); }
         lookahead_enqueued = false;
         for (auto& prediction : lookahead_routes) { prediction.clear(); }
+        lane_prefetch.predicted.clear();
         engram_staged = engram_stage_pending = false;
         dspark_taps.clear();
         dspark_begin = dspark_count = 0;
@@ -1786,6 +1992,58 @@ struct SegmentExecution {
         return true;
     }
 
+    // Host-mode split upload (CpuMissOptions::host_split_upload, sync-lean decode): of this
+    // layer's CPU routes whose RAM frame is ready, the last `count` in route order run on the GPU
+    // instead (streamed staging upload with the tiers held: no promotion, no tier change) while
+    // the lane computes the others. A fixed setting moves up to that many; auto (-1) picks the
+    // count that minimizes max(lane time of the routes left, upload + GPU time of the moved
+    // ones) from the configured rates only, so the placement does not depend on timing samples.
+    void split_host_routes(std::uint32_t layer, std::span<const std::int32_t> chosen,
+                           const Tensor& input, std::vector<DecodeRouteKind>& kinds) {
+        const auto setting = options.cpu_miss.host_split_upload;
+        if (!setting || !sync_lean_ready()) { return; }
+        std::vector<std::uint32_t> movable;
+        std::size_t cpu_routes = 0;
+        double movable_bytes   = 0;
+        for (std::uint32_t route = 0; route < kinds.size(); ++route) {
+            if (kinds[route] != DecodeRouteKind::cpu) { continue; }
+            ++cpu_routes;
+            const auto id = static_cast<std::uint32_t>(chosen[route]);
+            if (residency->host_resident(layer, id)) {
+                movable.push_back(route);
+                movable_bytes += double(model.storage().expert(layer, id).bytes());
+            }
+        }
+        if (movable.empty()) { return; }
+        std::size_t count = 0;
+        if (setting > 0) {
+            count = std::min<std::size_t>(std::size_t(setting), movable.size());
+        } else {
+            const auto& costs  = options.cpu_miss;
+            const double bytes = movable_bytes / double(movable.size());
+            const double work  = double(cpu_expert_work(input));
+            const double cpu_seconds = costs.cpu_bytes_per_second > 0
+                                           ? bytes / costs.cpu_bytes_per_second
+                                           : 2.0 * work / (costs.cpu_gflops * 1e9);
+            if (!(costs.pcie_bytes_per_second > 0) || !(cpu_seconds > 0)) { return; }
+            const double gpu_seconds =
+                bytes / costs.pcie_bytes_per_second + 2.0 * work / (costs.gpu_gflops * 1e9);
+            double best = double(cpu_routes) * cpu_seconds;
+            for (std::size_t moved = 1; moved <= movable.size(); ++moved) {
+                const double cost = std::max(double(cpu_routes - moved) * cpu_seconds,
+                                             double(moved) * gpu_seconds);
+                if (cost < best) {
+                    best  = cost;
+                    count = moved;
+                }
+            }
+        }
+        for (std::size_t n = 0; n < count; ++n) {
+            kinds[movable[movable.size() - 1 - n]] = DecodeRouteKind::gpu;
+            ++sync_profile.split_routes;
+        }
+    }
+
     // ---- source-miss staging (INFERNIX_DEEPSEEK_MISS_PREFETCH) --------------------------------
     // Decode only: one column, a residency whose stager exists.
     bool miss_staging(const Tensor& input) const {
@@ -1797,9 +2055,10 @@ struct SegmentExecution {
     // + 1's ffn_norm (mixed with this layer's FFN coefficients `mix`, which layer + 1's own are
     // not known yet) and its router with its bias and the same sqrt-softplus top-k as ffn(). Only
     // fresh workspace buffers are written: the real step's values are untouched.
-    void enqueue_lookahead(std::uint32_t layer, const Tensor& residual, const Tensor& mix) {
+    void enqueue_lookahead(std::uint32_t layer, const Tensor& residual, const Tensor& mix,
+                           bool force = false) {
         lookahead_enqueued = false;
-        if (!options.experts.miss_lookahead || layer + 1 >= ownership.end) { return; }
+        if ((!options.experts.miss_lookahead && !force) || layer + 1 >= ownership.end) { return; }
         const auto prefix = "text/layers/" + std::to_string(layer + 1) + "/";
         auto wide         = alloc(DType::FP32, c.hidden_size);
         (void)normalize(residual, prefix + "ffn_norm", &wide, &mix, c.hc_mult);
@@ -1994,12 +2253,16 @@ struct SegmentExecution {
         const auto before = audit ? snapshot(residual) : std::vector<float>{};
         const auto moe    = prefix + "moe/";
         auto input32      = alloc(DType::FP32, c.hidden_size);
-        auto input  = normalize(residual, prefix + "ffn_norm", &input32, &previous, c.hc_mult);
         auto logits = alloc(DType::FP32, c.num_experts), ids = alloc(DType::I32, c.top_k_experts),
              weights = alloc(DType::FP32, c.top_k_experts);
-        project(input32, moe + "router", logits);
-        ops::sqrt_softplus_topk(logits, vector(moe + "router_bias"), c.top_k_experts,
-                                c.routed_scaling_factor, ids, weights, stream());
+        std::optional<Tensor> normalized;
+        gpu_scope(sync_profile.gpu_route_seconds, [&] {
+            normalized = normalize(residual, prefix + "ffn_norm", &input32, &previous, c.hc_mult);
+            project(input32, moe + "router", logits);
+            ops::sqrt_softplus_topk(logits, vector(moe + "router_bias"), c.top_k_experts,
+                                    c.routed_scaling_factor, ids, weights, stream());
+        });
+        auto input = *normalized;
         auto gate_up    = alloc(DType::FP32, 2 * c.moe_intermediate_size),
              activation = alloc(DType::BF16, c.moe_intermediate_size),
              result     = alloc(DType::FP32, c.hidden_size);
@@ -2025,6 +2288,15 @@ struct SegmentExecution {
         // The lookahead router runs after the routing readback point, so it never delays it.
         const bool staging = miss_staging(input);
         if (staging) { enqueue_lookahead(layer, residual, previous); }
+        // Lane prefetch: layer + 1's routes predicted on the device for the lane (whole sync-lean
+        // layers of this segment only; ProgramToggles::lane_prefetch).
+        const bool prefetch_ahead =
+            !staging && lane_input && lean_step && layer + 1 < ownership.end &&
+            lane_prefetch_ready() && lane_gate_usable();
+        if (lane_input && lean_step && cpu::canonical_team_affinity() != lane_prefetch_ready()) {
+            cpu::set_canonical_team_affinity(lane_prefetch_ready());
+        }
+        if (prefetch_ahead) { enqueue_lookahead(layer, residual, previous, true); }
         const ExpertBlock shared(model.weight(moe + "shared_gate"), model.weight(moe + "shared_up"),
                                  model.weight(moe + "shared_down"), c.swiglu_limit, options.fast_experts);
         timed(counters.shared_expert_seconds, [&] {
@@ -2117,7 +2389,7 @@ struct SegmentExecution {
         using Kind      = DecodeRouteKind;
         auto routed_all = workspace.alloc(DType::FP32, {int(c.hidden_size), int(top_k)});
         const auto column = [&](std::uint32_t route) { return routed_all.slice(1, int(route), 1); };
-        DecodeRoutePlan plan;
+        std::vector<Kind> decided(top_k, Kind::gpu);
         for (std::uint32_t route = 0; route < top_k; ++route) {
             if (chosen[route] < 0 || chosen[route] >= static_cast<int>(c.num_experts)) {
                 throw std::runtime_error("DeepSeek: routing selected invalid expert");
@@ -2125,16 +2397,17 @@ struct SegmentExecution {
             const auto id = static_cast<std::uint32_t>(chosen[route]);
             auto slot     = column(route);
             if (batch_remote && borrowed_routes[route] != 0) {
-                plan.push(Kind::packed_remote);
+                decided[route] = Kind::packed_remote;
             } else if (!batch_remote && options.cpu_miss.mode != CpuMissMode::cpu &&
                        remote_expert && remote_expert(layer, id, input, slot)) {
-                plan.push(Kind::slot_remote);
+                decided[route] = Kind::slot_remote;
             } else if (lane_input && choose_cpu_route(layer, id, input)) {
-                plan.push(Kind::cpu);
-            } else {
-                plan.push(Kind::gpu);
+                decided[route] = Kind::cpu;
             }
         }
+        if (lane_input && lean_step && !staging) { split_host_routes(layer, chosen, input, decided); }
+        DecodeRoutePlan plan;
+        for (const auto kind : decided) { plan.push(kind); }
         const auto& kinds         = plan.kind;
         const auto& index         = plan.index;
         const std::uint32_t cpu_count = plan.cpu;
@@ -2150,7 +2423,9 @@ struct SegmentExecution {
             ++sync_profile.layers;
             sync_profile.cpu_layers += cpu_count ? 1 : 0;
             sync_profile.cpu_routes += cpu_count;
+            score_lane_prefetch(layer, chosen, kinds);
         }
+        if (prefetch_ahead) { arm_lane_prefetch(layer + 1); }
         std::vector<std::uint8_t> done(top_k, 0);
         const auto run_gpu = [&](std::uint32_t route) {
             const auto block = expert(layer, static_cast<std::uint32_t>(chosen[route]),
@@ -2420,17 +2695,31 @@ struct SegmentExecution {
             }
             collect_lookahead(true);
         }
+        if (prefetch_ahead) {
+            if (!deferred) {
+                // No deferred CPU job (no CPU route, or it was joined): a prefetch-only round,
+                // joined at the next routing readback like a deferred job.
+                auto& thread = cpu_lane();
+                thread.wait();
+                thread.start([this] { run_lane_prefetch(); });
+                lane_prefetch_only = true;
+            }
+            publish_lane_prefetch();
+        }
+        if (gate_pending) {
+            // Sync-lean: the device waits here (not the host) until the lane published.
+            gpu_scope(sync_profile.gpu_gate_seconds, [&] {
+                enqueue_lane_gate(gate_device, deferred_lane.sequence, lane_gate_timeout_ns,
+                                  stream());
+            });
+            gate_pending = false;
+            ++sync_profile.gated_layers;
+        }
         Tensor cpu_columns;
+        gpu_scope(sync_profile.gpu_combine_seconds, [&] {
         if (cpu_count) {
             const auto started = std::chrono::steady_clock::now();
             cpu_columns = workspace.alloc(DType::FP32, {int(c.hidden_size), int(cpu_count)});
-            if (gate_pending) {
-                // Sync-lean: the device waits here (not the host) until the lane published.
-                enqueue_lane_gate(gate_device, deferred_lane.sequence, lane_gate_timeout_ns,
-                                  stream());
-                gate_pending = false;
-                ++sync_profile.gated_layers;
-            }
             CUDA_CHECK(cudaMemcpyAsync(cpu_columns.data, pinned->outputs,
                                        std::size_t(cpu_count) * hidden * 4,
                                        cudaMemcpyHostToDevice, stream()));
@@ -2450,6 +2739,7 @@ struct SegmentExecution {
         }
         ops::manifold_hc_post(result, coefficients.post, coefficients.comb, c.hc_mult, residual,
                               stream());
+        });
         // Sync-lean: submit the gate, the upload and the combine now (WDDM batches launches), so
         // the device runs them as soon as the lane publishes.
         if (deferred) { device.flush(); }
@@ -2550,6 +2840,19 @@ struct SegmentExecution {
         }
     };
 
+    // Projection of the batched attention. verify_lean (`columns`, 1..6 columns): the GGUF
+    // register kernel that decodes each stored weight once for all columns
+    // (try_gguf_projection_fp32: T=1 on GEMV v2, T=2..6 one accumulator per column; every column
+    // bitwise the single-column projection of the decode step). Prefill keeps projection_fp32.
+    void prompt_projection(const Tensor& input, const Weight& weight, Tensor& output,
+                           bool columns) {
+        if (columns && input.ne[1] <= 6 &&
+            ops::detail::try_gguf_projection_fp32(input, weight, output, stream(), true)) {
+            return;
+        }
+        ops::projection_fp32(input, weight, output, stream());
+    }
+
     static std::int32_t* prompt_metadata(PromptAttention& batch) {
         return batch.metadata_view ? batch.metadata_view
                                    : static_cast<std::int32_t*>(batch.metadata.p);
@@ -2616,10 +2919,11 @@ struct SegmentExecution {
             prompt_column(frame, column, true);
         }
         attention_ops.measure("query_a", stream(), [&] {
-            ops::projection_fp32(input, model.weight(attention + "query_a"), query_a, stream());
+            prompt_projection(input, model.weight(attention + "query_a"), query_a,
+                              batch.verify_lean);
         });
         attention_ops.measure("kv_projection", stream(), [&] {
-            ops::projection_fp32(input, model.weight(attention + "kv"), kv_raw, stream());
+            prompt_projection(input, model.weight(attention + "kv"), kv_raw, batch.verify_lean);
         });
         attention_ops.measure("query_kv_norm", stream(), [&] {
             ops::manifold_hc_pre_norm(query_a, nullptr, vector(attention + "query_a_norm"),
@@ -2633,7 +2937,8 @@ struct SegmentExecution {
             round(kv, ops::BlockFloatRounding::E4M3_E8M0);
         });
         attention_ops.measure("query_b", stream(), [&] {
-            ops::projection_fp32(qr, model.weight(attention + "query_b"), query_raw, stream());
+            prompt_projection(qr, model.weight(attention + "query_b"), query_raw,
+                              batch.verify_lean);
         });
         attention_ops.measure("query_rope_cast", stream(), [&] {
             ops::cast_fp32_to_bf16(query_raw, query, stream());
@@ -2708,7 +3013,7 @@ struct SegmentExecution {
                 part.qdata = static_cast<const std::byte*>(whole.qdata) +
                              std::size_t(group) * c.o_lora_rank * row_bytes;
                 part.n = part.shape[0] = part.padded_shape[0] = c.o_lora_rank;
-                ops::projection_fp32(packed, part, group_result, stream());
+                prompt_projection(packed, part, group_result, batch.verify_lean);
                 CUDA_CHECK(cudaMemcpy2DAsync(
                     static_cast<float*>(latent.data) + std::size_t(group) * c.o_lora_rank,
                     std::size_t(latent_width) * 4, group_result.data,
@@ -2722,7 +3027,8 @@ struct SegmentExecution {
                       {static_cast<int>(c.hidden_size), static_cast<int>(columns)});
         attention_ops.measure("output_b", stream(), [&] {
             ops::cast_fp32_to_bf16(latent, latent16, stream());
-            ops::projection_fp32(latent16, model.weight(attention + "output_b"), result, stream());
+            prompt_projection(latent16, model.weight(attention + "output_b"), result,
+                              batch.verify_lean);
         });
         for (std::uint32_t local = 0; local < columns; ++local) {
             const auto column = first + local;
@@ -3488,8 +3794,12 @@ struct SegmentExecution {
                 capture_dspark_taps(layer, residual, next);
             }
             if (lean_step && !engram_staged && c.engram.index(layer) >= 0) { stage_engram(); }
-            engram(layer, residual, prefix + "engram/");
-            const auto attention_coefficients = coefficients(residual, prefix + "hc_attention/");
+            std::optional<Coefficients> pre_coefficients;
+            gpu_scope(sync_profile.gpu_pre_seconds, [&] {
+                engram(layer, residual, prefix + "engram/");
+                pre_coefficients = coefficients(residual, prefix + "hc_attention/");
+            });
+            const auto& attention_coefficients = *pre_coefficients;
             const auto enqueue_started = SyncClock::now();
             timed(counters.attention_seconds, [&] {
                 attention(layer, residual, has_previous ? &previous : nullptr,
@@ -3500,7 +3810,10 @@ struct SegmentExecution {
             // Sync-lean: the attention queued behind a lane gate is submitted at once.
             if (deferred_lane.pending) { device.flush(); }
             if (!event_scopes()) { attention_ops.collect_after_sync(); }
-            const auto ffn_coefficients = coefficients(residual, prefix + "hc_ffn/");
+            std::optional<Coefficients> post_coefficients;
+            gpu_scope(sync_profile.gpu_pre_seconds,
+                      [&] { post_coefficients = coefficients(residual, prefix + "hc_ffn/"); });
+            const auto& ffn_coefficients = *post_coefficients;
             if (lean_step && !engram_staged && layer + 1 < ownership.end &&
                 c.engram.index(layer + 1) >= 0) {
                 // Lean decode: the host reads the next layer's Engram rows while the device runs
@@ -3769,16 +4082,20 @@ struct SegmentExecution {
                     });
                     if (!event_scopes()) { attention_ops.collect_after_sync(); }
                 }
-                const auto ffn_coefficients = coefficients(residual, prefix + "hc_ffn/");
-                auto input32 = alloc(DType::FP32, c.hidden_size);
-                auto input   = normalize(residual, prefix + "ffn_norm", &input32,
-                                         &attention_coefficients.pre, c.hc_mult);
-                auto logits  = alloc(DType::FP32, c.num_experts);
-                auto ids     = alloc(DType::I32, top_k);
-                auto weights = alloc(DType::FP32, top_k);
-                project(input32, prefix + "moe/router", logits);
-                ops::sqrt_softplus_topk(logits, vector(prefix + "moe/router_bias"), top_k,
-                                        c.routed_scaling_factor, ids, weights, stream());
+                Coefficients ffn_coefficients;
+                Tensor input32, input, ids, weights;
+                attention_ops.measure("column_router", stream(), [&] {
+                    ffn_coefficients = coefficients(residual, prefix + "hc_ffn/");
+                    input32 = alloc(DType::FP32, c.hidden_size);
+                    input   = normalize(residual, prefix + "ffn_norm", &input32,
+                                        &attention_coefficients.pre, c.hc_mult);
+                    auto logits = alloc(DType::FP32, c.num_experts);
+                    ids         = alloc(DType::I32, top_k);
+                    weights     = alloc(DType::FP32, top_k);
+                    project(input32, prefix + "moe/router", logits);
+                    ops::sqrt_softplus_topk(logits, vector(prefix + "moe/router_bias"), top_k,
+                                            c.routed_scaling_factor, ids, weights, stream());
+                });
                 const auto copy = [&](void* target, const Tensor& source) {
                     CUDA_CHECK(cudaMemcpyAsync(target, source.data, source.bytes(),
                                                cudaMemcpyDeviceToDevice, stream()));
@@ -3826,9 +4143,12 @@ struct SegmentExecution {
                            DType::FP32, c.hidden_size);
                 auto* saved = static_cast<float*>(moe.coefficients.p) +
                               std::size_t(column) * (c.hc_mult + c.hc_mult * c.hc_mult);
-                ops::manifold_hc_post(result, matrix(saved, DType::FP32, c.hc_mult),
-                                      matrix(saved + c.hc_mult, DType::FP32, c.hc_mult * c.hc_mult),
-                                      c.hc_mult, residual, stream());
+                attention_ops.measure("column_hc_post", stream(), [&] {
+                    ops::manifold_hc_post(result, matrix(saved, DType::FP32, c.hc_mult),
+                                          matrix(saved + c.hc_mult, DType::FP32,
+                                                 c.hc_mult * c.hc_mult),
+                                          c.hc_mult, residual, stream());
+                });
                 record_layer(layer);
                 prompt_column(frame, column, true);
             }
@@ -4120,7 +4440,7 @@ struct SegmentExecution {
                       {static_cast<int>(c.vocab_size), static_cast<int>(columns)});
         ops::manifold_hc_pre_norm(incoming, &previous_mix, vector("text/final_norm"), c.hc_mult,
                                   c.rms_norm_eps, normalized, nullptr, stream());
-        ops::projection_fp32(normalized, model.weight("text/output_head"), output, stream());
+        prompt_projection(normalized, model.weight("text/output_head"), output, true);
         CUDA_CHECK(cudaMemcpyAsync(buffers.logits_host.data(), output.data, output.bytes(),
                                    cudaMemcpyDeviceToHost, stream()));
         CUDA_CHECK(cudaEventRecord(verify_logits_event, stream()));
@@ -4930,6 +5250,7 @@ struct Program::Impl {
     void emit_step_profile(std::uint32_t position, double wall, const StepSnapshot& before) const {
         const auto after = step_snapshot();
         double traced    = after.handoff - before.handoff;
+        std::vector<std::array<double, 4>> device_spans; // span, attention, shared, routed
         std::uint64_t syncs = 0, loads = 0;
         for (std::size_t index = 0; index < segments.size(); ++index) {
             const auto& now  = after.counters[index];
@@ -4940,6 +5261,7 @@ struct Program::Impl {
             const auto attention = now.attention_seconds - then.attention_seconds;
             const auto shared    = now.shared_expert_seconds - then.shared_expert_seconds;
             const auto gpu       = now.routed_compute_seconds - then.routed_compute_seconds;
+            device_spans.push_back({span, attention, shared, gpu});
             const auto cpu       = now.cpu_miss_seconds - then.cpu_miss_seconds;
             const auto transfer  = now.cpu_transfer_seconds - then.cpu_transfer_seconds;
             const auto lane_wait = now.cpu_lane_wait_seconds - then.cpu_lane_wait_seconds;
@@ -4967,7 +5289,7 @@ struct Program::Impl {
                          static_cast<unsigned long long>(now.cpu_lane_overlaps -
                                                          then.cpu_lane_overlaps));
         }
-        emit_sync_profile(position);
+        emit_sync_profile(position, &device_spans, wall);
         std::fprintf(stderr,
                      "deepseek_step_profile position=%u wall_s=%.6f traced_s=%.6f untraced_s=%.6f "
                      "handoff_s=%.6f event_scopes=%d host_syncs=%llu expert_loads=%llu\n",
@@ -4981,7 +5303,18 @@ struct Program::Impl {
     // plus host milliseconds reading Engram rows, enqueueing attention and inside the MoE (waits
     // included), and the step's layer mix (CPU layers, gated layers, CPU routes). Every 32 steps a
     // cumulative per-layer line follows: tokens with >= 1 CPU route / CPU routes per layer.
-    void emit_sync_profile(std::uint32_t position) const {
+    // device_spans (event profile): per segment the step's span and attention / shared / routed
+    // scopes; with them a deepseek_gpu_profile line splits the segment's device span into busy
+    // (every timed kernel scope), gate (device waiting for the CPU lane) and unscoped (the device
+    // idle between scopes: waiting for host launches) milliseconds. Kernel spans that include
+    // launch gaps inside a scope (e.g. a launch-bound attention) still count as busy.
+    bool event_profile_on() const noexcept {
+        return options.profile && options.toggles.event_profile;
+    }
+
+    void emit_sync_profile(std::uint32_t position,
+                           const std::vector<std::array<double, 4>>* device_spans = nullptr,
+                           double wall = 0) const {
         static constexpr const char* names[] = {"route", "lane_join", "lane_deferred", "cpu_out",
                                                 "engram", "finite", "logits", "device"};
         static_assert(std::size(names) == SegmentExecution::sync_site_count);
@@ -5010,6 +5343,59 @@ struct Program::Impl {
                          static_cast<unsigned long long>(profile.gated_layers),
                          static_cast<unsigned long long>(profile.cpu_routes),
                          options.toggles.sync_lean ? 1 : 0);
+            if (device_spans && index < device_spans->size() && event_profile_on()) {
+                const auto& spans = (*device_spans)[index];
+                const double busy = spans[1] + spans[2] + spans[3] + profile.gpu_pre_seconds +
+                                    profile.gpu_route_seconds + profile.gpu_combine_seconds;
+                const double gate = profile.gpu_gate_seconds;
+                std::fprintf(stderr,
+                             "deepseek_gpu_profile position=%u segment=%zu wall_ms=%.3f "
+                             "span_ms=%.3f busy_ms=%.3f gate_ms=%.3f unscoped_ms=%.3f "
+                             "idle_ms=%.3f attention_ms=%.3f shared_ms=%.3f routed_ms=%.3f "
+                             "pre_ms=%.3f route_ms=%.3f combine_ms=%.3f\n",
+                             position, index, wall * 1e3, spans[0] * 1e3, busy * 1e3, gate * 1e3,
+                             (spans[0] - busy - gate) * 1e3, (spans[0] - busy) * 1e3,
+                             spans[1] * 1e3, spans[2] * 1e3, spans[3] * 1e3,
+                             profile.gpu_pre_seconds * 1e3, profile.gpu_route_seconds * 1e3,
+                             profile.gpu_combine_seconds * 1e3);
+            }
+            const auto& segment = *segments[index];
+            if (profile.split_routes || segment.options.cpu_miss.host_split_upload) {
+                std::fprintf(stderr, "deepseek_split_upload position=%u segment=%zu routes=%llu\n",
+                             position, index,
+                             static_cast<unsigned long long>(profile.split_routes));
+            }
+            if (options.toggles.lane_prefetch) {
+                const auto& step  = segment.prefetch_step;
+                auto total        = segment.prefetch_total;
+                total.add(step);
+                const auto ratio = [](std::uint64_t part, std::uint64_t whole) {
+                    return whole ? double(part) / double(whole) : 0.0;
+                };
+                std::fprintf(
+                    stderr,
+                    "deepseek_lane_prefetch position=%u segment=%zu step(pred=%llu hit=%llu "
+                    "read=%llu read_hit=%llu cpu_routes=%llu cpu_prefetched=%llu mb=%.2f "
+                    "lane_ms=%.3f stopped=%llu rounds=%llu wait_ms=%.3f) "
+                    "total(hit_rate=%.4f read_precision=%.4f cpu_coverage=%.4f mb_per_round=%.2f "
+                    "lane_ms_per_round=%.3f stopped=%llu rounds=%llu)\n",
+                    position, index, static_cast<unsigned long long>(step.predictions),
+                    static_cast<unsigned long long>(step.prediction_hits),
+                    static_cast<unsigned long long>(step.prefetched),
+                    static_cast<unsigned long long>(step.prefetch_hits),
+                    static_cast<unsigned long long>(step.cpu_routes),
+                    static_cast<unsigned long long>(step.cpu_routes_prefetched),
+                    double(step.bytes) / 1e6, step.lane_seconds * 1e3,
+                    static_cast<unsigned long long>(step.stopped),
+                    static_cast<unsigned long long>(step.rounds), step.wait_seconds * 1e3,
+                    ratio(total.prediction_hits, total.predictions),
+                    ratio(total.prefetch_hits, total.prefetched),
+                    ratio(total.cpu_routes_prefetched, total.cpu_routes),
+                    total.rounds ? double(total.bytes) / 1e6 / double(total.rounds) : 0.0,
+                    total.rounds ? total.lane_seconds * 1e3 / double(total.rounds) : 0.0,
+                    static_cast<unsigned long long>(total.stopped),
+                    static_cast<unsigned long long>(total.rounds));
+            }
         }
         if (steps % 32 != 0) { return; }
         for (std::size_t index = 0; index < segments.size(); ++index) {
@@ -5113,10 +5499,15 @@ struct Program::Impl {
         struct LeanScope {
             std::vector<std::unique_ptr<SegmentExecution>>& segments;
             explicit LeanScope(std::vector<std::unique_ptr<SegmentExecution>>& all) : segments(all) {
-                for (auto& segment : segments) { segment->lean_step = true; }
+                for (auto& segment : segments) {
+                    segment->lean_step = true;
+                    // PROFILE_ATTENTION_OPS: this pass's ops are booked as verify_<op>.
+                    segment->attention_ops.set_prefix("verify_");
+                }
             }
             ~LeanScope() {
                 for (auto& segment : segments) {
+                    segment->attention_ops.set_prefix({});
                     segment->lean_step       = false;
                     segment->engram_staged   = false;
                     segment->engram_column   = 0;
@@ -5255,7 +5646,11 @@ struct Program::Impl {
         const bool step_lines =
             options.profile && (options.toggles.event_profile || options.toggles.step_profile);
         const auto before = step_lines ? step_snapshot() : StepSnapshot{};
-        for (auto& segment : segments) { segment->sync_profile = {}; }
+        for (auto& segment : segments) {
+            segment->sync_profile = {};
+            segment->prefetch_total.add(segment->prefetch_step);
+            segment->prefetch_step = {};
+        }
         // Lean decode (ProgramToggles::lean_decode) for this step only; cleared on every exit.
         const bool lean = options.toggles.lean_decode;
         struct LeanScope {

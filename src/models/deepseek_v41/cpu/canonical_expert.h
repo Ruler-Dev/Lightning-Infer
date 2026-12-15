@@ -2,6 +2,7 @@
 
 #include "models/deepseek_v41/cpu/canonical_projection.h"
 
+#include <atomic>
 #include <cstdint>
 #include <span>
 
@@ -50,6 +51,18 @@ void set_canonical_cpu_default_batch_reuse(bool enabled);
 // std::invalid_argument before writing any output if a job is invalid.
 void canonical_experts_avx2(std::span<const CanonicalExpertJob> jobs, std::size_t tokens_t,
                             float swiglu_limit, const CanonicalExpertOptions& options);
+
+// Lane prefetch (INFERNIX_DEEPSEEK_LANE_PREFETCH): reads every cache line of the experts'
+// gate/up/down rows with the persistent team, split into the same items as the ggml compute
+// rounds (and, with set_canonical_team_affinity, claimed on the same L3 domains), so a later
+// canonical_experts_avx2 / canonical_expert_avx2 of these experts finds its rows in the caches
+// of the CCD that computes them. Writes nothing; stops between items once *stop is true. All
+// experts must share one shape (else nothing is read). Returns the bytes read.
+struct CanonicalExpertWeights {
+    Weight gate, up, down;
+};
+std::uint64_t canonical_experts_prefetch(std::span<const CanonicalExpertWeights> experts,
+                                         unsigned workers, const std::atomic<bool>* stop);
 
 // One expert with canonical_cpu_default_kernel() and canonical_cpu_default_batch_reuse().
 void canonical_expert_avx2(const Weight& gate, const Weight& up, const Weight& down,

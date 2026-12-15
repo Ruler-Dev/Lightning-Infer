@@ -43,6 +43,10 @@ struct DeepSeekDSparkOptions {
     bool lookup = false;
     std::uint32_t lookup_ngram = 4;
     std::uint32_t lookup_max = 5;
+    // INFERNIX_DEEPSEEK_DSPARK_MAX_DRAFTS (runtime, 0 = off, 1..5): caps the drafts of a batched
+    // round (DSpark or lookup) below the construction-time --draft-tokens, so one process can
+    // compare verification rounds of 2..6 columns.
+    std::uint32_t max_drafts = 0;
     std::filesystem::path path;
 };
 
@@ -60,6 +64,7 @@ inline DeepSeekDSparkOptions deepseek_v41_dspark_options(
     const auto lookup_ngram = environment("INFERNIX_DEEPSEEK_LOOKUP_NGRAM");
     const auto lookup_max = environment("INFERNIX_DEEPSEEK_LOOKUP_MAX");
     const auto verify_lean = environment("INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN");
+    const auto max_drafts = environment("INFERNIX_DEEPSEEK_DSPARK_MAX_DRAFTS");
     if (verify_lean && *verify_lean != "0" && *verify_lean != "1") {
         throw std::invalid_argument("INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN must be 0 or 1");
     }
@@ -119,6 +124,8 @@ inline DeepSeekDSparkOptions deepseek_v41_dspark_options(
         bounded(lookup_ngram, "INFERNIX_DEEPSEEK_LOOKUP_NGRAM", 2, 8, 4));
     result.lookup_max = static_cast<std::uint32_t>(
         bounded(lookup_max, "INFERNIX_DEEPSEEK_LOOKUP_MAX", 1, 5, 5));
+    result.max_drafts = static_cast<std::uint32_t>(
+        bounded(max_drafts, "INFERNIX_DEEPSEEK_DSPARK_MAX_DRAFTS", 0, 5, 0));
     result.experts_device = static_cast<int>(
         bounded(experts_device, "INFERNIX_DEEPSEEK_DSPARK_EXPERTS_DEVICE", -1, 15, -1));
     if (min_confidence && !min_confidence->empty()) {
@@ -222,6 +229,19 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         cpu.fast_blocks = flag(key("CPU_FAST_BLOCKS"), cpu.fast_blocks);
         cpu.host_upload_advantage =
             real_value(key("CPU_HOST_UPLOAD_ADVANTAGE"), cpu.host_upload_advantage);
+        if (const auto split = environment(key("HOST_SPLIT_UPLOAD"))) {
+            if (*split == "auto") {
+                cpu.host_split_upload = -1;
+            } else {
+                const auto count = unsigned_value(key("HOST_SPLIT_UPLOAD"), 0);
+                if (count > 6) {
+                    throw std::invalid_argument(
+                        "DeepSeek HOST_SPLIT_UPLOAD must be 0..6 or auto: " +
+                        key("HOST_SPLIT_UPLOAD"));
+                }
+                cpu.host_split_upload = static_cast<int>(count);
+            }
+        }
         const auto calibration =
             unsigned_value(key("CPU_CALIBRATION_INTERVAL"), cpu.calibration_interval);
         const auto workers = unsigned_value(key("CPU_WORKERS"), cpu.workers);
@@ -370,6 +390,8 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         toggles.lean_decode       = flag("INFERNIX_DEEPSEEK_LEAN_DECODE", false);
         // Sync-lean decode (ProgramToggles::sync_lean): device-gated CPU lane, no host lane join.
         toggles.sync_lean         = flag("INFERNIX_DEEPSEEK_SYNC_LEAN", false);
+        // Lane prefetch (ProgramToggles::lane_prefetch): predicted host experts read ahead.
+        toggles.lane_prefetch     = flag("INFERNIX_DEEPSEEK_LANE_PREFETCH", false);
         // Decode-shaped batched verification (ProgramToggles::verify_lean).
         toggles.verify_lean       = flag("INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN", false);
         toggles.verify_lean_column_attention =
@@ -473,24 +495,24 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
     key.remove_prefix(prefix.size());
     // CPU_FUSED (WP1) and CPU_GGML are process-wide; update_runtime_options sets the CPU library
     // default kernel.
-    static constexpr std::array<std::string_view, 20> global{
+    static constexpr std::array<std::string_view, 21> global{
         "PROFILE",          "PROFILE_COUNTERS",          "FAST_EXPERTS",       "FAST_DENSE",
         "REUSE_PROMOTIONS", "BATCH_BORROWED_DECODE",     "CHECK_LAYER_FINITE", "CPU_FUSED",
         "GEMV_V2",          "ATTENTION_FP64_PARTITIONED", "ATTENTION_FP32", "DSPARK_ACTIVE", "DSPARK_FIXED_WINDOW",
         "DSPARK_UPLOAD_PIPELINE", "CPU_GGML", "DSPARK_BATCHED", "DSPARK_MIN_CONFIDENCE",
-        "LOOKUP_DRAFT", "LOOKUP_NGRAM", "LOOKUP_MAX"};
-    static constexpr std::array<std::string_view, 11> per_segment{
+        "LOOKUP_DRAFT", "LOOKUP_NGRAM", "LOOKUP_MAX", "DSPARK_MAX_DRAFTS"};
+    static constexpr std::array<std::string_view, 12> per_segment{
         "CPU_MISS",   "CPU_WORKERS", "CPU_FAST_BLOCKS",          "CPU_GFLOPS",           "GPU_GFLOPS",
         "CPU_LOAD",   "CPU_MARGIN",  "CPU_CALIBRATION_INTERVAL", "PCIE_BYTES_PER_SECOND",
-        "CPU_BYTES_PER_SECOND", "CPU_HOST_UPLOAD_ADVANTAGE"};
+        "CPU_BYTES_PER_SECOND", "CPU_HOST_UPLOAD_ADVANTAGE", "HOST_SPLIT_UPLOAD"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 16> schedule{
+    static constexpr std::array<std::string_view, 17> schedule{
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
         "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
         "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64", "LEAN_DECODE",
         "DSPARK_VERIFY_OVERLAP", "SYNC_LEAN", "DSPARK_VERIFY_LEAN",
-        "DSPARK_VERIFY_LEAN_COLUMN_ATTENTION"};
+        "DSPARK_VERIFY_LEAN_COLUMN_ATTENTION", "LANE_PREFETCH"};
     if (std::find(schedule.begin(), schedule.end(), key) != schedule.end()) { return true; }
     for (const auto name : per_segment) {
         if (key == name) { return true; }

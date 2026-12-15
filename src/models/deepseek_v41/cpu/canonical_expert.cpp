@@ -252,8 +252,10 @@ void fused_experts(std::span<const CanonicalExpertJob> jobs, ExpertShape shape,
                                  swiglu_limit,
                                  batch_reuse};
     const std::array phases{
-        detail::TeamPhase{round.gate_up_items * jobs.size(), fused_gate_up_item, &round},
-        detail::TeamPhase{round.down_items * jobs.size(), fused_down_item, &round}};
+        detail::TeamPhase{round.gate_up_items * jobs.size(), fused_gate_up_item, &round,
+                          round.gate_up_items},
+        detail::TeamPhase{round.down_items * jobs.size(), fused_down_item, &round,
+                          round.down_items}};
     const auto most_items = std::max(phases[0].items, phases[1].items);
     const detail::CanonicalFloatEnvironment environment;
     detail::team_run(static_cast<unsigned>(std::min<std::size_t>(workers, most_items)), phases);
@@ -424,8 +426,10 @@ void ggml_experts(std::span<const CanonicalExpertJob> jobs, ExpertShape shape,
     // 256-row block), down.
     const std::array phases{
         detail::TeamPhase{jobs.size() * tokens_t * round.input_blocks, ggml_input_item, &round},
-        detail::TeamPhase{round.gate_up_items * jobs.size(), ggml_gate_up_item, &round},
-        detail::TeamPhase{round.down_items * jobs.size(), ggml_down_item, &round}};
+        detail::TeamPhase{round.gate_up_items * jobs.size(), ggml_gate_up_item, &round,
+                          round.gate_up_items},
+        detail::TeamPhase{round.down_items * jobs.size(), ggml_down_item, &round,
+                          round.down_items}};
     const auto most_items = std::max(phases[1].items, phases[2].items);
     const detail::CanonicalFloatEnvironment environment;
     detail::team_run(static_cast<unsigned>(std::min<std::size_t>(workers, most_items)), phases);
@@ -468,7 +472,110 @@ std::atomic<int>& default_batch_reuse_state() {
     return state;
 }
 
+// ---- lane prefetch (canonical_experts_prefetch): the ggml rounds' item split, reads only ----
+
+struct PrefetchJob {
+    detail::FusedMatrixView gate, up, down;
+};
+
+struct PrefetchRound {
+    const PrefetchJob* jobs;
+    std::size_t width, columns, gate_up_rows, down_rows, gate_up_items, down_items;
+    const std::atomic<bool>* stop;
+    std::atomic<std::uint64_t>* bytes;
+};
+
+std::atomic<std::uint32_t> prefetch_sink{0};
+
+// One load per cache line of [begin, end): the lines stay in this core's caches (then its L3).
+std::uint32_t touch_lines(const std::byte* begin, const std::byte* end) noexcept {
+    std::uint32_t sum = 0;
+    for (auto* line = begin; line < end; line += 64) {
+        sum += *reinterpret_cast<const volatile std::uint8_t*>(line);
+    }
+    if (end > begin) { sum += *reinterpret_cast<const volatile std::uint8_t*>(end - 1); }
+    return sum;
+}
+
+void prefetch_gate_up_item(const void* context, std::size_t item) noexcept {
+    const auto& round = *static_cast<const PrefetchRound*>(context);
+    if (round.stop && round.stop->load(std::memory_order_relaxed)) { return; }
+    const auto& job  = round.jobs[item / round.gate_up_items];
+    const auto first = item % round.gate_up_items * round.gate_up_rows;
+    const auto last  = std::min(round.width, first + round.gate_up_rows);
+    std::uint32_t sum = 0;
+    for (const auto* matrix : {&job.gate, &job.up}) {
+        sum += touch_lines(matrix->rows + first * matrix->row_bytes,
+                           matrix->rows + last * matrix->row_bytes);
+    }
+    prefetch_sink.fetch_add(sum, std::memory_order_relaxed);
+    round.bytes->fetch_add((last - first) * (job.gate.row_bytes + job.up.row_bytes),
+                           std::memory_order_relaxed);
+}
+
+void prefetch_down_item(const void* context, std::size_t item) noexcept {
+    const auto& round = *static_cast<const PrefetchRound*>(context);
+    if (round.stop && round.stop->load(std::memory_order_relaxed)) { return; }
+    const auto& job  = round.jobs[item / round.down_items];
+    const auto first = item % round.down_items * round.down_rows;
+    const auto last  = std::min(round.columns, first + round.down_rows);
+    prefetch_sink.fetch_add(touch_lines(job.down.rows + first * job.down.row_bytes,
+                                        job.down.rows + last * job.down.row_bytes),
+                            std::memory_order_relaxed);
+    round.bytes->fetch_add((last - first) * job.down.row_bytes, std::memory_order_relaxed);
+}
+
 } // namespace
+
+std::uint64_t canonical_experts_prefetch(std::span<const CanonicalExpertWeights> experts,
+                                         unsigned workers, const std::atomic<bool>* stop) {
+    if (experts.empty() || !workers) { return 0; }
+    // The item split of the kernel that will compute these experts.
+    std::size_t gate_up_rows = 0, down_rows = 0;
+    if (canonical_cpu_default_kernel() == CanonicalCpuKernel::ggml && ggml_cpu_available()) {
+        const auto rows = ggml_cpu_rows();
+        gate_up_rows    = rows.gate_up;
+        down_rows       = rows.down;
+    } else {
+        const auto options = canonical_team_options();
+        gate_up_rows = std::min<std::size_t>(options.gate_up_rows, detail::fused_gate_up_max_rows);
+        down_rows    = options.down_rows;
+    }
+    if (!gate_up_rows || !down_rows) { return 0; }
+    std::vector<PrefetchJob> jobs;
+    jobs.reserve(experts.size());
+    std::size_t width = 0, columns = 0;
+    for (const auto& expert : experts) {
+        if (!expert.gate.payload || !expert.up.payload || !expert.down.payload) { return 0; }
+        const auto job_width   = static_cast<std::size_t>(expert.gate.n);
+        const auto job_columns = static_cast<std::size_t>(expert.down.n);
+        if (!jobs.empty() && (job_width != width || job_columns != columns)) { return 0; }
+        jobs.push_back({fused_view(expert.gate), fused_view(expert.up), fused_view(expert.down)});
+        width   = job_width;
+        columns = job_columns;
+    }
+    if (!width || !columns) { return 0; }
+    std::atomic<std::uint64_t> bytes{0};
+    const PrefetchRound round{jobs.data(),
+                              width,
+                              columns,
+                              gate_up_rows,
+                              down_rows,
+                              width / gate_up_rows + (width % gate_up_rows != 0),
+                              columns / down_rows + (columns % down_rows != 0),
+                              stop,
+                              &bytes};
+    const std::array phases{
+        detail::TeamPhase{round.gate_up_items * jobs.size(), prefetch_gate_up_item, &round,
+                          round.gate_up_items},
+        detail::TeamPhase{round.down_items * jobs.size(), prefetch_down_item, &round,
+                          round.down_items}};
+    const detail::CanonicalFloatEnvironment environment;
+    detail::team_run(static_cast<unsigned>(std::min<std::size_t>(
+                         workers, std::max(phases[0].items, phases[1].items))),
+                     phases);
+    return bytes.load(std::memory_order_relaxed);
+}
 
 CanonicalCpuKernel canonical_cpu_default_kernel() {
     auto& state = default_kernel_state();

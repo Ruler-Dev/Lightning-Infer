@@ -100,6 +100,12 @@ struct ProgramToggles {
     // promotions, no trace/audit); otherwise the lean schedule runs unchanged. Same kernels, same
     // bytes, same route-order combine: outputs are bitwise those of lean_decode.
     bool sync_lean = false;
+    // Lane prefetch (with sync_lean; INFERNIX_DEEPSEEK_LANE_PREFETCH). Layer L+1's routes are
+    // predicted on the device from layer L's post-attention residual (the miss-lookahead router)
+    // and, once the CPU lane has published layer L, its workers read the predicted host-tier
+    // experts of L+1 row-partition by row-partition (the compute's item split, claimed per L3
+    // domain) while the device runs layer L+1's attention. Reads only: outputs unchanged.
+    bool lane_prefetch = false;
     // Decode-shaped DSpark verification (Program::verify_columns only;
     // INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN). The C <= 6 columns of a verification pass run the
     // lean decode step generalized to C consecutive positions instead of the prefill-shaped

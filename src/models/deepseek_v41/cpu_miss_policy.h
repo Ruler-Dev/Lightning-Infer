@@ -64,6 +64,13 @@ struct CpuMissOptions {
     // CPU only when cpu_seconds > host_upload_advantage * upload_seconds; 0 never uploads.
     // INFERNIX_DEEPSEEK_CPU_HOST_UPLOAD_ADVANTAGE[_n].
     double host_upload_advantage = 2;
+    // Host mode, decode, sync-lean schedule: per layer, up to this many of the CPU routes (the
+    // last ones in route order, RAM-resident only) are streamed to the GPU instead (staging
+    // upload, no tier move) while the CPU lane computes the others. -1 (auto): the count that
+    // balances the lane (cpu_bytes_per_second) against the uploads (pcie_bytes_per_second plus
+    // the GPU expert), from the configured rates only (deterministic placement). 0: off.
+    // INFERNIX_DEEPSEEK_HOST_SPLIT_UPLOAD[_n] = 0..6 | auto.
+    int host_split_upload = 0;
 };
 
 class CpuMissPolicy {

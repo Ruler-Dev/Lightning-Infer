@@ -232,6 +232,7 @@ private:
     bool lookup_draft_ = false;         // INFERNIX_DEEPSEEK_LOOKUP_DRAFT
     std::uint32_t lookup_ngram_ = 4;    // INFERNIX_DEEPSEEK_LOOKUP_NGRAM
     std::uint32_t lookup_max_ = 5;      // INFERNIX_DEEPSEEK_LOOKUP_MAX
+    std::uint32_t dspark_max_drafts_ = 0; // INFERNIX_DEEPSEEK_DSPARK_MAX_DRAFTS (0: off)
     void apply_speculative_options(const DeepSeekDSparkOptions& options);
     std::uint32_t dspark_draft_tokens_ = 5;
     std::unique_ptr<models::deepseek_v41::DSparkModel> dspark_model_;

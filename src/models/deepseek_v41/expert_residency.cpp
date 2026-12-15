@@ -1049,6 +1049,17 @@ bool ExpertResidency::host_resident(std::uint32_t layer, std::uint32_t expert) c
     return impl_->host_cache->contains(impl_->key(layer, expert));
 }
 
+std::optional<std::array<Weight, 3>> ExpertResidency::host_weights_hint(std::uint32_t layer,
+                                                                        std::uint32_t expert) const {
+    const auto selected = impl_->key(layer, expert);
+    const auto lease    = impl_->host_cache->lease_ready(selected);
+    if (!lease) { return std::nullopt; }
+    const auto result = impl_->weights(impl_->storage.expert(layer, expert),
+                                       impl_->host_cache->bytes(*lease).data());
+    impl_->host_cache->release(*lease);
+    return result;
+}
+
 bool ExpertResidency::store_host(std::uint32_t layer, std::uint32_t expert,
                                  const HostWriter& writer) {
     return impl_->host_cache->store(impl_->key(layer, expert), writer);
