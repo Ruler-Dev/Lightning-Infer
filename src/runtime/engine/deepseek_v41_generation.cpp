@@ -488,6 +488,7 @@ DeepSeekV41Program::decode(std::span<const contract::SequenceHandle> sequences,
                     native::DSparkProgramState, PolicyState> callbacks;
                 callbacks.supports_batch_verification = true;
                 callbacks.supports_policy = true;
+                callbacks.fixed_draft_window = dspark_fixed_draft_window_;
                 callbacks.initial_logits = logits;
                 std::vector<TokenId> verified_drafts;
                 bool verify_started = false;

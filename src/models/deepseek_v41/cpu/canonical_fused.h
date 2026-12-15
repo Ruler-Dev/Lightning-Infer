@@ -32,7 +32,7 @@ struct FusedMatrixView {
 void fused_projection_rows_avx2(const FusedMatrixView& matrix, const float* x, std::size_t tokens,
                                 std::size_t first_row, std::size_t last_row, float* output,
                                 std::size_t output_stride, std::size_t output_offset,
-                                std::size_t prefetch_rows) noexcept;
+                                std::size_t prefetch_rows, bool batch_reuse = false) noexcept;
 
 // Gate and up rows [first_row, last_row) for every token, then the canonical SwiGLU of each row:
 // a = widen(round_bf16(portable_silu(min(g, limit)) * clamp(u, -limit, limit))) with g and u the
@@ -41,7 +41,7 @@ void fused_projection_rows_avx2(const FusedMatrixView& matrix, const float* x, s
 void fused_gate_up_rows_avx2(const FusedMatrixView& gate, const FusedMatrixView& up, const float* x,
                              std::size_t tokens, std::size_t first_row, std::size_t last_row,
                              float limit, float* activation, std::size_t activation_stride,
-                             std::size_t prefetch_rows) noexcept;
+                             std::size_t prefetch_rows, bool batch_reuse = false) noexcept;
 
 // The canonical SwiGLU on count FP32 gate/up projections; activation_bf16 receives the BF16 bits.
 void fused_swiglu_avx2(const float* gates, const float* ups, std::size_t count, float limit,

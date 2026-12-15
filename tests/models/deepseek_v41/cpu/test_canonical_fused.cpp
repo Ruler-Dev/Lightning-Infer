@@ -290,6 +290,19 @@ void check_fused_projection(const PackedMatrix& matrix, std::span<const std::uin
         require(storage.front() == canary && storage.back() == canary,
                 "fused projection wrote its output canary");
     }
+    std::vector<float> widened(input.size());
+    for (std::size_t index = 0; index < input.size(); ++index) {
+        widened[index] = scalar_widen(input[index]);
+    }
+    const detail::FusedMatrixView view{matrix.format, matrix.bytes().data(), matrix.columns,
+                                       matrix.bytes().size() / matrix.rows};
+    const detail::CanonicalFloatEnvironment environment;
+    std::fill(output.begin(), output.end(), canary);
+    detail::fused_projection_rows_avx2(view, widened.data(), tokens, 0, matrix.rows,
+                                      output.data(), matrix.rows, 0, 1, true);
+    exact(output, expected);
+    require(storage.front() == canary && storage.back() == canary,
+            "batch-reuse projection wrote its output canary");
     require(matrix.storage == original, "fused projection changed packed bytes");
 }
 
@@ -297,7 +310,7 @@ void projection_cases() {
     for (const auto format : formats) {
         // Every grid entry / sign index / delta against the independent oracle and the tile path.
         const auto codes = exhaustive_matrix(format);
-        for (const std::size_t tokens : {1, 2, 3}) {
+        for (const std::size_t tokens : {1, 2, 3, 4, 5}) {
             const auto input = make_input(codes.columns, tokens);
             const auto expected =
                 projection_oracle(decode_matrix(codes), input, codes.rows, codes.columns, tokens);
@@ -431,13 +444,15 @@ void check_fused_expert(const PackedMatrix& gate, const PackedMatrix& up, const 
     std::vector<float> storage(expected.size() + 2, canary);
     const auto output = std::span(storage).subspan(1, expected.size());
     for (const auto workers : worker_counts) {
-        std::fill(output.begin(), output.end(), canary);
-        const CanonicalExpertJob job{gate.view(), up.view(), down.view(), input, output};
-        canonical_experts_avx2({&job, 1}, tokens, limit,
-                               {workers, false, CanonicalCpuKernel::fused});
-        exact(output, expected);
-        require(storage.front() == canary && storage.back() == canary,
-                "fused expert wrote its output canary");
+        for (const bool batch_reuse : {false, true}) {
+            std::fill(output.begin(), output.end(), canary);
+            const CanonicalExpertJob job{gate.view(), up.view(), down.view(), input, output};
+            canonical_experts_avx2({&job, 1}, tokens, limit,
+                                   {workers, false, CanonicalCpuKernel::fused, batch_reuse});
+            exact(output, expected);
+            require(storage.front() == canary && storage.back() == canary,
+                    "fused expert wrote its output canary");
+        }
     }
 }
 
@@ -447,7 +462,7 @@ void expert_cases() {
         const auto gate = make_matrix(formats[index], 256, 512, 0x11111U);
         const auto up   = make_matrix(formats[(index + 1) % formats.size()], 256, 512, 0x22222U);
         const auto down = make_matrix(formats[(index + 2) % formats.size()], 512, 256, 0x33333U);
-        for (const std::size_t tokens : {1, 2, 7}) {
+        for (const std::size_t tokens : {1, 2, 3, 4, 5, 7}) {
             const auto input = make_input(512, tokens);
             for (const float limit : {0.5F, 10.0F, 12.25F}) {
                 const auto expected = expert_oracle(gate, up, down, input, tokens, limit);
@@ -460,7 +475,7 @@ void expert_cases() {
             }
         }
     }
-    // Full model shape, each uniform class and the real mixed classes, T = 1 and 3.
+    // Full model shape, each uniform class and the real mixed classes, T = 1, 3 and 5.
     const std::array<std::array<QType, 3>, 5> classes{
         std::array{QType::GGUF_IQ1_M, QType::GGUF_IQ1_M, QType::GGUF_IQ1_M},
         std::array{QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XXS},
@@ -475,7 +490,7 @@ void expert_cases() {
             make_matrix(formats_of[1], 2304, 5120, static_cast<std::uint32_t>(0x2000U + index));
         const auto down =
             make_matrix(formats_of[2], 5120, 2304, static_cast<std::uint32_t>(0x3000U + index));
-        for (const std::size_t tokens : {1, 3}) {
+        for (const std::size_t tokens : {1, 3, 5}) {
             const auto input    = make_input(5120, tokens);
             const auto expected = tile_expert(gate, up, down, input, tokens, 10.0F, 11);
             check_fused_expert(gate, up, down, input, tokens, 10.0F, expected, {1, 6, 8, 10, 11});
@@ -549,23 +564,154 @@ void batch_cases() {
     });
 }
 
+void batch_reuse_boundary_cases() {
+    const detail::CanonicalFloatEnvironment environment;
+    for (std::size_t format_index = 0; format_index < formats.size(); ++format_index) {
+        for (const std::size_t columns : {2560, 2816}) {
+            auto matrix = make_matrix(formats[format_index], 17, columns, 0xB471U);
+            const auto block_bytes = gguf_block_shape(matrix.format).bytes;
+            const auto row_bytes = matrix.bytes().size() / matrix.rows;
+            for (std::size_t block = 0; block < matrix.bytes().size(); block += block_bytes) {
+                set_scale(matrix.format, matrix.bytes().subspan(block, block_bytes), 0x2800);
+            }
+            std::copy_n(matrix.bytes().data(), row_bytes, matrix.bytes().data() + row_bytes);
+            std::copy_n(matrix.bytes().data(), row_bytes, matrix.bytes().data() + 2 * row_bytes);
+            std::copy_n(matrix.bytes().data(), row_bytes, matrix.bytes().data() + 3 * row_bytes);
+            set_scale(matrix.format, matrix.bytes().subspan(2 * row_bytes, block_bytes), 0x2801);
+            const auto decoded = decode_matrix(matrix);
+            for (const std::size_t tokens : {1, 2, 3, 4, 5}) {
+                const auto input = make_input(columns, tokens);
+                const auto expected = projection_oracle(decoded, input, matrix.rows, columns,
+                                                         tokens);
+                check_fused_projection(matrix, input, tokens, expected, {1});
+                std::vector<float> widened(input.size());
+                for (std::size_t index = 0; index < input.size(); ++index) {
+                    widened[index] = scalar_widen(input[index]);
+                }
+                const detail::FusedMatrixView view{matrix.format, matrix.bytes().data(), columns,
+                                                   row_bytes};
+                const auto stride = matrix.rows + 3;
+                std::vector<float> actual(tokens * stride + 2, canary);
+                for (const bool batch_reuse : {false, true}) {
+                    std::fill(actual.begin(), actual.end(), canary);
+                    detail::fused_projection_rows_avx2(view, widened.data(), tokens, 1, 17,
+                                                      actual.data() + 1, stride, 1, 0,
+                                                      batch_reuse);
+                    for (std::size_t token = 0; token < tokens; ++token) {
+                        exact(std::span(actual).subspan(1 + token * stride, 16),
+                              std::span(expected).subspan(token * matrix.rows + 1, 16));
+                        std::vector<std::size_t> expected_rank(16), actual_rank(16);
+                        std::iota(expected_rank.begin(), expected_rank.end(), 0);
+                        std::iota(actual_rank.begin(), actual_rank.end(), 0);
+                        std::stable_sort(expected_rank.begin(), expected_rank.end(),
+                            [&](std::size_t left, std::size_t right) {
+                                return expected[token * matrix.rows + 1 + left] >
+                                       expected[token * matrix.rows + 1 + right];
+                            });
+                        std::stable_sort(actual_rank.begin(), actual_rank.end(),
+                            [&](std::size_t left, std::size_t right) {
+                                return actual[1 + token * stride + left] >
+                                       actual[1 + token * stride + right];
+                            });
+                        require(actual_rank == expected_rank, "batch reuse changed boundary rank");
+                        for (std::size_t row = 16; row < stride; ++row) {
+                            require(actual[1 + token * stride + row] == canary,
+                                    "batch-reuse projection overwrote row padding");
+                        }
+                    }
+                    require(actual.front() == canary && actual.back() == canary,
+                            "batch-reuse projection overwrote boundary canary");
+                }
+            }
+        }
+        const auto gate = make_matrix(formats[format_index], 65, 256, 0xC1A0U);
+        const auto up = make_matrix(formats[(format_index + 1) % formats.size()], 65, 256,
+                                     0xC1A1U);
+        const detail::FusedMatrixView gate_view{gate.format, gate.bytes().data(), gate.columns,
+                                                gate.bytes().size() / gate.rows};
+        const detail::FusedMatrixView up_view{up.format, up.bytes().data(), up.columns,
+                                              up.bytes().size() / up.rows};
+        for (const std::size_t tokens : {1, 2, 3, 4, 5}) {
+            const auto input = make_input(256, tokens);
+            const auto gates = projection_oracle(decode_matrix(gate), input, 65, 256, tokens);
+            const auto ups = projection_oracle(decode_matrix(up), input, 65, 256, tokens);
+            std::vector<float> widened(input.size());
+            for (std::size_t index = 0; index < input.size(); ++index) {
+                widened[index] = scalar_widen(input[index]);
+            }
+            std::vector<float> limits{10.0F};
+            for (const auto& projections : {gates, ups}) {
+                for (const bool positive : {false, true}) {
+                    const auto found = std::find_if(projections.begin(), projections.end(),
+                        [&](float value) {
+                            return std::isfinite(value) && (positive ? value > 0 : value < 0);
+                        });
+                    require(found != projections.end(), "clamp boundary fixture lacks a sign");
+                    const auto boundary = std::fabs(scalar_widen(scalar_round_bf16(*found)));
+                    require(boundary > 0 && std::isfinite(boundary),
+                            "clamp boundary fixture is not finite and nonzero");
+                    limits.push_back(std::nextafter(boundary, 0.0F));
+                    limits.push_back(boundary);
+                    limits.push_back(std::nextafter(boundary,
+                                                     std::numeric_limits<float>::infinity()));
+                }
+            }
+            constexpr std::size_t stride = 69;
+            std::vector<float> actual(tokens * stride + 2, canary);
+            for (const auto limit : limits) {
+                const auto expected = activation_oracle(gates, ups, limit);
+                for (const auto& range : {std::pair<std::size_t, std::size_t>{1, 2},
+                                          {7, 16}, {15, 22}, {1, 65}}) {
+                    for (const bool batch_reuse : {false, true}) {
+                        std::fill(actual.begin(), actual.end(), canary);
+                        detail::fused_gate_up_rows_avx2(gate_view, up_view, widened.data(), tokens,
+                            range.first, range.second, limit, actual.data() + 1, stride, 0,
+                            batch_reuse);
+                        for (std::size_t token = 0; token < tokens; ++token) {
+                            for (std::size_t row = 0; row < stride; ++row) {
+                                const auto value = row >= range.first && row < range.second
+                                    ? scalar_widen(expected[token * 65 + row]) : canary;
+                                require(std::bit_cast<std::uint32_t>(actual[1 + token * stride + row]) ==
+                                            std::bit_cast<std::uint32_t>(value),
+                                        "batch-reuse gate/up clamp or row-boundary mismatch");
+                            }
+                        }
+                        require(actual.front() == canary && actual.back() == canary,
+                                "batch-reuse gate/up overwrote boundary canary");
+                    }
+                }
+            }
+        }
+    }
+}
+
 void default_kernel_cases() {
+    require(!CanonicalExpertOptions{}.batch_reuse, "batch reuse must default off");
     canonical_cpu_team_prepare(canonical_projection_max_workers);
     rejects([] { canonical_cpu_team_prepare(0); });
     const auto gate     = make_matrix(QType::GGUF_IQ2_XXS, 256, 256, 1);
     const auto up       = make_matrix(QType::GGUF_IQ2_XS, 256, 256, 2);
     const auto down     = make_matrix(QType::GGUF_IQ1_M, 256, 256, 3);
-    const auto input    = make_input(256, 1);
-    const auto expected = expert_oracle(gate, up, down, input, 1, 10.0F);
-    std::vector<float> output(256);
+    const auto saved_batch_reuse = canonical_cpu_default_batch_reuse();
     for (const auto kernel : {CanonicalCpuKernel::tile, CanonicalCpuKernel::fused}) {
         set_canonical_cpu_default_kernel(kernel);
         require(canonical_cpu_default_kernel() == kernel, "default kernel override ignored");
-        canonical_expert_avx2(gate.view(), up.view(), down.view(), input, output, 1, 10.0F, 4,
-                              true);
-        exact(output, expected);
+        for (const std::size_t tokens : {1, 2, 3, 4, 5}) {
+            const auto input = make_input(256, tokens);
+            const auto expected = expert_oracle(gate, up, down, input, tokens, 10.0F);
+            std::vector<float> output(input.size());
+            for (const bool batch_reuse : {false, true, false}) {
+                set_canonical_cpu_default_batch_reuse(batch_reuse);
+                require(canonical_cpu_default_batch_reuse() == batch_reuse,
+                        "default batch-reuse override ignored");
+                canonical_expert_avx2(gate.view(), up.view(), down.view(), input, output,
+                                      tokens, 10.0F, 4, true);
+                exact(output, expected);
+            }
+        }
     }
     set_canonical_cpu_default_kernel(CanonicalCpuKernel::tile);
+    set_canonical_cpu_default_batch_reuse(saved_batch_reuse);
 }
 
 void float_environment_cases() {
@@ -1140,6 +1286,7 @@ int main(int argc, char** argv) {
         if (selected("projection")) { projection_cases(); }
         if (selected("expert")) { expert_cases(); }
         if (selected("batch")) { batch_cases(); }
+        if (selected("batch-reuse")) { batch_reuse_boundary_cases(); }
         if (selected("default")) { default_kernel_cases(); }
         if (selected("environment")) { float_environment_cases(); }
         std::cout

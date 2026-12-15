@@ -411,6 +411,118 @@ INFERNIX_FUSED_INLINE float finish(const __m256* acc) noexcept {
     return low + high;
 }
 
+inline constexpr std::size_t batch_reuse_max_tokens = 5;
+
+template <QType Format>
+void decode_reuse_block(const FusedTables& table, const std::byte* block,
+                        std::size_t prefetch, __m256* weights) noexcept {
+    alignas(32) float scales[16];
+    alignas(32) std::uint16_t entries[32];
+    if constexpr (Format == QType::GGUF_IQ1_M) {
+        scales_iq1_m(block, 1, scales, entries, prefetch);
+    } else if constexpr (Format == QType::GGUF_IQ2_XXS) {
+        scales_iq2_xxs(block, 1, scales, entries, prefetch);
+    } else {
+        scales_iq2_xs(block, 1, scales, entries, prefetch);
+    }
+    for (std::size_t octet = 0; octet < 32; ++octet) {
+        if constexpr (Format == QType::GGUF_IQ1_M) {
+            const auto codes = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                reinterpret_cast<const __m128i*>(table.iq1m + 8 * entries[octet]))));
+            weights[octet] = _mm256_mul_ps(_mm256_broadcast_ss(scales + octet / 2), codes);
+        } else {
+            std::size_t grid_index;
+            std::size_t sign_index;
+            std::size_t scale_index;
+            const float* grid;
+            if constexpr (Format == QType::GGUF_IQ2_XXS) {
+                const auto codes = read_qword(block + 2 + 8 * (octet / 4));
+                grid_index = (codes >> (8 * (octet % 4))) & 255U;
+                sign_index = (codes >> (32 + 7 * (octet % 4))) & 127U;
+                scale_index = octet / 4;
+                grid = table.iq2xxs;
+            } else {
+                const auto codes = read_word(block + 2 + 2 * octet);
+                grid_index = codes & 511U;
+                sign_index = codes >> 9;
+                scale_index = octet / 4 + (octet % 4 >= 2 ? 8 : 0);
+                grid = table.iq2xs;
+            }
+            const auto codes = _mm256_xor_ps(_mm256_load_ps(grid + 8 * grid_index),
+                _mm256_load_ps(reinterpret_cast<const float*>(table.signs + 8 * sign_index)));
+            weights[octet] = _mm256_mul_ps(_mm256_broadcast_ss(scales + scale_index), codes);
+        }
+    }
+}
+
+using ReuseBlockFn = void (*)(const FusedTables&, const std::byte*, std::size_t, __m256*) noexcept;
+
+ReuseBlockFn reuse_block_function(QType format) noexcept {
+    switch (format) {
+    case QType::GGUF_IQ1_M:
+        return decode_reuse_block<QType::GGUF_IQ1_M>;
+    case QType::GGUF_IQ2_XXS:
+        return decode_reuse_block<QType::GGUF_IQ2_XXS>;
+    case QType::GGUF_IQ2_XS:
+        return decode_reuse_block<QType::GGUF_IQ2_XS>;
+    default:
+        return nullptr;
+    }
+}
+
+template <std::size_t Half>
+INFERNIX_FUSED_INLINE void accumulate_reuse_half(const __m256* weights, const float* input,
+                                                __m256* accumulators) noexcept {
+    auto first = accumulators[4 * Half];
+    auto second = accumulators[4 * Half + 1];
+    auto third = accumulators[4 * Half + 2];
+    auto fourth = accumulators[4 * Half + 3];
+    for (std::size_t step = 0; step < 4; ++step) {
+        const auto octet = 8 * step + 4 * Half;
+        first = _mm256_add_ps(first, _mm256_mul_ps(weights[octet],
+                                                   _mm256_loadu_ps(input + 8 * octet)));
+        second = _mm256_add_ps(second, _mm256_mul_ps(weights[octet + 1],
+                                                     _mm256_loadu_ps(input + 8 * octet + 8)));
+        third = _mm256_add_ps(third, _mm256_mul_ps(weights[octet + 2],
+                                                   _mm256_loadu_ps(input + 8 * octet + 16)));
+        fourth = _mm256_add_ps(fourth, _mm256_mul_ps(weights[octet + 3],
+                                                     _mm256_loadu_ps(input + 8 * octet + 24)));
+    }
+    accumulators[4 * Half] = first;
+    accumulators[4 * Half + 1] = second;
+    accumulators[4 * Half + 2] = third;
+    accumulators[4 * Half + 3] = fourth;
+}
+
+void dot_rows_batch_reuse(const FusedTables& table, const FusedMatrixView& matrix,
+                          const float* input, std::size_t tokens, std::size_t first_row,
+                          std::size_t last_row, std::size_t prefetch_rows, float* output,
+                          std::size_t output_stride, std::size_t output_offset) noexcept {
+    const auto decode = reuse_block_function(matrix.format);
+    const auto blocks = matrix.columns / 256;
+    const auto block_bytes = matrix.row_bytes / blocks;
+    const auto prefetch = prefetch_rows * matrix.row_bytes;
+    __m256 accumulators[batch_reuse_max_tokens][8];
+    __m256 weights[32];
+    for (std::size_t row = first_row; row < last_row; ++row) {
+        for (std::size_t token = 0; token < tokens; ++token) {
+            for (auto& lanes : accumulators[token]) { lanes = _mm256_setzero_ps(); }
+        }
+        for (std::size_t block = 0; block < blocks; ++block) {
+            decode(table, matrix.rows + row * matrix.row_bytes + block * block_bytes,
+                   prefetch, weights);
+            for (std::size_t token = 0; token < tokens; ++token) {
+                const auto* values = input + token * matrix.columns + block * 256;
+                accumulate_reuse_half<0>(weights, values, accumulators[token]);
+                accumulate_reuse_half<1>(weights, values, accumulators[token]);
+            }
+        }
+        for (std::size_t token = 0; token < tokens; ++token) {
+            output[token * output_stride + row - output_offset] = finish(accumulators[token]);
+        }
+    }
+}
+
 // Rows are processed in tiles of row_tile, K in segments of x_segment_blocks blocks: every row of
 // the tile accumulates segment s before any row starts segment s + 1, so the segment's FP32 input
 // (10 KB) stays in L1 next to the code tables while the tile's rows stream through. Each row's
@@ -497,13 +609,47 @@ INFERNIX_FUSED_INLINE __m256i swiglu(__m256 gate, __m256 up, __m256 limit) noexc
     return round_bf16(product);
 }
 
+void gate_up_rows_batch_reuse(const FusedTables& table, const FusedMatrixView& gate,
+                              const FusedMatrixView& up, const float* input,
+                              std::size_t tokens, std::size_t first_row, std::size_t last_row,
+                              __m256 limit, float* activation, std::size_t activation_stride,
+                              std::size_t prefetch_rows) noexcept {
+    constexpr auto stride = fused_gate_up_max_rows + 8;
+    alignas(32) float gates[batch_reuse_max_tokens * stride]{};
+    alignas(32) float ups[batch_reuse_max_tokens * stride]{};
+    const auto rows = last_row - first_row;
+    dot_rows_batch_reuse(table, gate, input, tokens, first_row, last_row, prefetch_rows,
+                         gates, stride, first_row);
+    dot_rows_batch_reuse(table, up, input, tokens, first_row, last_row, prefetch_rows,
+                         ups, stride, first_row);
+    for (std::size_t token = 0; token < tokens; ++token) {
+        float* destination = activation + token * activation_stride + first_row;
+        for (std::size_t row = 0; row < rows; row += 8) {
+            const auto values = widen(swiglu(_mm256_load_ps(gates + token * stride + row),
+                                              _mm256_load_ps(ups + token * stride + row), limit));
+            if (rows - row >= 8) {
+                _mm256_storeu_ps(destination + row, values);
+            } else {
+                alignas(32) float tail[8];
+                _mm256_store_ps(tail, values);
+                std::copy_n(tail, rows - row, destination + row);
+            }
+        }
+    }
+}
+
 } // namespace
 
 void fused_projection_rows_avx2(const FusedMatrixView& matrix, const float* x, std::size_t tokens,
                                 std::size_t first_row, std::size_t last_row, float* output,
                                 std::size_t output_stride, std::size_t output_offset,
-                                std::size_t prefetch_rows) noexcept {
+                                std::size_t prefetch_rows, bool batch_reuse) noexcept {
     const auto& table = tables();
+    if (batch_reuse && tokens >= 2 && tokens <= batch_reuse_max_tokens) {
+        dot_rows_batch_reuse(table, matrix, x, tokens, first_row, last_row, prefetch_rows,
+                             output, output_stride, output_offset);
+        return;
+    }
     RowTile tile;
     alignas(32) float dots[row_tile];
     for (std::size_t token = 0; token < tokens; ++token) {
@@ -519,9 +665,14 @@ void fused_projection_rows_avx2(const FusedMatrixView& matrix, const float* x, s
 void fused_gate_up_rows_avx2(const FusedMatrixView& gate, const FusedMatrixView& up, const float* x,
                              std::size_t tokens, std::size_t first_row, std::size_t last_row,
                              float limit, float* activation, std::size_t activation_stride,
-                             std::size_t prefetch_rows) noexcept {
+                             std::size_t prefetch_rows, bool batch_reuse) noexcept {
     const auto& table     = tables();
     const auto limit_lane = _mm256_set1_ps(limit);
+    if (batch_reuse && tokens >= 2 && tokens <= batch_reuse_max_tokens) {
+        gate_up_rows_batch_reuse(table, gate, up, x, tokens, first_row, last_row, limit_lane,
+                                 activation, activation_stride, prefetch_rows);
+        return;
+    }
     RowTile tile;
     alignas(32) float gates[fused_gate_up_max_rows + 8];
     alignas(32) float ups[fused_gate_up_max_rows + 8];

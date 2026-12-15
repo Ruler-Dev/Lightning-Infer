@@ -57,6 +57,7 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
     const bool attention_prefill_batch = program_options.attention_prefill_batch;
     if (parsed.dspark.enabled) {
         dspark_active_ = parsed.dspark.active;
+        dspark_fixed_draft_window_ = parsed.dspark.fixed_draft_window;
         dspark_draft_tokens_ = options.speculative.draft_tokens
                                    ? options.speculative.draft_tokens : 5;
         const auto head_device = model.segments().back().device;
@@ -79,7 +80,10 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
                 (std::max)(load.min_host_headroom_bytes, budget.host_reserve_bytes);
         }
         dspark_model_ = std::make_unique<native::DSparkModel>(parsed.dspark.path, load);
-        dspark_ = std::make_unique<native::DSparkProgram>(*dspark_model_, model, **found, capacity_);
+        native::DSparkProgramOptions draft_options;
+        draft_options.expert_upload_pipeline = parsed.dspark.expert_upload_pipeline;
+        dspark_ = std::make_unique<native::DSparkProgram>(
+            *dspark_model_, model, **found, capacity_, draft_options);
         std::fprintf(stderr,
                      "deepseek_dspark enabled=1 active=%d blocks=%u window=%u mapped_bytes=%llu "
                      "host_resident_bytes=%llu device_resident_bytes=%llu program_bytes=%llu\n",
@@ -346,6 +350,10 @@ void DeepSeekV41Program::reload_runtime_options(const std::string& token) {
         throw std::invalid_argument("construction-only DeepSeek options changed: " +
                                     join(changes.construction));
     }
+    if (parsed.dspark.expert_upload_pipeline &&
+        (!dspark_ || !dspark_->expert_upload_pipeline_available())) {
+        throw std::invalid_argument("DeepSeek DSpark upload pipeline was not reserved at startup");
+    }
     const auto control = [](const char* key) {
         const auto* value = std::getenv(key);
         if (!value || !*value || std::string_view(value) == "0") { return false; }
@@ -369,9 +377,11 @@ void DeepSeekV41Program::reload_runtime_options(const std::string& token) {
     }
     const auto attention_profile = (parsed.options.attention_fp32 ? 1U : 0U) |
                                    (parsed.options.attention_fp64_partitioned ? 2U : 0U);
+    if (dspark_) { dspark_->set_expert_upload_pipeline(parsed.dspark.expert_upload_pipeline); }
     if (attention_profile != native_->attention_profile()) { native_->reset(); }
     native_->update_runtime_options(parsed.options);
     dspark_active_ = parsed.dspark.enabled && parsed.dspark.active;
+    dspark_fixed_draft_window_ = parsed.dspark.fixed_draft_window;
     profile_counters_ = parsed.profile_counters;
     profile_          = parsed.options.profile || profile_counters_;
     if (clear) { (void)recover_after_failure(true); }

@@ -73,6 +73,17 @@ struct ProgramToggles {
     // (INFERNIX_DEEPSEEK_PREFILL_LOCAL_MOE).
     bool prefill_local_moe = false;
     bool verify_cpu_experts = true;
+    bool cpu_batch_reuse = false;
+    bool attention_batch_fp64 = false;
+
+    void validate_attention_batch_fp64(bool prefill_batch, bool fp64_partitioned,
+                                       bool fp32) const {
+        if (attention_batch_fp64 && (!prefill_batch || !fp64_partitioned || fp32)) {
+            throw std::invalid_argument(
+                "DeepSeek ATTENTION_BATCH_FP64 requires ATTENTION_PREFILL_BATCH=1, "
+                "ATTENTION_FP64_PARTITIONED=1 and ATTENTION_FP32=0");
+        }
+    }
 };
 
 struct ProgramOptions {

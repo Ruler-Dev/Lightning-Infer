@@ -99,10 +99,11 @@ struct Fixture {
         return {target.tokens.size(), capacity, output, eos};
     }
 
-    Callbacks callbacks() {
+    Callbacks callbacks(bool fixed_window = false) {
         Callbacks result;
         result.supports_batch_verification = true;
         result.supports_policy = true;
+        result.fixed_draft_window = fixed_window;
         result.initial_logits = initial_logits;
         result.snapshot_target = [&] {
             hit("snapshot_target");
@@ -192,17 +193,23 @@ struct Fixture {
     }
 };
 
-void greedy_prefixes() {
+void greedy_prefixes(bool fixed_window) {
     for (std::size_t accepted = 0; accepted <= 5; ++accepted) {
         Fixture fixture;
+        auto oracle = fixture.target;
+        auto oracle_policy = fixture.policy;
         if (accepted < 5) { fixture.proposals[accepted] = 0; }
         auto controller = fixture.controller();
-        auto callbacks = fixture.callbacks();
+        auto callbacks = fixture.callbacks(fixed_window);
         const auto result = controller.run(callbacks, fixture.limits());
         std::vector<std::int32_t> expected;
         for (std::size_t index = 0; index <= accepted; ++index) {
             expected.push_back(std::int32_t((3 + index) % 8));
+            oracle.append(expected.back());
         }
+        oracle_policy.draws = expected.size();
+        require(fixture.target == oracle && fixture.draft_state == oracle &&
+                    fixture.policy == oracle_policy, "greedy prefix retained speculative state");
         require(result.tokens == expected && result.accepted == accepted, "longest prefix wrong");
         require(result.correction == (accepted < 5) && result.bonus == (accepted == 5),
                 "correction/bonus classification wrong");
@@ -220,7 +227,7 @@ void greedy_prefixes() {
     }
     Fixture tied;
     auto controller = tied.controller(1);
-    auto callbacks = tied.callbacks();
+    auto callbacks = tied.callbacks(fixed_window);
     const auto snapshot = callbacks.snapshot_target;
     callbacks.snapshot_target = [&] {
         const auto result = snapshot();
@@ -231,15 +238,21 @@ void greedy_prefixes() {
             "public greedy tie-breaking changed");
 }
 
-void boundaries() {
+void boundaries(bool fixed_window) {
     for (const bool context_boundary : {false, true}) {
         for (std::size_t remaining = 0; remaining <= 6; ++remaining) {
             Fixture fixture;
+            auto oracle = fixture.target;
             auto controller = fixture.controller();
-            auto callbacks = fixture.callbacks();
+            auto callbacks = fixture.callbacks(fixed_window);
             const auto limits = context_boundary ? fixture.limits(100, 1 + remaining)
                                                  : fixture.limits(remaining);
             const auto result = controller.run(callbacks, limits);
+            for (std::size_t index = 0; index < remaining; ++index) {
+                oracle.append(std::int32_t((3 + index) % 8));
+            }
+            require(fixture.target == oracle && fixture.draft_state == oracle,
+                    "budget/context boundary retained speculative state");
             require(result.tokens.size() == remaining, "budget/context overrun or lost output");
             require(fixture.policy.draws == remaining, "sampler drew beyond output/context cap");
             require(result.stop == (context_boundary ? DsparkStop::Context : DsparkStop::OutputBudget),
@@ -252,10 +265,16 @@ void boundaries() {
     }
     for (const auto eos : {3, 4, 5, 6, 7, 0}) {
         Fixture fixture;
+        auto oracle = fixture.target;
         auto controller = fixture.controller();
-        auto callbacks = fixture.callbacks();
+        auto callbacks = fixture.callbacks(fixed_window);
         const auto result = controller.run(callbacks, fixture.limits(100, 1000, eos));
         const auto count = eos == 0 ? 6 : std::size_t(eos - 2);
+        for (std::size_t index = 0; index < count; ++index) {
+            oracle.append(std::int32_t((3 + index) % 8));
+        }
+        require(fixture.target == oracle && fixture.draft_state == oracle,
+                "EOS retained speculative state after the greedy terminal token");
         require(result.stop == DsparkStop::Eos && result.tokens.size() == count &&
                     result.tokens.back() == eos, "accepted/bonus EOS handling wrong");
         require(fixture.policy.draws == count, "sampler drew after EOS");
@@ -264,21 +283,21 @@ void boundaries() {
     Fixture rejected_eos;
     rejected_eos.proposals = {1, 3, 4};
     auto controller = rejected_eos.controller();
-    auto callbacks = rejected_eos.callbacks();
+    auto callbacks = rejected_eos.callbacks(fixed_window);
     auto result = controller.run(callbacks, rejected_eos.limits(100, 1000, 1));
     require(result.tokens == std::vector<std::int32_t>{3} && result.stop == DsparkStop::None &&
                 result.drafted == 1, "rejected EOS ended generation");
     Fixture correction_eos;
     correction_eos.proposals = {0};
     controller = correction_eos.controller();
-    callbacks = correction_eos.callbacks();
+    callbacks = correction_eos.callbacks(fixed_window);
     result = controller.run(callbacks, correction_eos.limits(100, 1000, 3));
     require(result.stop == DsparkStop::Eos && result.correction && result.accepted == 0,
             "correction EOS ignored");
 
     Fixture grammar;
     controller = grammar.controller();
-    callbacks = grammar.callbacks();
+    callbacks = grammar.callbacks(fixed_window);
     callbacks.grammar_finished = [](auto prefix) { return prefix.size() >= 2; };
     result = controller.run(callbacks, grammar.limits());
     require(result.stop == DsparkStop::Grammar && result.accepted == 2 &&
@@ -287,7 +306,7 @@ void boundaries() {
     require(grammar.policy.draws == 2, "sampler drew beyond grammar terminal");
     Fixture terminal;
     controller = terminal.controller();
-    callbacks = terminal.callbacks();
+    callbacks = terminal.callbacks(fixed_window);
     callbacks.grammar_finished = [](auto) { return true; };
     require(controller.run(callbacks, terminal.limits()).stop == DsparkStop::Grammar &&
                 terminal.draft_calls == 0 && terminal.verify_calls == 0 && terminal.policy.draws == 0,
@@ -296,7 +315,7 @@ void boundaries() {
     Fixture empty;
     empty.proposals.clear();
     controller = empty.controller();
-    callbacks = empty.callbacks();
+    callbacks = empty.callbacks(fixed_window);
     result = controller.run(callbacks, empty.limits());
     require(result.tokens == std::vector<std::int32_t>{3} && result.drafted == 0 && result.bonus,
             "empty draft did not use current logits");
@@ -544,7 +563,7 @@ void failure_and_cancel_rollback() {
     fails([&] { controller.run(callbacks, broken.limits()); });
 }
 
-void public_sampling_parity() {
+void public_sampling_parity(bool fixed_window) {
     for (int variant = 0; variant < 6; ++variant) {
         Fixture fixture;
         fixture.sampling.temperature = variant == 0 ? 0.0F : 0.9F;
@@ -559,7 +578,7 @@ void public_sampling_parity() {
             fixture.sampling.min_p = 0.05F;
         }
         auto controller = fixture.controller();
-        auto callbacks = fixture.callbacks();
+        auto callbacks = fixture.callbacks(fixed_window);
         State oracle = fixture.target;
         auto oracle_random = fixture.policy.random;
         std::size_t produced = 0;
@@ -586,7 +605,7 @@ void public_sampling_parity() {
     point_mass.sampling.temperature = 1;
     point_mass.sampling.top_k = 1;
     auto controller = point_mass.controller();
-    auto callbacks = point_mass.callbacks();
+    auto callbacks = point_mass.callbacks(fixed_window);
     const auto result = controller.run(callbacks, point_mass.limits());
     require(result.accepted == 5 && result.bonus && point_mass.policy.draws == 6,
             "public sampled all-accept path did not draw bonus once");
@@ -629,6 +648,122 @@ void adaptation() {
     controller.run(callbacks, zero_time.limits());
     require(controller.measurements()[5].rounds == 0 && controller.choose_draft_length(5) == 5,
             "zero timing invented a throughput measurement");
+}
+
+void fixed_window_adaptation() {
+    require(!Callbacks{}.fixed_draft_window, "fixed draft window must be opt-in");
+    for (std::size_t maximum = 1; maximum <= 5; ++maximum) {
+        Fixture fixture;
+        auto controller = fixture.controller(maximum);
+        auto callbacks = fixture.callbacks();
+        auto oracle = fixture.target;
+        auto oracle_policy = fixture.policy;
+        const auto rounds = maximum + 34;
+        for (std::size_t round = 0; round < rounds; ++round) {
+            const bool resume_adaptive = round == maximum + 32;
+            const bool all_accept = round + 1 == rounds;
+            if (round == maximum || resume_adaptive) {
+                require(controller.choose_draft_length(5) == 1,
+                        "root rejections did not retain adaptive length preference");
+            }
+            if (resume_adaptive) {
+                for (std::size_t length = 1; length <= maximum; ++length) {
+                    const auto& measurement = controller.measurements()[length];
+                    require(measurement.rounds == (length == maximum ? 33U : 1U) &&
+                                measurement.accepted == 0 && measurement.emitted == 1 &&
+                                measurement.seconds == 3,
+                            "fixed window stopped recording meaningful adaptive observations");
+                }
+            }
+            callbacks.fixed_draft_window = round >= maximum && !resume_adaptive;
+            const auto first = fixture.target.tokens.back() + 1;
+            for (std::size_t index = 0; index < fixture.proposals.size(); ++index) {
+                fixture.proposals[index] = (first + std::int32_t(index)) % 8;
+            }
+            if (!all_accept) { fixture.proposals[0] = (fixture.proposals[0] + 1) % 8; }
+            const auto result = controller.run(callbacks, fixture.limits(), 2);
+            const auto expected_length = round < maximum ? maximum - round :
+                (resume_adaptive ? std::size_t(1) : maximum);
+            require(fixture.requested == expected_length && result.drafted == expected_length,
+                    "fixed window shrank or switching modes lost adaptive selection");
+            require(result.accepted == (all_accept ? maximum : 0) &&
+                        result.correction == !all_accept && result.bonus == all_accept &&
+                        result.tokens.size() == (all_accept ? maximum + 1 : 1) &&
+                        result.stop == DsparkStop::None,
+                    "window selection changed correction/bonus semantics");
+            for (const auto actual : result.tokens) {
+                const auto logits = model_logits(oracle);
+                const auto expected = std::int32_t(
+                    std::max_element(logits.begin(), logits.end()) - logits.begin());
+                require(actual == expected, "window switching changed greedy target tokens");
+                oracle.append(expected);
+                ++oracle_policy.draws;
+            }
+            require(fixture.target == oracle && fixture.draft_state == oracle &&
+                        fixture.policy == oracle_policy && controller.usable(),
+                    "window switching leaked speculative rings/taps or policy state");
+        }
+        const auto& counts = controller.counters();
+        require(counts.attempts == rounds && counts.rounds == rounds &&
+                    counts.drafted == maximum * (maximum + 1) / 2 + 33 * maximum + 1 &&
+                    counts.accepted == maximum && counts.emitted == rounds + maximum &&
+                    counts.corrections == rounds - 1 && counts.bonuses == 1 &&
+                    counts.verify_calls == 1 && fixture.verify_calls == 1 &&
+                    counts.failures == 0 && counts.rollbacks == 0 && counts.fallback_rounds == 0,
+                "fixed/adaptive switching reset counters or misreported actual work");
+        require(counts.draft_seconds == double(rounds) &&
+                    counts.verify_seconds == double(maximum) &&
+                    counts.round_seconds == 3 * double(rounds) + double(maximum),
+                "fixed-window counters lost draft/verify cost or adapter overhead");
+        for (std::size_t index = 0; index < 5; ++index) {
+            const auto proposed = index < maximum ? maximum - index + 33 + (index == 0) : 0;
+            require(counts.proposed_at[index] == proposed &&
+                        counts.accepted_at[index] == std::uint64_t(index < maximum),
+                    "fixed-window position counters ignored actual proposals/acceptance");
+        }
+    }
+}
+
+void fixed_window_controller_bounds() {
+    for (std::size_t maximum = 1; maximum <= 5; ++maximum) {
+        for (const bool context_boundary : {false, true}) {
+            for (std::size_t remaining = 0; remaining <= 6; ++remaining) {
+                Fixture fixture;
+                auto oracle = fixture.target;
+                auto oracle_policy = fixture.policy;
+                auto controller = fixture.controller(maximum);
+                auto callbacks = fixture.callbacks(true);
+                const auto limits = context_boundary ? fixture.limits(100, 1 + remaining)
+                                                     : fixture.limits(remaining);
+                const auto result = controller.run(callbacks, limits);
+                const auto emitted = (std::min)(remaining, maximum + 1);
+                for (std::size_t index = 0; index < emitted; ++index) {
+                    oracle.append(std::int32_t((3 + index) % 8));
+                }
+                oracle_policy.draws = emitted;
+                require(fixture.target == oracle && fixture.draft_state == oracle &&
+                            fixture.policy == oracle_policy,
+                        "bounded fixed window changed greedy model/policy state");
+                require(fixture.requested == (std::min)(maximum, remaining) &&
+                            result.drafted == fixture.requested && result.accepted == result.drafted &&
+                            result.tokens.size() == emitted,
+                        "fixed window ignored controller/context/output maximum");
+                const auto stop = emitted < remaining ? DsparkStop::None :
+                    (context_boundary ? DsparkStop::Context : DsparkStop::OutputBudget);
+                require(result.stop == stop && result.bonus == (remaining > maximum) &&
+                            !result.correction,
+                        "bounded fixed window changed stop/bonus semantics");
+                const auto& counts = controller.counters();
+                require(counts.emitted == emitted && counts.drafted == fixture.requested &&
+                            counts.accepted == fixture.requested &&
+                            counts.rounds == std::uint64_t(remaining != 0) &&
+                            fixture.draft_calls == counts.rounds &&
+                            counts.verify_calls == std::uint64_t(remaining > 1) &&
+                            counts.rollbacks == 0 && controller.usable(),
+                        "bounded fixed-window counters included unperformed work");
+            }
+        }
+    }
 }
 
 void adapter_overhead_adaptation() {
@@ -700,15 +835,20 @@ void adapter_overhead_adaptation() {
 
 int main() {
     try {
-        greedy_prefixes();
-        boundaries();
+        greedy_prefixes(false);
+        greedy_prefixes(true);
+        boundaries(false);
+        boundaries(true);
         fallback_and_validation();
         malformed_results();
         root_rejection();
         root_boundaries();
         failure_and_cancel_rollback();
-        public_sampling_parity();
+        public_sampling_parity(false);
+        public_sampling_parity(true);
         adaptation();
+        fixed_window_adaptation();
+        fixed_window_controller_bounds();
         adapter_overhead_adaptation();
         std::puts("DeepSeek DSpark controller host tests passed");
         return 0;

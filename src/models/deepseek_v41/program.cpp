@@ -1960,7 +1960,8 @@ struct SegmentExecution {
                 c.compress_ratios[layer] ? &counts : nullptr,
                 1 / std::sqrt(float(c.head_dim)), output, stream(),
                 options.attention_fp32 ? ops::SparseMqaPrecision::fp32
-                                       : ops::SparseMqaPrecision::fp64);
+                                       : ops::SparseMqaPrecision::fp64,
+                options.toggles.attention_batch_fp64);
         });
         const auto retained = std::min(columns, c.sliding_window);
         const auto first = columns - retained;
@@ -2295,7 +2296,9 @@ struct SegmentExecution {
         arm_finite_check();
         PromptMoe moe(c, frame.count, local_moe);
         std::unique_ptr<PromptAttention> attention_batch;
-        if (options.attention_prefill_batch && phase == PromptExecutionPhase::Prefill && !audit) {
+        if (options.attention_prefill_batch &&
+            (phase == PromptExecutionPhase::Prefill || options.toggles.attention_batch_fp64) &&
+            !audit) {
             attention_batch = std::make_unique<PromptAttention>(c, frame.count);
         }
         for (auto layer = ownership.begin; layer < ownership.end; ++layer) {
@@ -2592,6 +2595,9 @@ struct Program::Impl {
     Impl(const Model& source, std::span<DeviceContext* const> devices, std::uint32_t context,
          Trace trace, Audit audit, ProgramOptions execution_options)
         : model(source), c(source.config()), capacity(context), options(execution_options) {
+        options.toggles.validate_attention_batch_fp64(options.attention_prefill_batch,
+                                                      options.attention_fp64_partitioned,
+                                                      options.attention_fp32);
         if (options.gemv_v2_mode > 2 ||
             (options.attention_fp32 && options.attention_fp64_partitioned)) {
             throw std::invalid_argument("DeepSeek Program: invalid experimental kernel options");
@@ -2853,6 +2859,19 @@ struct Program::Impl {
             segment->device.bind_to_current_thread_noexcept();
             cudaStreamSynchronize(segment->stream());
         }
+    }
+
+    void apply_toggles(const ProgramToggles& toggles) {
+        if (poisoned) {
+            throw std::logic_error("DeepSeek toggles: reset required after failed execution");
+        }
+        for (auto& segment : segments) {
+            segment->device.bind_to_current_thread();
+            segment->collect_profile();
+            segment->options.toggles = toggles;
+        }
+        options.toggles = toggles;
+        cpu::set_canonical_cpu_default_batch_reuse(toggles.cpu_batch_reuse);
     }
 
     BulkHandoff& bulk(std::size_t sender, std::size_t receiver) {
@@ -3378,12 +3397,15 @@ Program::Program(const Model& model, DeviceContext& device, std::uint32_t contex
     DeviceContext* pointer = &device;
     impl_ = std::make_unique<Impl>(model, std::span<DeviceContext* const>(&pointer, 1), context,
                                    std::move(trace), std::move(audit), std::move(options));
+    cpu::set_canonical_cpu_default_batch_reuse(impl_->options.toggles.cpu_batch_reuse);
 }
 
 Program::Program(const Model& model, std::span<DeviceContext* const> devices, std::uint32_t context,
                  Trace trace, Audit audit, ProgramOptions options)
     : impl_(std::make_unique<Impl>(model, devices, context, std::move(trace), std::move(audit),
-                                   std::move(options))) {}
+                                   std::move(options))) {
+    cpu::set_canonical_cpu_default_batch_reuse(impl_->options.toggles.cpu_batch_reuse);
+}
 
 Program::~Program() = default;
 
@@ -3395,6 +3417,9 @@ std::uint32_t Program::attention_profile() const noexcept {
 }
 
 void Program::set_attention_fp32(bool enabled) {
+    impl_->options.toggles.validate_attention_batch_fp64(impl_->options.attention_prefill_batch,
+                                                        impl_->options.attention_fp64_partitioned,
+                                                        enabled);
     if (enabled && impl_->options.attention_fp64_partitioned) {
         throw std::invalid_argument("DeepSeek FP32 and partitioned FP64 attention are exclusive");
     }
@@ -3406,6 +3431,9 @@ void Program::set_attention_fp32(bool enabled) {
 }
 
 void Program::set_attention_prefill_batch(bool enabled) {
+    impl_->options.toggles.validate_attention_batch_fp64(enabled,
+                                                        impl_->options.attention_fp64_partitioned,
+                                                        impl_->options.attention_fp32);
     if (impl_->next || impl_->poisoned) {
         throw std::logic_error("DeepSeek prefill profile change requires reset");
     }
@@ -3545,7 +3573,8 @@ std::vector<float> Program::prefill_impl(std::span<const std::int32_t> tokens,
                                              config.top_k_experts, config.moe_intermediate_size,
                                              config.index_topk,    config.candidate_block_size,
                                              impl_->capacity};
-        if (impl_->options.attention_prefill_batch && !all_logits &&
+        if (impl_->options.attention_prefill_batch &&
+            (!all_logits || impl_->options.toggles.attention_batch_fp64) &&
             !impl_->segments.front()->audit) {
             geometry.attention_scratch_bytes_per_column = prefill_attention_scratch_bytes(
                 config.head_dim, config.num_attention_heads, config.hc_mult);
@@ -4151,15 +4180,10 @@ ProgramStats Program::stats() const {
 // ---- WP3 exact schedule switches ------------------------------------------------------------
 void Program::set_toggles(const ProgramToggles& toggles) {
     auto& impl = *impl_;
-    if (impl.poisoned) {
-        throw std::logic_error("DeepSeek toggles: reset required after failed execution");
-    }
-    for (auto& segment : impl.segments) {
-        segment->device.bind_to_current_thread();
-        segment->collect_profile();
-        segment->options.toggles = toggles;
-    }
-    impl.options.toggles = toggles;
+    toggles.validate_attention_batch_fp64(impl.options.attention_prefill_batch,
+                                          impl.options.attention_fp64_partitioned,
+                                          impl.options.attention_fp32);
+    impl.apply_toggles(toggles);
 }
 
 ProgramToggles Program::toggles() const noexcept { return impl_->options.toggles; }
@@ -4259,6 +4283,9 @@ std::uint32_t Program::warm_start_experts(const ExpertClassCache::SavedState& st
 // `apply` below and list its key there. All checks run before the first mutation.
 void Program::update_runtime_options(const ProgramOptions& requested) {
     auto& impl = *impl_;
+    requested.toggles.validate_attention_batch_fp64(impl.options.attention_prefill_batch,
+                                                    requested.attention_fp64_partitioned,
+                                                    impl.options.attention_fp32);
     if (impl.next &&
         requested.attention_fp64_partitioned != impl.options.attention_fp64_partitioned) {
         throw std::logic_error("DeepSeek attention profile change requires reset");
@@ -4313,7 +4340,7 @@ void Program::update_runtime_options(const ProgramOptions& requested) {
     };
     // WP3 schedule switches through their own setter (collects pending event profiles first and
     // assigns options.toggles on the program and every segment); may throw before the copies below.
-    set_toggles(requested.toggles);
+    impl.apply_toggles(requested.toggles);
     // WP1 fused CPU expert kernel: a process-wide CPU-library default that is otherwise read from
     // the environment once, on first use, so a reload has to set it explicitly.
     cpu::set_canonical_cpu_default_kernel(requested.cpu_miss.fused_kernel

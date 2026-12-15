@@ -18,6 +18,7 @@ struct CanonicalExpertOptions {
     unsigned workers          = 1;     // 1..canonical_projection_max_workers, caller included
     bool fast_blocks          = false; // tile kernel's AVX2 block decoder (fused ignores it)
     CanonicalCpuKernel kernel = CanonicalCpuKernel::tile;
+    bool batch_reuse          = false;
 };
 
 // One routed expert of a layer: gate/up [M,K], down [K,M] original packed weights, BF16 input
@@ -28,10 +29,14 @@ struct CanonicalExpertJob {
     std::span<float> output_tn;
 };
 
-// Kernel used by canonical_expert_avx2: INFERNIX_DEEPSEEK_CPU_FUSED (0 = tile, 1 = fused, default
-// 0), read on first use; set_canonical_cpu_default_kernel overrides it (tests, benchmarks).
+// Defaults used by canonical_expert_avx2: INFERNIX_DEEPSEEK_CPU_FUSED (0 = tile, 1 = fused) and
+// INFERNIX_DEEPSEEK_CPU_BATCH_REUSE (0 = off, 1 = on), both default 0 and read on first use.
+// The corresponding setters override the process defaults (runtime options, tests, benchmarks).
 [[nodiscard]] CanonicalCpuKernel canonical_cpu_default_kernel();
 void set_canonical_cpu_default_kernel(CanonicalCpuKernel kernel);
+
+[[nodiscard]] bool canonical_cpu_default_batch_reuse();
+void set_canonical_cpu_default_batch_reuse(bool enabled);
 
 // Batched entry point: all CPU experts of one layer in one call. With the fused kernel this is a
 // single team round, so gate/up items of every job run before the shared completion barrier and
@@ -41,7 +46,7 @@ void set_canonical_cpu_default_kernel(CanonicalCpuKernel kernel);
 void canonical_experts_avx2(std::span<const CanonicalExpertJob> jobs, std::size_t tokens_t,
                             float swiglu_limit, const CanonicalExpertOptions& options);
 
-// One expert with canonical_cpu_default_kernel() (the API used by program.cpp).
+// One expert with canonical_cpu_default_kernel() and canonical_cpu_default_batch_reuse().
 void canonical_expert_avx2(const Weight& gate, const Weight& up, const Weight& down,
                            std::span<const std::uint16_t> input_tk,
                            std::span<float> output_tn, std::size_t tokens_t,

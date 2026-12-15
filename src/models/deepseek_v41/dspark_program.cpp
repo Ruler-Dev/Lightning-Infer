@@ -42,6 +42,157 @@ private:
     int exceptions_;
 };
 
+class ExpertUploadPipeline {
+public:
+    ExpertUploadPipeline(const DSparkModel& model, DeviceContext& device)
+        : device_(device), slot_bytes_(maximum_slot_bytes(model)) {
+        for (auto& slot : slots_) { slot = std::make_unique<Slot>(device_, slot_bytes_); }
+        CUDA_CHECK(cudaStreamCreateWithFlags(&transfer_stream_, cudaStreamNonBlocking));
+    }
+
+    ~ExpertUploadPipeline() noexcept {
+        device_.bind_to_current_thread_noexcept();
+        synchronize_noexcept();
+        (void)cudaStreamDestroy(transfer_stream_);
+    }
+
+    ExpertUploadPipeline(const ExpertUploadPipeline&) = delete;
+    ExpertUploadPipeline& operator=(const ExpertUploadPipeline&) = delete;
+
+    void prefetch(std::size_t index, const DSparkExpertWeights& source) {
+        auto& slot = *slots_.at(index);
+        require(!slot.upload_recorded || slot.consumed_recorded,
+                "DSpark: cannot replace an unconsumed expert upload");
+        const std::array<const DSparkTensor*, 3> tensors{&source.gate, &source.up, &source.down};
+        std::array<std::size_t, 3> offsets{};
+        std::array<Weight, 3> weights{};
+        std::size_t end = 0;
+        for (std::size_t matrix = 0; matrix < tensors.size(); ++matrix) {
+            const auto& tensor = *tensors[matrix];
+            offsets[matrix] = matrix_offset(end, tensor.stored_bytes.size(), slot_bytes_);
+            end = offsets[matrix] + tensor.stored_bytes.size();
+            weights[matrix] = tensor.device == device_.device ? tensor.weight :
+                relocated(tensor, static_cast<std::byte*>(slot.device.p) + offsets[matrix]);
+        }
+        if (slot.upload_recorded) { slot.ready.synchronize(); }
+        if (slot.consumed_recorded) { slot.consumed.wait(transfer_stream_); }
+        for (std::size_t matrix = 0; matrix < tensors.size(); ++matrix) {
+            const auto& tensor = *tensors[matrix];
+            if (tensor.device == device_.device) { continue; }
+            std::memcpy(static_cast<std::byte*>(slot.host.data()) + offsets[matrix],
+                        tensor.stored_bytes.data(), tensor.stored_bytes.size());
+        }
+        for (std::size_t matrix = 0; matrix < tensors.size(); ++matrix) {
+            const auto& tensor = *tensors[matrix];
+            if (tensor.device == device_.device) { continue; }
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(slot.device.p) + offsets[matrix],
+                static_cast<const std::byte*>(slot.host.data()) + offsets[matrix],
+                tensor.stored_bytes.size(), cudaMemcpyHostToDevice, transfer_stream_));
+        }
+        slot.ready.record(transfer_stream_);
+        slot.weights = weights;
+        slot.upload_recorded = true;
+        slot.consumed_recorded = false;
+    }
+
+    const std::array<Weight, 3>& acquire(std::size_t index) {
+        auto& slot = *slots_.at(index);
+        require(slot.upload_recorded && !slot.consumed_recorded,
+                "DSpark: expert upload is not ready for consumption");
+        slot.ready.wait(device_.stream);
+        return slot.weights;
+    }
+
+    void consumed(std::size_t index) {
+        auto& slot = *slots_.at(index);
+        slot.consumed.record(device_.stream);
+        slot.consumed_recorded = true;
+    }
+
+    void synchronize() {
+        CUDA_CHECK(cudaStreamSynchronize(transfer_stream_));
+        device_.synchronize();
+        for (auto& slot : slots_) {
+            slot->upload_recorded = false;
+            slot->consumed_recorded = false;
+        }
+    }
+
+    void synchronize_noexcept() const noexcept {
+        (void)cudaStreamSynchronize(transfer_stream_);
+        (void)cudaStreamSynchronize(device_.stream);
+    }
+
+    std::uint64_t host_bytes() const noexcept { return 2ULL * slot_bytes_; }
+    std::uint64_t device_bytes() const noexcept { return 2ULL * slot_bytes_; }
+
+private:
+    struct Slot {
+        PinnedHostBuffer host;
+        DeviceBuffer device;
+        CudaCompletionEvent ready, consumed;
+        std::array<Weight, 3> weights{};
+        bool upload_recorded = false, consumed_recorded = false;
+
+        Slot(DeviceContext& context, std::size_t bytes)
+            : host(bytes), device(bytes), ready(context), consumed(context) {}
+    };
+
+    static std::size_t matrix_offset(std::size_t end, std::size_t bytes, std::size_t capacity) {
+        require(bytes > 0 && end <= capacity, "DSpark: invalid expert upload geometry");
+        const auto padding = (256 - end % 256) % 256;
+        require(padding <= capacity - end && bytes <= capacity - end - padding,
+                "DSpark: expert upload triple exceeds bounded slot capacity");
+        return end + padding;
+    }
+
+    static std::size_t maximum_slot_bytes(const DSparkModel& model) {
+        static constexpr std::size_t slot_cap = 18ULL << 20;
+        std::size_t maximum = 0;
+        for (std::uint32_t block = 0; block < model.config().num_hidden_layers; ++block) {
+            const auto& weights = model.block(block).moe;
+            const std::array<const DSparkExpertBank*, 3> banks{
+                &weights.gate_experts, &weights.up_experts, &weights.down_experts};
+            std::size_t end = 0;
+            for (const auto* bank : banks) {
+                require(bank->experts > 0 && bank->experts == model.config().num_experts &&
+                            bank->stored_bytes.size() % bank->experts == 0,
+                        "DSpark: invalid original expert bank geometry");
+                const auto bytes = bank->stored_bytes.size() / bank->experts;
+                end = matrix_offset(end, bytes, slot_cap) + bytes;
+            }
+            maximum = std::max(maximum, end);
+        }
+        require(maximum > 0, "DSpark: missing expert upload geometry");
+        return maximum;
+    }
+
+    static Weight relocated(const DSparkTensor& source, void* destination) {
+        require(source.weight.qdata != nullptr && source.weight.payload_bytes > 0 &&
+                    source.weight.payload_bytes <= source.stored_bytes.size(),
+                "DSpark: invalid original expert weight bytes");
+        const auto relocate = [&](const void* pointer) -> const void* {
+            if (!pointer) { return nullptr; }
+            const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+            const auto begin = reinterpret_cast<std::uintptr_t>(source.weight.qdata);
+            require(address >= begin && address - begin < source.stored_bytes.size(),
+                    "DSpark: expert weight plane outside original span");
+            return static_cast<const std::byte*>(destination) + (address - begin);
+        };
+        auto weight = source.weight;
+        weight.payload = relocate(weight.payload);
+        weight.qdata = relocate(weight.qdata);
+        weight.qhigh = relocate(weight.qhigh);
+        weight.scales = relocate(weight.scales);
+        return weight;
+    }
+
+    DeviceContext& device_;
+    std::size_t slot_bytes_;
+    std::array<std::unique_ptr<Slot>, 2> slots_;
+    cudaStream_t transfer_stream_ = nullptr;
+};
+
 void finite(std::span<const float> values) {
     require(std::all_of(values.begin(), values.end(), [](float value) {
         return std::isfinite(value);
@@ -237,6 +388,8 @@ struct DSparkProgram::Impl {
     DeviceArena workspace, staging;
     DeviceBuffer ring_storage, frequencies;
     std::vector<float> confidence_weights;
+    std::unique_ptr<ExpertUploadPipeline> expert_upload_pipeline;
+    bool expert_upload_pipeline_enabled = false;
 
     Impl(const DSparkModel& model_value, const Model& trunk_value, DeviceContext& device_value,
          std::uint32_t context_value, DSparkProgramOptions options)
@@ -270,6 +423,10 @@ struct DSparkProgram::Impl {
         }
         frequencies.copy_from_host(host.data(), host.size() * 4);
         ring_storage.fill();
+        if (options.expert_upload_pipeline) {
+            expert_upload_pipeline = std::make_unique<ExpertUploadPipeline>(model, device);
+            expert_upload_pipeline_enabled = true;
+        }
     }
 
     cudaStream_t stream() const { return device.stream; }
@@ -404,6 +561,7 @@ void DSparkProgram::Impl::seed(std::uint32_t begin, std::span<const float> means
     const auto first_valid = rebase ? dspark_seed_history_begin(begin, tokens, config.sliding_window)
                                    : std::max(history_begin, end - std::min(end, config.sliding_window + 1));
     if (tokens == 0) { return; }
+    if (rebase && expert_upload_pipeline) { expert_upload_pipeline->synchronize(); }
     const HostTransferFence transfer_fence(stream());
     poisoned = true;
     if (rebase) {
@@ -564,41 +722,98 @@ void DSparkProgram::Impl::moe(std::uint32_t block, const Tensor& input, Tensor& 
         project_device(activation, down, result, stream());
     };
     CUDA_CHECK(cudaMemsetAsync(output.data, 0, output.bytes(), stream()));
-    for (std::uint32_t expert = 0; expert < config.num_experts; ++expert) {
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> jobs;
-        for (std::uint32_t token = 0; token < tokens; ++token) {
-            for (std::uint32_t rank = 0; rank < config.experts_per_token; ++rank) {
-                const auto id = host_ids[std::size_t(token) * config.experts_per_token + rank];
-                require(id >= 0 && std::uint32_t(id) < config.num_experts,
-                        "DSpark: router returned invalid expert");
-                if (std::uint32_t(id) == expert) { jobs.emplace_back(token, rank); }
+    if (expert_upload_pipeline_enabled) {
+        struct ExpertJob {
+            std::uint32_t expert;
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> routes;
+        };
+        std::vector<ExpertJob> expert_jobs;
+        for (std::uint32_t expert = 0; expert < config.num_experts; ++expert) {
+            ExpertJob job{expert, {}};
+            for (std::uint32_t token = 0; token < tokens; ++token) {
+                for (std::uint32_t rank = 0; rank < config.experts_per_token; ++rank) {
+                    const auto id = host_ids[std::size_t(token) * config.experts_per_token + rank];
+                    require(id >= 0 && std::uint32_t(id) < config.num_experts,
+                            "DSpark: router returned invalid expert");
+                    if (std::uint32_t(id) == expert) { job.routes.emplace_back(token, rank); }
+                }
+            }
+            if (!job.routes.empty()) { expert_jobs.push_back(std::move(job)); }
+        }
+        if (!expert_jobs.empty()) {
+            expert_upload_pipeline->prefetch(0, model.expert(block, expert_jobs.front().expert));
+        }
+        for (std::size_t index = 0; index < expert_jobs.size(); ++index) {
+            const auto slot = index % 2;
+            const auto& weights = expert_upload_pipeline->acquire(slot);
+            const auto& jobs = expert_jobs[index].routes;
+            auto expert_scope = workspace.scope();
+            const auto count = static_cast<std::uint32_t>(jobs.size());
+            auto batch = alloc(DType::FP32, config.hidden_size, count);
+            auto routing = alloc(DType::FP32, count);
+            auto result = alloc(DType::FP32, config.hidden_size, count);
+            for (std::size_t row = 0; row < jobs.size(); ++row) {
+                const auto [token, rank] = jobs[row];
+                CUDA_CHECK(cudaMemcpyAsync(
+                    static_cast<float*>(batch.data) + row * config.hidden_size,
+                    static_cast<const float*>(input.data) + std::size_t(token) * config.hidden_size,
+                    std::size_t(config.hidden_size) * 4, cudaMemcpyDeviceToDevice, stream()));
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(routing.data) + row,
+                    static_cast<const float*>(scales.data) +
+                        std::size_t(token) * config.experts_per_token + rank,
+                    4, cudaMemcpyDeviceToDevice, stream()));
+            }
+            evaluate(batch, weights[0], weights[1], weights[2],
+                     config.swiglu_clamp_exp.at(block), &routing, result);
+            for (std::size_t row = 0; row < jobs.size(); ++row) {
+                auto routed = result.slice(1, static_cast<int>(row), 1);
+                auto target = output.slice(1, static_cast<int>(jobs[row].first), 1);
+                ops::manifold_hc_post(routed, one, one, 1, target, stream());
+            }
+            expert_upload_pipeline->consumed(slot);
+            if (index + 1 < expert_jobs.size()) {
+                device.flush();
+                expert_upload_pipeline->prefetch((index + 1) % 2,
+                    model.expert(block, expert_jobs[index + 1].expert));
             }
         }
-        if (jobs.empty()) { continue; }
-        auto expert_scope = workspace.scope();
-        auto weight_scope = staging.scope();
-        const auto source = model.expert(block, expert);
-        const auto gate = stage(source.gate), up = stage(source.up), down = stage(source.down);
-        const auto count = static_cast<std::uint32_t>(jobs.size());
-        auto batch = alloc(DType::FP32, config.hidden_size, count);
-        auto routing = alloc(DType::FP32, count);
-        auto result = alloc(DType::FP32, config.hidden_size, count);
-        for (std::size_t row = 0; row < jobs.size(); ++row) {
-            const auto [token, rank] = jobs[row];
-            CUDA_CHECK(cudaMemcpyAsync(
-                static_cast<float*>(batch.data) + row * config.hidden_size,
-                static_cast<const float*>(input.data) + std::size_t(token) * config.hidden_size,
-                std::size_t(config.hidden_size) * 4, cudaMemcpyDeviceToDevice, stream()));
-            CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(routing.data) + row,
-                static_cast<const float*>(scales.data) +
-                    std::size_t(token) * config.experts_per_token + rank,
-                4, cudaMemcpyDeviceToDevice, stream()));
-        }
-        evaluate(batch, gate, up, down, config.swiglu_clamp_exp.at(block), &routing, result);
-        for (std::size_t row = 0; row < jobs.size(); ++row) {
-            auto routed = result.slice(1, static_cast<int>(row), 1);
-            auto target = output.slice(1, static_cast<int>(jobs[row].first), 1);
-            ops::manifold_hc_post(routed, one, one, 1, target, stream());
+    } else {
+        for (std::uint32_t expert = 0; expert < config.num_experts; ++expert) {
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> jobs;
+            for (std::uint32_t token = 0; token < tokens; ++token) {
+                for (std::uint32_t rank = 0; rank < config.experts_per_token; ++rank) {
+                    const auto id = host_ids[std::size_t(token) * config.experts_per_token + rank];
+                    require(id >= 0 && std::uint32_t(id) < config.num_experts,
+                            "DSpark: router returned invalid expert");
+                    if (std::uint32_t(id) == expert) { jobs.emplace_back(token, rank); }
+                }
+            }
+            if (jobs.empty()) { continue; }
+            auto expert_scope = workspace.scope();
+            auto weight_scope = staging.scope();
+            const auto source = model.expert(block, expert);
+            const auto gate = stage(source.gate), up = stage(source.up), down = stage(source.down);
+            const auto count = static_cast<std::uint32_t>(jobs.size());
+            auto batch = alloc(DType::FP32, config.hidden_size, count);
+            auto routing = alloc(DType::FP32, count);
+            auto result = alloc(DType::FP32, config.hidden_size, count);
+            for (std::size_t row = 0; row < jobs.size(); ++row) {
+                const auto [token, rank] = jobs[row];
+                CUDA_CHECK(cudaMemcpyAsync(
+                    static_cast<float*>(batch.data) + row * config.hidden_size,
+                    static_cast<const float*>(input.data) + std::size_t(token) * config.hidden_size,
+                    std::size_t(config.hidden_size) * 4, cudaMemcpyDeviceToDevice, stream()));
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(routing.data) + row,
+                    static_cast<const float*>(scales.data) +
+                        std::size_t(token) * config.experts_per_token + rank,
+                    4, cudaMemcpyDeviceToDevice, stream()));
+            }
+            evaluate(batch, gate, up, down, config.swiglu_clamp_exp.at(block), &routing, result);
+            for (std::size_t row = 0; row < jobs.size(); ++row) {
+                auto routed = result.slice(1, static_cast<int>(row), 1);
+                auto target = output.slice(1, static_cast<int>(jobs[row].first), 1);
+                ops::manifold_hc_post(routed, one, one, 1, target, stream());
+            }
         }
     }
     {
@@ -807,6 +1022,9 @@ DSparkDraft DSparkProgram::draft(std::int32_t last_committed_token, std::uint32_
         return impl_->draft(last_committed_token, maximum_drafts);
     } catch (...) {
         impl_->poisoned = true;
+        if (impl_->expert_upload_pipeline) {
+            impl_->expert_upload_pipeline->synchronize_noexcept();
+        }
         throw;
     }
 }
@@ -837,6 +1055,7 @@ void DSparkProgram::restore_state(const DSparkProgramState& state) {
                 state.impl_->rings.size() * 2 == impl_->ring_storage.bytes,
             "DSpark: incompatible drafter snapshot");
     const DeviceGuard guard(impl_->device.device);
+    if (impl_->expert_upload_pipeline) { impl_->expert_upload_pipeline->synchronize(); }
     const HostTransferFence transfer_fence(impl_->stream());
     impl_->poisoned = true;
     CUDA_CHECK(cudaMemcpyAsync(impl_->ring_storage.p, state.impl_->rings.data(),
@@ -851,6 +1070,7 @@ void DSparkProgram::restore_state(const DSparkProgramState& state) {
 
 void DSparkProgram::reset() {
     const DeviceGuard guard(impl_->device.device);
+    if (impl_->expert_upload_pipeline) { impl_->expert_upload_pipeline->synchronize(); }
     impl_->poisoned = true;
     CUDA_CHECK(cudaMemsetAsync(impl_->ring_storage.p, 0, impl_->ring_storage.bytes, impl_->stream()));
     impl_->device.synchronize();
@@ -861,6 +1081,31 @@ void DSparkProgram::reset() {
     impl_->staging.reset();
 }
 
+void DSparkProgram::set_expert_upload_pipeline(bool enabled) {
+    require(!enabled || expert_upload_pipeline_available(),
+            "DSpark: expert upload pipeline was not prepared at construction");
+    if (impl_->expert_upload_pipeline_enabled == enabled) { return; }
+    const DeviceGuard guard(impl_->device.device);
+    impl_->expert_upload_pipeline->synchronize();
+    impl_->expert_upload_pipeline_enabled = enabled;
+}
+
+bool DSparkProgram::expert_upload_pipeline_available() const noexcept {
+    return bool(impl_->expert_upload_pipeline);
+}
+
+bool DSparkProgram::expert_upload_pipeline_enabled() const noexcept {
+    return impl_->expert_upload_pipeline_enabled;
+}
+
+std::uint64_t DSparkProgram::expert_upload_pipeline_host_bytes() const noexcept {
+    return impl_->expert_upload_pipeline ? impl_->expert_upload_pipeline->host_bytes() : 0;
+}
+
+std::uint64_t DSparkProgram::expert_upload_pipeline_device_bytes() const noexcept {
+    return impl_->expert_upload_pipeline ? impl_->expert_upload_pipeline->device_bytes() : 0;
+}
+
 std::uint32_t DSparkProgram::position() const noexcept { return impl_->next; }
 
 std::uint32_t DSparkProgram::earliest_valid_position() const noexcept {
@@ -869,7 +1114,7 @@ std::uint32_t DSparkProgram::earliest_valid_position() const noexcept {
 
 std::uint64_t DSparkProgram::device_bytes() const noexcept {
     return impl_->workspace.capacity() + impl_->staging.capacity() + impl_->ring_storage.bytes +
-           impl_->frequencies.bytes;
+           impl_->frequencies.bytes + expert_upload_pipeline_device_bytes();
 }
 
 }

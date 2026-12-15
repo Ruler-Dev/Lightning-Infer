@@ -2104,6 +2104,240 @@ explicitly selected DSpark backend. Setting
 `INFERNIX_DEEPSEEK_DSPARK_VERIFY_CPU_EXPERTS=0` restores the original GPU route.
 This does not enable speculative decoding or alter normal prefill.
 
+### DSpark phase attribution, completed 2026-10-29
+
+`F:/infernix-deepseek-run-logs/bench-20261029-020337/` completes one fill,
+one Engine and coding-2k OFF/ON/ON/OFF using qualified CPU verification.
+All 30 archived logit records pass bitwise; all 20 complete generated-ID
+arrays match the earlier exact D reference. The executable is frozen under
+`F:/infernix-deepseek-run-logs/frozen-268b107a/` with SHA256
+`67ed9ddaf9e2dcb9fcb725867f7b509ab2510e0c8fa7c256f9960a112aeb94a9`.
+
+| Variant | Mean tok/s | Last pass tok/s | Last turns tok/s | Attention ms | CPU ms | GPU ms | Other ms | Gate |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Draft OFF | 6.4297 | 8.6837 | 8.5719 | 35.1227 | 52.2973 | 7.3249 | 60.7829 | PASS |
+| Draft ON, CPU verification | 4.9549 | 4.8784 | 4.8531 | 37.3278 | 58.6683 | 7.9679 | 97.8581 | PASS |
+
+The cold first OFF pass averages 5.1047 tok/s. Active speculation accepts 236
+draft tokens in 250 rounds from 285 proposals (0.944 accepted/round), with no
+fallback-only turn. Timing-dependent adaptation mostly selects one proposal,
+even though the drafter always computes its five-row block. Draft proposals
+and acceptance counts therefore differ from prior runs without changing
+the target's exact output.
+
+New request-cumulative phase timers, summed once per measured request and
+normalized by decode intervals, attribute 47.8563 ms/token to drafting,
+81.3848 to batch verification, 3.6356 to target restore/replay, 2.0955 to
+pending snapshots and 4.6914 to drafter synchronization. These scopes are
+nested, not additive disjoint components; the round total is 201.1743 ms/token.
+The retained-prefix prototype is consequently paused, unbuilt and unqualified,
+with sources and patch preserved at
+`F:/infernix-deepseek-run-logs/paused-prefix-retention-20261030-104401/`.
+It must not be promoted on the earlier hypothesis that replay dominates.
+
+The next selected exact candidate is a runtime-opt-in fixed draft window:
+request the configured maximum (still bounded by output/context capacity)
+instead of adapting down to one, amortizing the fixed five-row draft cost.
+Target verification, correction, rollback and sampling remain unchanged.
+`INFERNIX_DEEPSEEK_DSPARK_FIXED_WINDOW=0` retains the measured adaptive path;
+the initial default is OFF until its own ABBA qualification.
+
+Minimum sampled free RAM is 4.0517 GiB; maximum monitored spill is 71.6563
+MiB/token, logged under the authorized uncapped policy. Computed prefill
+across this run totals 2555 tokens in 316.3278 seconds; it is not an 8192-token
+prefill qualification and does not establish the 300 tok/s target.
+
+### DSpark diagnostic continuation, 2026-10-30
+
+The first fixed-window adaptive/five/five/adaptive run completed at
+`F:/infernix-deepseek-run-logs/bench-20261030-182637/`. Its executable
+passed all fourteen prerequisite kernel checks on both GPUs before the fill.
+A preceding
+attempt using a standalone frozen executable stopped before fill because that
+directory did not contain the qualification fixtures; the active run uses the
+selected checkout's existing executable and fixtures, without rebuilding them.
+
+A static comparison identifies FP8 attention-output rounding before the drafter's
+output-a projection in our path, absent in Delta's DSpark path. A follow-up
+checks `C:/AI/strata-0.2/tools/dsv41/dspark_ref.py` and the Strata drafter runtime:
+both intentionally round O after inverse RoPE before output-a. The existing
+boundary is retained; Delta's difference does not establish an Infernix defect.
+Original training-time provenance remains unverified. Target output
+equality does not independently qualify drafter proposal quality. Accepted-slot
+counts describe prefix survival; they must not be presented as conditional
+per-slot accuracy without the corresponding comparison counts.
+
+An independent expert-upload pipeline is being prepared behind
+`INFERNIX_DEEPSEEK_DSPARK_UPLOAD_PIPELINE=0/1`, default OFF. Opting in at
+construction reserves two pinned-host/device slots before target expert-budget
+planning. Runtime OFF/ON comparisons retain those allocations; enabling without
+startup reservation is rejected. The candidate preserves expert execution and
+recombination order and original weight bytes. The three affected targets build
+and all nineteen CPU tests pass. The corrected run's prerequisite fixture also
+passes exact OFF/ON draft IDs and confidence bits for widths one through five
+on both GPUs, alongside the independent scalar oracle and append/restore/wrap/
+rebase cases. Static lifetime review finds no blocking issue. Production-checkpoint
+speed and injected-failure execution remain unqualified. It is not a promoted
+optimization.
+
+CPU batch weight-decode reuse is also being prepared, initially OFF under
+`INFERNIX_DEEPSEEK_CPU_BATCH_REUSE`. The existing fused verification kernel
+decodes quantized weights separately for each token; the candidate shares those
+decoded values across up to five independent accumulators without changing each
+output's canonical separately rounded product/add, reduction and BF16 boundaries.
+The new branch builds and all nineteen CPU tests pass, including oracle-backed
+and full 5120-by-2304 expert OFF/ON bit comparisons. Grouped CPU/GPU expert
+fixtures exercise OFF and ON at widths one, two and five on both GPUs and pass
+the next run's prerequisites. T=1, T>5 and the OFF arithmetic paths are retained.
+Its separate adaptive-DSpark OFF/ON/ON/OFF run stopped during initialization at
+`F:/infernix-deepseek-run-logs/bench-20261030-192750/`; the expert-upload
+candidate remains OFF throughout. One unmeasured baseline prime warms the
+conversation before all four measured passes, deliberately removing the cold
+first-pass bias exposed by the earlier runs. This changed warmup protocol is
+not a cross-run speed comparison. The Windows CIM process inventory exceeded
+both bounded attempts before the initial fill completed. No full-model gate
+or throughput was evaluated; all fourteen GPU prerequisite checks passed.
+The process guard now uses the lighter Get-Process inventory when build
+ancestry is not required, preserving names, executable paths, deadlines and
+fail-closed behavior. CIM remains necessary only for explicitly permitted
+Idle/two-job build ancestry checks. The new kernel is not yet promoted.
+
+The primed retry `bench-20261030-194207/` passed all fourteen GPU
+prerequisites and all 36 archived bitwise records. All completed turn IDs
+matched, but the last measured pass failed on its final turn: rollback needed
+8136816 bytes while free physical RAM was 4293435392 bytes, below the retained
+4294967296-byte native reserve. The wrapper's uncapped policy does not disable
+native allocation admission. The report is incomplete and its overall gate is
+NOT_EVALUATED; no CPU batch-reuse speed improvement is qualified or promoted.
+The completed pass rates were 4.8022 OFF, 4.8145 ON, 5.0795 ON; the incomplete
+last OFF pass is not a comparable whole-pass headline. These diagnostic data
+do not replace the required complete ABBA result.
+
+The next same-process primed ABBA retains the same code, workload, toggles and
+metrics, but explicitly reserves 4 GiB rather than 3 GiB for host runtime
+planning. This takes an additional 1 GiB away from expert residency to leave
+more operational headroom; the native 4 GiB physical reserve remains intact.
+Both variants receive the same revised capacity. Cross-run throughput is not
+a controlled comparison. The Windows inventory change passes 57 CPU guard
+tests and remained responsive throughout the interrupted retry.
+
+The revised primed CPU-reuse ABBA completed at
+`F:/infernix-deepseek-run-logs/bench-20261030-200443/`, with no run errors,
+36 archived bitwise records passing and all 25 complete ID arrays identical
+to the exact D reference. The fill admitted 13811 keys from 119698596000
+bytes in 468.6958 seconds. Minimum sampled free RAM was 4.8791 GiB.
+All four measured passes use the same 4 GiB runtime allowance and the same
+adaptive DSpark policy; this is not a cross-run speed comparison.
+
+| CPU batch reuse | Mean tok/s | Last turns tok/s | Attention ms/token | CPU | GPU | Other | Accepted/round | Gate |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| OFF | 5.0139 | 5.2935 | 39.4829 | 62.5646 | 8.9713 | 88.4255 | 1.2385 | PASS |
+| ON | 4.9980 | 5.2044 | 39.6262 | 63.8248 | 8.9601 | 87.6680 | 1.2374 | PASS |
+
+Batch reuse does not improve this workload: mean throughput is 0.32 percent
+lower and the last turns are 1.68 percent lower. It is rejected for promotion
+and remains OFF. Neither arithmetic qualification nor the source-level reuse
+argument is a measured speed gain. The measured passes compute only eight
+cached-boundary prefill tokens per variant, so no 8K prefill rate is qualified.
+Average target read counters are 0.5486 MiB/token OFF and 0.1055 ON; the
+maximum monitored interval is 306.5781 MiB/token under the uncapped policy.
+Target upload/writeback counters do not account for drafter uploads.
+
+The next isolated candidate is the prepared drafter expert-upload pipeline.
+Its enclosing draft scope costs 42.7755 ms/token with CPU reuse OFF; this is
+an upper bound on the work that upload overlap can affect, not an expected
+42.7755-ms saving. Both variants will reserve the same two staging slots at
+construction, then switch only upload overlap OFF/ON/ON/OFF after one prime.
+CPU reuse and fixed-five remain OFF. A separate unconnected prefill-Op
+prototype now offers partitioned FP64; it has not been built or run yet and
+cannot affect the current model path or these measurements. Subsequent
+qualification built the updated Op and native harness successfully, passed
+all twenty CPU tests including prefill geometry, and passed raw-bit
+batch/column, future-row isolation, ring-wrap, pitched/count and graph checks
+on both GPUs (`prefill-partitioned-gpu0-20261030.log` and `gpu1` on F:).
+The maximum reported independent FP64-oracle ratio is 0.993870878, within
+the pointwise criterion. No runtime/model caller enables the new profile;
+neither a model-level gate nor a speed gain for it is established.
+
+### Qualified drafter upload overlap, 2026-10-30
+
+The primed upload OFF/ON/ON/OFF comparison completed at
+`F:/infernix-deepseek-run-logs/bench-20261030-203208/`: one fill, one process,
+36 archived bitwise records passing, and all 25 complete token-ID arrays
+identical to the exact D reference. Both variants reserved identical two-slot
+pinned-host/device staging at startup; CPU batch reuse and fixed-five were
+OFF, host runtime allowance 4 GiB, and attention remained partitioned FP64.
+
+| Upload overlap | Mean tok/s | Last turns tok/s | Attention ms/token | CPU | GPU | Other | Gate |
+|---|---:|---:|---:|---:|---:|---:|---|
+| OFF | 4.7450 | 5.0299 | 40.0810 | 68.1464 | 9.1610 | 93.3615 | PASS |
+| ON | 4.8952 | 5.1609 | 40.0326 | 69.6542 | 9.2020 | 85.3928 | PASS |
+
+Mean throughput improves 3.17 percent and the last two turns improve 2.60
+percent. The enclosing draft scope falls from 45.1167 to 38.4441 ms/token;
+these nested scopes are not an additive wall-time decomposition. Minimum
+sampled free RAM is 4.5870 GiB. Mean target reads are 0.5672 MiB/token OFF
+and 0.1055 ON; maximum monitored interval is 311.1133 MiB/token under the
+uncapped policy. Target upload/writeback counters exclude drafter transfers.
+Only eight cached-boundary prefill tokens are computed per measured variant,
+so no 8K prefill rate is qualified.
+
+The native Engine now enables this qualified upload pipeline by default
+when a DSpark drafter is selected; DSpark itself remains explicitly selected.
+`INFERNIX_DEEPSEEK_DSPARK_UPLOAD_PIPELINE=0` retains the serial path. Runtime
+enabling requires staging reserved at construction and fails before model
+mutation otherwise. This is a small component gain, not achievement of
+decode 25 tok/s or prefill 300 tok/s. The next bounded candidate is actual
+batched partitioned-FP64 target attention: the current verification still
+issues one attention call per proposed token. No production binary, launcher,
+model, Windows setting or other branch was changed.
+
+The completed first run passes all 30 archived bitwise records and all 20 full
+ID arrays match the exact D reference. Adaptive averages 3.4222 tok/s, fixed-five
+2.9273; last two turns are 5.0462 and 3.3339 respectively. Accepted draft tokens
+per round rise from 1.0290 to 2.6176. Nevertheless, the invocation incorrectly
+passed startup settings only in the parent process environment, which this
+harness deliberately sanitizes. Consequently HOST_RUNTIME_BYTES=3 GiB,
+PREFILL_FREEZE=1 and the disabled-promotion settings were absent. The runtime
+budget nevertheless remained 3 GiB through its native default; the missing
+explicit setting did not explain the capacity difference. Independently, the
+machine offered about 16 GiB less RAM for initial target allocation than the
+earlier run, and the fill admitted 13041 keys instead of 14956. The result is
+retained as adverse diagnostic evidence,
+not used to reject fixed-five under the requested residency configuration or
+compared directly with the earlier 8.68 tok/s serial pass. Minimum sampled free
+RAM was 6.8040 GiB and maximum monitored spill 406.2031 MiB/token under the
+authorized uncapped policy. Verification and restore/replay scopes grew to
+200.6589 and 47.0504 ms/token for fixed-five; these nested scopes are not additive.
+
+The corrected adaptive/five/five/adaptive run completed at
+`F:/infernix-deepseek-run-logs/bench-20261030-185602/`. Every recorded startup
+setting from `bench-20261029-020337/command.json` is now passed with explicit
+`--env KEY=VALUE`, including the residency freeze and 3 GiB runtime budget.
+The upload candidate remains OFF for every pass, isolating the fixed-window
+comparison. All 30 archived gate records pass bitwise and all 20 complete ID
+arrays match the exact D reference. The initial fill admits 13579 keys from
+117810262176 bytes in 572.4771 seconds. Machine RAM availability is still lower
+than in the earlier 14956-key run; cross-day throughput is not a controlled
+comparison.
+
+| Variant | Mean tok/s | Last turns tok/s | Attention ms/token | CPU | GPU | Other | Accepted/round | Gate |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Adaptive | 3.8511 | 4.6335 | 44.2038 | 70.4415 | 10.2464 | 134.7729 | 1.5654 | PASS |
+| Fixed five | 3.7447 | 3.8173 | 61.6592 | 97.2873 | 15.0312 | 93.0647 | 2.6176 | PASS |
+
+Fixed-five does not establish a speed gain and remains an OFF-by-default
+diagnostic, not a promoted optimization. Draft cost falls from 38.2894 to
+27.1742 ms/token but verification rises from 131.3568 to 155.6675 and target
+restore/replay from 13.0892 to 40.0956; those scopes overlap. The warmed last
+pass is 4.6377 tok/s adaptive versus 3.8513 fixed. CPU experts at 97.2873
+ms/token are the next selected batch-reuse target; a fixed-window diagnosis
+alone cannot remove that cost. Minimum sampled free RAM is 5.7378 GiB and
+maximum monitored spill is 319.3008 MiB/token under the uncapped policy.
+Adaptive computes 2538 prefill tokens at 7.3592 tok/s across cold/cache-miss
+turns; fixed-five computes only eight cached-boundary tokens. Neither qualifies
+prefill on an 8192-token prompt, and their prefill rates are not comparable.
+
 
 
 

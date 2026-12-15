@@ -176,6 +176,7 @@ struct FusedExpertRound {
     std::size_t gate_up_rows, down_rows, gate_up_items, down_items;
     std::size_t prefetch_rows;
     float limit;
+    bool batch_reuse;
 };
 
 void fused_gate_up_item(const void* context, std::size_t item) noexcept {
@@ -184,7 +185,8 @@ void fused_gate_up_item(const void* context, std::size_t item) noexcept {
     const auto first  = item % round.gate_up_items * round.gate_up_rows;
     const auto last   = std::min(round.width, first + round.gate_up_rows);
     detail::fused_gate_up_rows_avx2(job.gate, job.up, job.input, round.tokens, first, last,
-                                    round.limit, job.activation, round.width, round.prefetch_rows);
+                                    round.limit, job.activation, round.width, round.prefetch_rows,
+                                    round.batch_reuse);
 }
 
 void fused_down_item(const void* context, std::size_t item) noexcept {
@@ -193,7 +195,8 @@ void fused_down_item(const void* context, std::size_t item) noexcept {
     const auto first  = item % round.down_items * round.down_rows;
     const auto last   = std::min(round.columns, first + round.down_rows);
     detail::fused_projection_rows_avx2(job.down, job.activation, round.tokens, first, last,
-                                       job.output, round.columns, 0, round.prefetch_rows);
+                                       job.output, round.columns, 0, round.prefetch_rows,
+                                       round.batch_reuse);
 }
 
 detail::FusedMatrixView fused_view(const Weight& weight) {
@@ -203,7 +206,7 @@ detail::FusedMatrixView fused_view(const Weight& weight) {
 }
 
 void fused_experts(std::span<const CanonicalExpertJob> jobs, ExpertShape shape,
-                   std::size_t tokens_t, float swiglu_limit, unsigned workers) {
+                   std::size_t tokens_t, float swiglu_limit, unsigned workers, bool batch_reuse) {
     if (!canonical_fused_avx2_available()) {
         throw std::runtime_error(
             "fused canonical expert requires AVX2, FMA, BMI2 and OS YMM state");
@@ -241,7 +244,8 @@ void fused_experts(std::span<const CanonicalExpertJob> jobs, ExpertShape shape,
                                  shape.width / gate_up_rows + (shape.width % gate_up_rows != 0),
                                  shape.columns / down_rows + (shape.columns % down_rows != 0),
                                  options.prefetch_rows,
-                                 swiglu_limit};
+                                 swiglu_limit,
+                                 batch_reuse};
     const std::array phases{
         detail::TeamPhase{round.gate_up_items * jobs.size(), fused_gate_up_item, &round},
         detail::TeamPhase{round.down_items * jobs.size(), fused_down_item, &round}};
@@ -251,6 +255,11 @@ void fused_experts(std::span<const CanonicalExpertJob> jobs, ExpertShape shape,
 }
 
 std::atomic<int>& default_kernel_state() {
+    static std::atomic<int> state{-1};
+    return state;
+}
+
+std::atomic<int>& default_batch_reuse_state() {
     static std::atomic<int> state{-1};
     return state;
 }
@@ -273,6 +282,23 @@ CanonicalCpuKernel canonical_cpu_default_kernel() {
 void set_canonical_cpu_default_kernel(CanonicalCpuKernel kernel) {
     default_kernel_state().store(kernel == CanonicalCpuKernel::fused ? 1 : 0,
                                  std::memory_order_release);
+}
+
+bool canonical_cpu_default_batch_reuse() {
+    auto& state = default_batch_reuse_state();
+    auto value  = state.load(std::memory_order_acquire);
+    if (value < 0) {
+        value = detail::environment_flag("INFERNIX_DEEPSEEK_CPU_BATCH_REUSE", false) ? 1 : 0;
+        int expected = -1;
+        if (!state.compare_exchange_strong(expected, value, std::memory_order_acq_rel)) {
+            value = expected;
+        }
+    }
+    return value != 0;
+}
+
+void set_canonical_cpu_default_batch_reuse(bool enabled) {
+    default_batch_reuse_state().store(enabled ? 1 : 0, std::memory_order_release);
 }
 
 void canonical_experts_avx2(std::span<const CanonicalExpertJob> jobs, std::size_t tokens_t,
@@ -313,7 +339,7 @@ void canonical_experts_avx2(std::span<const CanonicalExpertJob> jobs, std::size_
         throw std::runtime_error("canonical expert requires AVX2 and OS YMM state support");
     }
     if (options.kernel == CanonicalCpuKernel::fused) {
-        fused_experts(jobs, shape, tokens_t, swiglu_limit, options.workers);
+        fused_experts(jobs, shape, tokens_t, swiglu_limit, options.workers, options.batch_reuse);
         return;
     }
     for (const auto& job : jobs) {
@@ -328,7 +354,8 @@ void canonical_expert_avx2(const Weight& gate, const Weight& up, const Weight& d
                            bool fast_blocks) {
     const CanonicalExpertJob job{gate, up, down, input_tk, output_tn};
     canonical_experts_avx2({&job, 1}, tokens_t, swiglu_limit,
-                           {workers, fast_blocks, canonical_cpu_default_kernel()});
+                           {workers, fast_blocks, canonical_cpu_default_kernel(),
+                            canonical_cpu_default_batch_reuse()});
 }
 
 } // namespace infernix::models::deepseek_v41::cpu

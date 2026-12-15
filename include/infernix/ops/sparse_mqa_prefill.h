@@ -21,13 +21,17 @@ namespace infernix::ops {
  * Entries in each visited prefix must be -1 or [0,C); callers express compressed
  * row visibility via these lists, even if compressed contains future rows.
  * Counts must match the corresponding decode call's list extent for bitwise
- * FP32 equivalence: trimming -1 slots changes the eight-way partition boundaries.
+ * partitioned equivalence: trimming -1 slots changes the eight-way boundaries.
  *
  * Mathematics, sink mass, BF16_RNE output and finite-input/FP32 range restrictions
  * are those of sparse_mqa. For identical logical rows and list lengths, preserves
- * its FP64 baseline and partitioned FP32 arithmetic per column. This does not
- * equate FP32 with FP64. Independent FP64-oracle pointwise criterion after BF16
- * storage: 2e-6+abs(ideal)/256. D=1..512; H,T,R positive; 1<=W<=R; begin>=0 and
+ * its FP64 baseline and partitioned FP32 arithmetic per column. Explicit
+ * fp64_partitioned=true opts into the decode candidate's eight-way FP64
+ * partitioned arithmetic, bit-identical per column for the same logical rows
+ * and list lengths, rather than the serial FP64 baseline. It requires precision
+ * fp64; false retains existing dispatch. No profile is automatically promoted.
+ * This does not equate the profiles. Independent FP64-oracle pointwise criterion
+ * after BF16 storage: 2e-6+abs(ideal)/256. D=1..512; H,T,R positive; 1<=W<=R; begin>=0 and
  * begin+T-1<=INT32_MAX. C,K positive when supplied. One sequence only.
  * Features contiguous; ring/compressed rows contiguous; chunk rows, selected
  * columns and query/out token slabs may be pitched, with nonoverlapping strides.
@@ -41,6 +45,7 @@ void sparse_mqa_prefill(const Tensor& query, const Tensor& old_window, const Ten
                         std::int32_t begin, const Tensor& sinks, std::int32_t window_size,
                         const Tensor* compressed, const Tensor* selected,
                         const Tensor* selected_counts, float scale, Tensor& out,
-                        cudaStream_t stream, SparseMqaPrecision precision = SparseMqaPrecision::fp64);
+                        cudaStream_t stream, SparseMqaPrecision precision = SparseMqaPrecision::fp64,
+                        bool fp64_partitioned = false);
 
 }

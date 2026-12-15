@@ -42,6 +42,7 @@ template <typename TargetState, typename DraftState, typename PolicyState>
 struct DsparkDecodeCallbacks {
     bool supports_batch_verification = false;
     bool supports_policy = false;
+    bool fixed_draft_window = false;
     std::span<const float> initial_logits;
     std::function<TargetState()> snapshot_target;
     std::function<void(const TargetState&, std::size_t)> restore_target;
@@ -150,7 +151,9 @@ public:
         }
         const auto available = (std::min)(limits.output_remaining,
                                           limits.context_capacity - limits.position);
-        const auto requested = choose_draft_length(available);
+        const auto requested = callbacks.fixed_draft_window
+                                   ? (std::min)(available, maximum_draft_)
+                                   : choose_draft_length(available);
         std::optional<TargetState> target;
         std::optional<DraftState> draft_state;
         std::optional<PolicyState> policy;

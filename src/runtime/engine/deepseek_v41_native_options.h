@@ -21,6 +21,8 @@ using DeepSeekEnvironment = std::function<std::optional<std::string>(std::string
 struct DeepSeekDSparkOptions {
     bool enabled = false;
     bool active = true;
+    bool fixed_draft_window = false;
+    bool expert_upload_pipeline = false;
     std::filesystem::path path;
 };
 
@@ -29,11 +31,19 @@ inline DeepSeekDSparkOptions deepseek_v41_dspark_options(
     const auto enabled = environment("INFERNIX_DEEPSEEK_DSPARK");
     const auto path = environment("INFERNIX_DEEPSEEK_DSPARK_PATH");
     const auto active = environment("INFERNIX_DEEPSEEK_DSPARK_ACTIVE");
+    const auto fixed = environment("INFERNIX_DEEPSEEK_DSPARK_FIXED_WINDOW");
+    const auto upload = environment("INFERNIX_DEEPSEEK_DSPARK_UPLOAD_PIPELINE");
     if (enabled && *enabled != "0" && *enabled != "1") {
         throw std::invalid_argument("INFERNIX_DEEPSEEK_DSPARK must be 0 or 1");
     }
     if (active && *active != "0" && *active != "1") {
         throw std::invalid_argument("INFERNIX_DEEPSEEK_DSPARK_ACTIVE must be 0 or 1");
+    }
+    if (fixed && *fixed != "0" && *fixed != "1") {
+        throw std::invalid_argument("INFERNIX_DEEPSEEK_DSPARK_FIXED_WINDOW must be 0 or 1");
+    }
+    if (upload && *upload != "0" && *upload != "1") {
+        throw std::invalid_argument("INFERNIX_DEEPSEEK_DSPARK_UPLOAD_PIPELINE must be 0 or 1");
     }
     DeepSeekDSparkOptions result;
     if (engine && engine->speculative.backend == SpeculativeBackend::DSpark) {
@@ -48,12 +58,20 @@ inline DeepSeekDSparkOptions deepseek_v41_dspark_options(
     }
     result.enabled = result.enabled || (enabled && *enabled == "1");
     result.active = !active || *active == "1";
+    result.fixed_draft_window = fixed && *fixed == "1";
+    result.expert_upload_pipeline = upload ? *upload == "1" : result.enabled;
     if (path) { result.path = *path; }
     if (result.enabled && result.path.empty()) {
         throw std::invalid_argument("DeepSeek DSpark requires a drafter path");
     }
     if (active && *active == "1" && !result.enabled) {
         throw std::invalid_argument("DeepSeek DSpark activation requires a loaded drafter");
+    }
+    if (result.fixed_draft_window && !result.enabled) {
+        throw std::invalid_argument("DeepSeek DSpark fixed window requires a loaded drafter");
+    }
+    if (result.expert_upload_pipeline && !result.enabled) {
+        throw std::invalid_argument("DeepSeek DSpark upload pipeline requires a loaded drafter");
     }
     if (result.enabled && engine && engine->purpose != EnginePurpose::Generation) {
         throw std::invalid_argument("DeepSeek DSpark is a generation backend, not causal scoring");
@@ -250,6 +268,25 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
                 "INFERNIX_DEEPSEEK_DSPARK_VERIFY_CPU_EXPERTS must be 0 or 1");
         }
         toggles.verify_cpu_experts = !verify_cpu_experts || *verify_cpu_experts == "1";
+        const auto batch_reuse = environment("INFERNIX_DEEPSEEK_CPU_BATCH_REUSE");
+        if (batch_reuse && *batch_reuse != "0" && *batch_reuse != "1") {
+            throw std::invalid_argument("INFERNIX_DEEPSEEK_CPU_BATCH_REUSE must be 0 or 1");
+        }
+        toggles.cpu_batch_reuse = batch_reuse && *batch_reuse == "1";
+        const auto attention_batch = environment("INFERNIX_DEEPSEEK_ATTENTION_BATCH_FP64");
+        if (attention_batch && *attention_batch != "0" && *attention_batch != "1") {
+            throw std::invalid_argument("INFERNIX_DEEPSEEK_ATTENTION_BATCH_FP64 must be 0 or 1");
+        }
+        toggles.attention_batch_fp64 = attention_batch && *attention_batch == "1";
+        for (std::size_t segment = 0; segment < engine.devices.size(); ++segment) {
+            if (environment("INFERNIX_DEEPSEEK_ATTENTION_BATCH_FP64_" + std::to_string(segment))) {
+                throw std::invalid_argument(
+                    "INFERNIX_DEEPSEEK_ATTENTION_BATCH_FP64 is global; segment overrides are invalid");
+            }
+        }
+        toggles.validate_attention_batch_fp64(options.attention_prefill_batch,
+                                              options.attention_fp64_partitioned,
+                                              options.attention_fp32);
     }
     if (const auto device = environment("INFERNIX_DEEPSEEK_PREFILL_MOE_DEVICE")) {
         int ordinal = -1;
@@ -321,20 +358,21 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
     if (!key.starts_with(prefix)) { return false; }
     key.remove_prefix(prefix.size());
     // CPU_FUSED (WP1) is process-wide; update_runtime_options sets the CPU library default.
-    static constexpr std::array<std::string_view, 11> global{
+    static constexpr std::array<std::string_view, 13> global{
         "PROFILE",          "PROFILE_COUNTERS",          "FAST_EXPERTS",       "FAST_DENSE",
         "REUSE_PROMOTIONS", "BATCH_BORROWED_DECODE",     "CHECK_LAYER_FINITE", "CPU_FUSED",
-        "GEMV_V2",          "ATTENTION_FP64_PARTITIONED", "DSPARK_ACTIVE"};
+        "GEMV_V2",          "ATTENTION_FP64_PARTITIONED", "DSPARK_ACTIVE", "DSPARK_FIXED_WINDOW",
+        "DSPARK_UPLOAD_PIPELINE"};
     static constexpr std::array<std::string_view, 10> per_segment{
         "CPU_MISS",   "CPU_WORKERS", "CPU_FAST_BLOCKS",          "CPU_GFLOPS",           "GPU_GFLOPS",
         "CPU_LOAD",   "CPU_MARGIN",  "CPU_CALIBRATION_INTERVAL", "PCIE_BYTES_PER_SECOND",
         "CPU_BYTES_PER_SECOND"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 9> schedule{
+    static constexpr std::array<std::string_view, 11> schedule{
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
         "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
-        "DSPARK_VERIFY_CPU_EXPERTS"};
+        "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64"};
     if (std::find(schedule.begin(), schedule.end(), key) != schedule.end()) { return true; }
     for (const auto name : per_segment) {
         if (key == name) { return true; }

@@ -10,6 +10,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace infernix::ops {
 namespace {
@@ -210,13 +211,108 @@ __global__ void attention_partitioned_fp32_kernel(Attention args) {
     }
 }
 
+template <int Warps, typename Accumulation>
+__global__ void attention_partitioned_fp64_kernel(Attention args) {
+    static_assert(std::is_same_v<Accumulation, double>);
+    const int lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32;
+    __shared__ Accumulation partial[Warps][512];
+    __shared__ Accumulation maxima[Warps], denominators[Warps], weights[Warps];
+    __shared__ Accumulation denominator;
+    for (auto job = std::int64_t(blockIdx.x); job < args.jobs; job += gridDim.x) {
+        const auto token = job / args.heads, head = job % args.heads;
+        const auto position = std::int64_t(args.begin) + token;
+        const auto first = max(std::int64_t(0), position - args.window_size + 1);
+        const auto window_count = position - first + 1;
+        const int selected_count = args.selected_counts == nullptr
+                                       ? args.selected_count : args.selected_counts[token];
+        const auto count = window_count + selected_count;
+        Accumulation query[16]{}, accumulator[16]{};
+        for (int part = 0; part < 16; ++part) {
+            const int feature = lane + part * 32;
+            if (feature < args.width) {
+                query[part] = __bfloat162float(
+                    args.query[token * args.query_pitch + head * args.width + feature]);
+            }
+        }
+        Accumulation maximum = warp == 0 ? double(args.sinks[head]) : -CUDART_INF;
+        Accumulation mass = warp == 0 ? 1.0F : 0.0F;
+        const auto begin = count * warp / Warps, end = count * (warp + 1) / Warps;
+        for (auto index = begin; index < end; ++index) {
+            const __nv_bfloat16* key;
+            if (index < window_count) {
+                key = window_row(args, first + index);
+            } else {
+                const int row = args.selected[token * args.selected_pitch + index - window_count];
+                if (row < 0) { continue; }
+                key = args.compressed + std::int64_t(row) * args.width;
+            }
+            Accumulation values[16]{}, dot = 0;
+            for (int part = 0; part < 16; ++part) {
+                const int feature = lane + part * 32;
+                if (feature < args.width) {
+                    values[part] = __bfloat162float(key[feature]);
+                    dot += query[part] * values[part];
+                }
+            }
+            const Accumulation score = __shfl_sync(0xffffffffu, warp_sum(dot), 0) * args.scale;
+            Accumulation next_maximum, old_mass, new_mass;
+            next_maximum = lane == 0 ? fmax(maximum, score) : 0;
+            old_mass = lane == 0 ? exp(maximum - next_maximum) : 0;
+            new_mass = lane == 0 ? exp(score - next_maximum) : 0;
+            next_maximum = __shfl_sync(0xffffffffu, next_maximum, 0);
+            old_mass = __shfl_sync(0xffffffffu, old_mass, 0);
+            new_mass = __shfl_sync(0xffffffffu, new_mass, 0);
+            mass = mass * old_mass + new_mass;
+            maximum = next_maximum;
+            for (int part = 0; part < 16; ++part) {
+                accumulator[part] = accumulator[part] * old_mass + new_mass * values[part];
+            }
+        }
+        if (lane == 0) {
+            maxima[warp] = maximum;
+            denominators[warp] = mass;
+        }
+        for (int part = 0; part < 16; ++part) {
+            const int feature = lane + part * 32;
+            if (feature < args.width) { partial[warp][feature] = accumulator[part]; }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            Accumulation maximum_all = maxima[0];
+            for (int part = 1; part < Warps; ++part) {
+                maximum_all = fmax(maximum_all, maxima[part]);
+            }
+            Accumulation mass_all = 0;
+            for (int part = 0; part < Warps; ++part) {
+                weights[part] = exp(maxima[part] - maximum_all);
+                mass_all += denominators[part] * weights[part];
+            }
+            denominator = mass_all;
+        }
+        __syncthreads();
+        for (int feature = threadIdx.x; feature < args.width; feature += blockDim.x) {
+            Accumulation numerator = 0;
+            for (int part = 0; part < Warps; ++part) {
+                numerator += partial[part][feature] * weights[part];
+            }
+            args.out[token * args.output_pitch + head * args.width + feature] =
+                __float2bfloat16_rn(float(numerator / denominator));
+        }
+        __syncthreads();
+    }
+}
+
 }
 
 void sparse_mqa_prefill(const Tensor& query, const Tensor& old_window, const Tensor& chunk_kv,
                         std::int32_t begin, const Tensor& sinks, std::int32_t window_size,
                         const Tensor* compressed, const Tensor* selected,
                         const Tensor* selected_counts, float scale, Tensor& out,
-                        cudaStream_t stream, SparseMqaPrecision precision) {
+                        cudaStream_t stream, SparseMqaPrecision precision, bool fp64_partitioned) {
+    if (fp64_partitioned && precision != SparseMqaPrecision::fp64) {
+        throw std::invalid_argument("sparse MQA prefill: partitioned FP64 requires FP64 precision");
+    }
     const int width = query.ne[0], heads = query.ne[1], tokens = query.ne[2];
     if (width < 1 || width > 512 || heads <= 0 || tokens <= 0 || window_size <= 0 ||
         window_size > old_window.ne[1] || begin < 0 ||
@@ -262,6 +358,9 @@ void sparse_mqa_prefill(const Tensor& query, const Tensor& old_window, const Ten
     if (precision == SparseMqaPrecision::fp32) {
         const auto blocks = static_cast<int>(std::min<std::int64_t>(jobs, 65535));
         attention_partitioned_fp32_kernel<8><<<blocks, 256, 0, stream>>>(args);
+    } else if (fp64_partitioned) {
+        const auto blocks = static_cast<int>(std::min<std::int64_t>(jobs, 65535));
+        attention_partitioned_fp64_kernel<8, double><<<blocks, 256, 0, stream>>>(args);
     } else {
         const auto blocks = static_cast<int>(std::min<std::int64_t>((jobs + 3) / 4, 65535));
         attention_fp64_kernel<<<blocks, 128, 0, stream>>>(args);

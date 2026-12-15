@@ -1,6 +1,7 @@
 #include "core/decode_graph.h"
 #include "infernix/ops/sparse_mqa_prefill.h"
 #include "ops/op_tester.h"
+#include "ops/sparse_mqa/candidate.h"
 
 #include <array>
 #include <limits>
@@ -12,6 +13,18 @@ using namespace infernix::test;
 namespace {
 
 double worst_ratio = 0;
+
+struct ArithmeticProfile {
+    ops::SparseMqaPrecision precision;
+    bool fp64_partitioned;
+    const char* name;
+};
+
+constexpr ArithmeticProfile arithmetic_profiles[] = {
+    {ops::SparseMqaPrecision::fp64, false, "fp64"},
+    {ops::SparseMqaPrecision::fp32, false, "fp32"},
+    {ops::SparseMqaPrecision::fp64, true, "fp64-partitioned"},
+};
 
 void require(bool condition, const char* message) {
     if (!condition) { throw std::runtime_error(message); }
@@ -80,6 +93,7 @@ struct Metadata {
     int begin = 6, window = 7;
     float scale = 0.25F;
     bool bank_present = true, list_present = true, counts_present = true;
+    bool fp64_partitioned = false;
     ops::SparseMqaPrecision precision = ops::SparseMqaPrecision::fp64;
 
     void launch() {
@@ -87,15 +101,18 @@ struct Metadata {
                                bank_present ? &compressed : nullptr,
                                list_present ? &selected : nullptr,
                                counts_present ? &counts : nullptr, scale, output, nullptr,
-                               precision);
+                               precision, fp64_partitioned);
     }
 };
 
 void host_validation() {
     const auto invalid = [](auto mutation) {
-        Metadata value;
-        mutation(value);
-        rejects([&] { value.launch(); });
+        for (const bool fp64_partitioned : {false, true}) {
+            Metadata value;
+            value.fp64_partitioned = fp64_partitioned;
+            mutation(value);
+            rejects([&] { value.launch(); });
+        }
     };
     invalid([](Metadata& value) { value.begin = -1; });
     invalid([](Metadata& value) { value.begin = std::numeric_limits<std::int32_t>::max() - 3; });
@@ -146,9 +163,15 @@ void host_validation() {
     invalid([](Metadata& value) { value.counts.ne[0] -= 1; });
     invalid([](Metadata& value) { value.counts.dtype = DType::FP32; });
     invalid([](Metadata& value) { value.counts.data = nullptr; });
+    invalid([](Metadata& value) { value.counts.ne[1] = 2; });
+    invalid([](Metadata& value) { value.counts.nb[0] = 8; });
     invalid([](Metadata& value) { value.scale = std::numeric_limits<float>::infinity(); });
     invalid([](Metadata& value) { value.scale = std::numeric_limits<float>::quiet_NaN(); });
     invalid([](Metadata& value) { value.precision = static_cast<ops::SparseMqaPrecision>(-1); });
+    Metadata conflicting;
+    conflicting.precision = ops::SparseMqaPrecision::fp32;
+    conflicting.fp64_partitioned = true;
+    rejects([&] { conflicting.launch(); });
 }
 
 void cpu_geometry() {
@@ -159,6 +182,11 @@ void cpu_geometry() {
     geometry(128, 128, 127, 257);
     geometry(256, 128, 513, 31);
     geometry(7, 7, std::numeric_limits<std::int32_t>::max() - 18, 19);
+    for (int tokens = 1; tokens <= 6; ++tokens) {
+        geometry(128, 128, 0, tokens);
+        geometry(128, 128, 127, tokens);
+        geometry(256, 128, 255, tokens);
+    }
     require((5 + 0) / 8 != (5 + 13) / 8,
             "logical selected length must affect the partition boundaries");
     host_validation();
@@ -318,7 +346,8 @@ void attention(const Case& config) {
     Tensor lengths(device_counts.p, DType::I32, {tokens});
     Tensor sink_values(device_sinks.p, DType::FP32, {heads});
     const auto chunk_bits = bits(chunk);
-    for (const auto precision : {ops::SparseMqaPrecision::fp64, ops::SparseMqaPrecision::fp32}) {
+    for (const auto& profile : arithmetic_profiles) {
+        const auto precision = profile.precision;
         if (config.extreme && precision == ops::SparseMqaPrecision::fp32) { continue; }
         const auto elements = std::size_t(output_pitch) * tokens;
         GuardedDeviceBuffer device_out(elements * 2), device_reference(elements * 2);
@@ -330,7 +359,7 @@ void attention(const Case& config) {
                                    config.window, config.slots ? &bank : nullptr,
                                    config.slots ? &list : nullptr,
                                    config.counts ? &lengths : nullptr, scale, output, stream,
-                                   precision);
+                                   precision, profile.fp64_partitioned);
         };
         launch(nullptr);
         cuda_synchronize();
@@ -372,9 +401,17 @@ void attention(const Case& config) {
             Tensor reference(static_cast<std::uint16_t*>(device_reference.data()) +
                                  std::size_t(token) * output_pitch,
                              DType::BF16, {width, heads, 1});
-            ops::sparse_mqa(column, decode_ring, position, sequence, sink_values, config.window,
-                            counts[token] ? &bank : nullptr, counts[token] ? &decode_list : nullptr,
-                            scale, reference, nullptr, precision);
+            if (profile.fp64_partitioned) {
+                ops::detail::sparse_mqa_candidate(
+                    false, column, decode_ring, position, sequence, sink_values, config.window,
+                    counts[token] ? &bank : nullptr, counts[token] ? &decode_list : nullptr,
+                    scale, reference, nullptr, false, false, false, true);
+            } else {
+                ops::sparse_mqa(column, decode_ring, position, sequence, sink_values, config.window,
+                                counts[token] ? &bank : nullptr,
+                                counts[token] ? &decode_list : nullptr,
+                                scale, reference, nullptr, precision);
+            }
             Tensor single_rows(static_cast<std::uint16_t*>(device_chunk.p) +
                                    std::size_t(token) * chunk_pitch, DType::BF16, {width, 1});
             Tensor single_list(static_cast<std::int32_t*>(device_selected.p) +
@@ -390,11 +427,12 @@ void attention(const Case& config) {
                                    config.window, config.slots ? &bank : nullptr,
                                    config.slots ? &single_list : nullptr,
                                    config.counts ? &single_count : nullptr,
-                                   scale, single_output, nullptr, precision);
+                                   scale, single_output, nullptr, precision,
+                                   profile.fp64_partitioned);
         }
         cuda_synchronize();
         require(actual == from_device<std::uint16_t>(device_reference.data(), elements),
-                "prefill differs bitwise from public per-column decode of the same profile");
+                "prefill differs in raw BF16 bits from per-column decode of the same profile");
         require(actual == from_device<std::uint16_t>(device_single.data(), elements),
                 "prefill batch differs bitwise from one-column prefill calls");
         if (tokens > 1) {
@@ -410,6 +448,26 @@ void attention(const Case& config) {
                                future_changed.begin()), "future KV row changed an earlier column");
             device_chunk.copy_from_host(chunk_bits.data(), chunk_bits.size() * 2);
         }
+        if (profile.fp64_partitioned && tokens > 1 && tokens <= 6) {
+            for (int last_visible = 0; last_visible < tokens - 1; ++last_visible) {
+                auto poisoned = chunk_bits;
+                for (int future = last_visible + 1; future < tokens; ++future) {
+                    for (int feature = 0; feature < width; ++feature) {
+                        poisoned[std::size_t(future) * chunk_pitch + feature] =
+                            feature % 2 == 0 ? 0x7f7f : 0xff7f;
+                    }
+                }
+                device_chunk.copy_from_host(poisoned.data(), poisoned.size() * 2);
+                launch(nullptr);
+                cuda_synchronize();
+                const auto poisoned_actual = from_device<std::uint16_t>(device_out.data(), elements);
+                require(std::equal(actual.begin(),
+                                   actual.begin() + std::size_t(last_visible + 1) * output_pitch,
+                                   poisoned_actual.begin()),
+                        "poisoned future KV suffix changed an earlier column's raw BF16 bits");
+            }
+            device_chunk.copy_from_host(chunk_bits.data(), chunk_bits.size() * 2);
+        }
         graph_replay(launch);
         require(actual == from_device<std::uint16_t>(device_out.data(), elements),
                 "prefill graph replay differs bitwise");
@@ -419,7 +477,7 @@ void attention(const Case& config) {
                 "prefill or control changed allocation guards");
         std::printf("Prefill D=%d H=%d T=%d R=%d W=%d begin=%d K=%d counts=%d %s: PASS\n",
                     width, heads, tokens, config.ring, config.window, config.begin, config.slots,
-                    int(config.counts), precision == ops::SparseMqaPrecision::fp64 ? "fp64" : "fp32");
+                    int(config.counts), profile.name);
     }
     require(from_device<std::uint16_t>(device_query, query.size()) == bits(query) &&
                 from_device<std::uint16_t>(device_window, window.size()) == bits(window) &&
@@ -443,11 +501,11 @@ void grid_stride() {
     Tensor chunk(device_rows.p, DType::BF16, {1, tokens});
     Tensor ring(device_ring.p, DType::BF16, {1, 1, 1});
     Tensor sink(device_sinks.p, DType::FP32, {heads});
-    for (const auto precision : {ops::SparseMqaPrecision::fp64, ops::SparseMqaPrecision::fp32}) {
+    for (const auto& profile : arithmetic_profiles) {
         GuardedDeviceBuffer device_output(std::size_t(tokens) * heads * 2);
         Tensor output(device_output.data(), DType::BF16, {1, heads, tokens});
         ops::sparse_mqa_prefill(input, ring, chunk, 0, sink, 1, nullptr, nullptr, nullptr,
-                               1.0F, output, nullptr, precision);
+                               1.0F, output, nullptr, profile.precision, profile.fp64_partitioned);
         cuda_synchronize();
         const auto actual = from_device<std::uint16_t>(device_output.data(), query.size());
         for (int token = 0; token < tokens; ++token) {
@@ -493,6 +551,12 @@ int main(int argc, char** argv) {
             {33, 3, 9, 7, 7, 6, 13, true, 0, true},
         };
         for (const auto& config : cases) { attention(config); }
+        for (int tokens = 1; tokens <= 6; ++tokens) {
+            attention({tokens, 3, tokens, 7, 7, 6, 13, true});
+            attention({512, 64, tokens, 128, 128, 0, 512, true, 0, false, 2});
+            attention({512, 64, tokens, 128, 128, 127, 512, true, 0, false, 2});
+            attention({512, 64, tokens, 256, 128, 255, 512, false});
+        }
         grid_stride();
         std::printf("Sparse MQA prefill qualification: PASS; worst FP64-oracle ratio=%.9g\n",
                     worst_ratio);

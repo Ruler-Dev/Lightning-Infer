@@ -411,6 +411,7 @@ void grouped_canonical_cases() {
         }
         if (!cpu::canonical_projection_avx2_available()) { continue; }
         const auto original_kernel = cpu::canonical_cpu_default_kernel();
+        const auto original_reuse = cpu::canonical_cpu_default_batch_reuse();
         for (const auto mode : {cpu::CanonicalCpuKernel::tile, cpu::CanonicalCpuKernel::fused}) {
             if (mode == cpu::CanonicalCpuKernel::fused && !cpu::canonical_fused_avx2_available()) {
                 continue;
@@ -423,9 +424,15 @@ void grouped_canonical_cases() {
                         std::fill(job.output_tn.begin(), job.output_tn.end(),
                                   std::numeric_limits<float>::quiet_NaN());
                     }
-                    cpu::canonical_experts_avx2(jobs, tokens, 10.0F, {workers, false, mode});
+                    const bool batch_reuse = repeat != 0;
+                    cpu::canonical_experts_avx2(jobs, tokens, 10.0F,
+                                               {workers, false, mode, batch_reuse});
                     require(cpu::canonical_cpu_default_kernel() == original_kernel,
                             "grouped canonical experts changed the default CPU kernel");
+                    require(cpu::canonical_cpu_default_batch_reuse() == original_reuse,
+                            "grouped canonical experts changed the default batch mode");
+                    std::printf("grouped_cpu_batch_reuse mode=%s tokens=%d workers=%u reuse=%d\n",
+                                route, tokens, workers, batch_reuse ? 1 : 0);
                     for (std::size_t job = 0; job < jobs.size(); ++job) {
                         exact_canonical(storage[job], expected[job], tokens, workers, job, route);
                         for (std::size_t projection = 0; projection < 3; ++projection) {

@@ -220,6 +220,7 @@ private:
     const std::uint32_t capacity_;
     const std::uint32_t vocab_size_;
     bool dspark_active_ = false;
+    bool dspark_fixed_draft_window_ = false;
     std::uint32_t dspark_draft_tokens_ = 5;
     std::unique_ptr<models::deepseek_v41::DSparkModel> dspark_model_;
     std::unique_ptr<models::deepseek_v41::DSparkProgram> dspark_;

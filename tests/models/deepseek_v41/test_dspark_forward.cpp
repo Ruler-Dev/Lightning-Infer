@@ -1367,13 +1367,31 @@ void head_probe(const Fixture& fixture, const Model& trunk, DeviceContext& devic
                 "max_abs_error=%.9g not_a_target_forward_claim=1\n", largest);
 }
 
-void run(const Fixture& fixture, const Model& trunk, DeviceContext& device, bool resident) {
+void run(const Fixture& fixture, const Model& trunk, DeviceContext& device, bool resident,
+         bool upload_pipeline = false) {
     DSparkLoadOptions load;
     load.device = &device;
     load.resident_dense = resident;
     load.max_device_bytes = 4ULL << 20;
     DSparkModel model(fixture.draft_path, load);
-    DSparkProgram program(model, trunk, device, 4096, {4ULL << 20, 1ULL << 20});
+    DSparkProgram program(model, trunk, device, 4096,
+                         {4ULL << 20, 1ULL << 20, upload_pipeline});
+    require(program.expert_upload_pipeline_available() == upload_pipeline,
+            "expert upload preparation differs from the requested allocation plan");
+    const auto reserved_bytes = program.device_bytes();
+    require(program.expert_upload_pipeline_host_bytes() ==
+                program.expert_upload_pipeline_device_bytes() &&
+                (program.expert_upload_pipeline_host_bytes() != 0) == upload_pipeline,
+            "expert upload slots have inconsistent host/device accounting");
+    require(reserved_bytes >= (5ULL << 20) + program.expert_upload_pipeline_device_bytes(),
+            "expert upload device slots are missing from program accounting");
+    if (!upload_pipeline) {
+        bool rejected = false;
+        try { program.set_expert_upload_pipeline(true); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected, "unreserved expert upload pipeline was enabled");
+        program.set_expert_upload_pipeline(false);
+    }
     Oracle oracle{fixture};
     std::printf("dspark_forward placement=%s immutable_device_bytes=%llu program_device_bytes=%llu\n",
         resident ? "resident_dense_host_experts" : "all_host_staged",
@@ -1410,6 +1428,22 @@ void run(const Fixture& fixture, const Model& trunk, DeviceContext& device, bool
     oracle.seed(0, initial_means, 3);
     const auto saved = program.save_state();
     for (int maximum = 1; maximum <= block_tokens; ++maximum) {
+        if (upload_pipeline) {
+            program.set_expert_upload_pipeline(false);
+            const auto ordinary = program.draft(11, maximum);
+            program.set_expert_upload_pipeline(true);
+            const auto pipelined = program.draft(11, maximum);
+            require(program.device_bytes() == reserved_bytes &&
+                        program.expert_upload_pipeline_enabled(),
+                    "expert upload runtime switch changed its reserved allocation");
+            require(ordinary.block_position == pipelined.block_position &&
+                        ordinary.tokens == pipelined.tokens &&
+                        ordinary.confidence.size() == pipelined.confidence.size() &&
+                        std::memcmp(ordinary.confidence.data(), pipelined.confidence.data(),
+                                    ordinary.confidence.size() * sizeof(float)) == 0,
+                    "expert upload pipeline changed draft tokens or confidence bits");
+            std::printf("dspark_forward upload_pipeline_bitwise=PASS drafts=%d\n", maximum);
+        }
         compare(program.draft(11, maximum), oracle.draft(11, maximum), "short-window-width");
         require(program.position() == 3, "draft changed committed position");
     }
@@ -1495,6 +1529,7 @@ int main() {
                     "coverage_gap=no_intermediate_hidden_or_logit_export_no_target_Program_forward\n");
         run(fixture, trunk, device, false);
         run(fixture, trunk, device, true);
+        run(fixture, trunk, device, true, true);
         std::printf("PASS dspark_forward: bounded actual CUDA fixture, not production-checkpoint parity\n");
         return 0;
     } catch (const std::exception& error) {

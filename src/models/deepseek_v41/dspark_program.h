@@ -35,6 +35,7 @@ struct DSparkDraft {
 struct DSparkProgramOptions {
     std::uint64_t workspace_bytes = 32ULL << 20;
     std::uint64_t staging_bytes   = 96ULL << 20;
+    bool expert_upload_pipeline = false;
 };
 
 class DSparkProgramState {
@@ -73,6 +74,11 @@ public:
     DSparkProgramState save_state() const;
     void restore_state(const DSparkProgramState& state);
     void reset();
+    void set_expert_upload_pipeline(bool enabled);
+    bool expert_upload_pipeline_available() const noexcept;
+    bool expert_upload_pipeline_enabled() const noexcept;
+    std::uint64_t expert_upload_pipeline_host_bytes() const noexcept;
+    std::uint64_t expert_upload_pipeline_device_bytes() const noexcept;
     std::uint32_t position() const noexcept;
     std::uint32_t earliest_valid_position() const noexcept;
     std::uint64_t device_bytes() const noexcept;

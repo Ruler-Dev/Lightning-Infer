@@ -355,6 +355,111 @@ void dspark_verify_cpu_expert_options() {
     require(!runtime::deepseek_v41_runtime_switchable(
                 "INFERNIX_DEEPSEEK_DSPARK_VERIFY_CPU_EXPERTS_0"),
             "verification CPU experts is a global runtime switch");
+    constexpr auto reuse_key = "INFERNIX_DEEPSEEK_CPU_BATCH_REUSE";
+    require(!parse().toggles.cpu_batch_reuse, "CPU batch reuse defaults off");
+    for (const auto value : {"1", "0", "1", "0"}) {
+        environment[reuse_key] = value;
+        require(parse().toggles.cpu_batch_reuse == (std::string_view(value) == "1") &&
+                    parse().toggles.verify_cpu_experts,
+                "CPU batch reuse does not disable canonical CPU verification");
+    }
+    for (const auto value : {"", "2", "-1", "+1", "00", "01", "true", "1.0", " 1", "1 "}) {
+        environment[reuse_key] = value;
+        rejects([&] { (void)parse(); });
+    }
+    environment.erase(reuse_key);
+    require(!parse().toggles.cpu_batch_reuse &&
+                runtime::deepseek_v41_runtime_switchable(reuse_key) &&
+                !runtime::deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_CPU_BATCH_REUSE_0"),
+            "CPU batch reuse is an off-by-default global runtime switch");
+}
+
+void attention_batch_fp64_options() {
+    namespace native = models::deepseek_v41;
+    require(!native::ProgramToggles{}.attention_batch_fp64,
+            "batched partitioned FP64 defaults off in ProgramToggles");
+    EngineOptions engine;
+    engine.devices = {0, 1};
+    std::map<std::string, std::string> environment;
+    const auto read = [&](std::string_view name) -> std::optional<std::string> {
+        const auto found = environment.find(std::string(name));
+        return found == environment.end() ? std::nullopt : std::optional(found->second);
+    };
+    const auto parse = [&] { return runtime::deepseek_v41_native_options(engine, read); };
+    const auto rejects_option = [&](std::string_view message) {
+        try {
+            (void)parse();
+        } catch (const std::invalid_argument& error) {
+            require(std::string_view(error.what()).find(message) != std::string_view::npos,
+                    "attention batch rejection explains the invalid option");
+            return;
+        }
+        throw std::runtime_error("invalid attention batch option accepted");
+    };
+    constexpr auto key = "INFERNIX_DEEPSEEK_ATTENTION_BATCH_FP64";
+    require(!parse().toggles.attention_batch_fp64,
+            "batched partitioned FP64 is disabled without an explicit flag");
+    environment["INFERNIX_DEEPSEEK_DECODE_PIPELINE"] = "1";
+    require(!parse().toggles.attention_batch_fp64,
+            "decode pipeline does not implicitly enable batched attention");
+    for (const bool enabled : {false, true}) {
+        environment[key] = enabled ? "1" : "0";
+        for (const bool prefill_batch : {false, true}) {
+            environment["INFERNIX_DEEPSEEK_ATTENTION_PREFILL_BATCH"] = prefill_batch ? "1" : "0";
+            for (const bool fp64_partitioned : {false, true}) {
+                environment["INFERNIX_DEEPSEEK_ATTENTION_FP64_PARTITIONED"] =
+                    fp64_partitioned ? "1" : "0";
+                for (const bool fp32 : {false, true}) {
+                    environment["INFERNIX_DEEPSEEK_ATTENTION_FP32"] = fp32 ? "1" : "0";
+                    if (fp32 && fp64_partitioned) {
+                        rejects_option("FP32 and partitioned FP64 attention are exclusive");
+                    } else if (enabled && (!prefill_batch || !fp64_partitioned || fp32)) {
+                        rejects_option("ATTENTION_BATCH_FP64 requires ATTENTION_PREFILL_BATCH=1, "
+                                       "ATTENTION_FP64_PARTITIONED=1 and ATTENTION_FP32=0");
+                    } else {
+                        const auto options = parse();
+                        require(options.toggles.attention_batch_fp64 == enabled &&
+                                    options.attention_prefill_batch == prefill_batch &&
+                                    options.attention_fp64_partitioned == fp64_partitioned &&
+                                    options.attention_fp32 == fp32,
+                                "attention batch flag preserves the selected precision options");
+                    }
+                }
+            }
+        }
+    }
+    environment["INFERNIX_DEEPSEEK_ATTENTION_PREFILL_BATCH"] = "1";
+    environment["INFERNIX_DEEPSEEK_ATTENTION_FP64_PARTITIONED"] = "1";
+    environment["INFERNIX_DEEPSEEK_ATTENTION_FP32"] = "0";
+    for (const auto value : {"", "2", "-1", "+1", "00", "01", "true", "false", "1.0", " 1",
+                             "1 ", "1x"}) {
+        environment[key] = value;
+        rejects_option("INFERNIX_DEEPSEEK_ATTENTION_BATCH_FP64 must be 0 or 1");
+    }
+    for (const auto value : {"1", "0", "1", "0"}) {
+        environment[key] = value;
+        const auto options = parse();
+        require(options.toggles.attention_batch_fp64 == (std::string_view(value) == "1") &&
+                    options.toggles.async_routing && options.toggles.cpu_lane_io &&
+                    options.toggles.cpu_lane_overlap && options.toggles.verify_cpu_experts &&
+                    !options.toggles.cpu_batch_reuse,
+                "attention batching reparses independently of the CPU schedule switches");
+    }
+    environment.erase(key);
+    require(!parse().toggles.attention_batch_fp64 && runtime::deepseek_v41_runtime_switchable(key),
+            "unsetting the global runtime flag restores the off default");
+    for (const auto suffix : {"_0", "_1"}) {
+        const auto segment_key = std::string(key) + suffix;
+        require(!runtime::deepseek_v41_runtime_switchable(segment_key),
+                "attention batching cannot be reloaded per segment");
+        for (const auto value : {"0", "1", ""}) {
+            environment[segment_key] = value;
+            rejects_option("ATTENTION_BATCH_FP64 is global");
+        }
+        environment.erase(segment_key);
+    }
+    require(!runtime::deepseek_v41_runtime_switchable(std::string(key) + "_17"),
+            "unconfigured segment suffixes are not runtime attention switches");
 }
 
 void dspark_runtime_options() {
@@ -367,6 +472,20 @@ void dspark_runtime_options() {
     };
     const auto parse = [&] { return runtime::deepseek_v41_dspark_options(read, &engine); };
     require(!parse().enabled, "DSpark remains disabled without an explicit backend");
+    require(!parse().fixed_draft_window, "fixed draft window defaults off");
+    require(!parse().expert_upload_pipeline, "upload pipeline is off without a loaded drafter");
+    environment["INFERNIX_DEEPSEEK_DSPARK_UPLOAD_PIPELINE"] = "1";
+    rejects([&] { (void)parse(); });
+    environment["INFERNIX_DEEPSEEK_DSPARK_UPLOAD_PIPELINE"] = "0";
+    require(!parse().enabled && !parse().expert_upload_pipeline,
+            "disabled upload pipeline does not load a drafter");
+    environment.erase("INFERNIX_DEEPSEEK_DSPARK_UPLOAD_PIPELINE");
+    environment["INFERNIX_DEEPSEEK_DSPARK_FIXED_WINDOW"] = "1";
+    rejects([&] { (void)parse(); });
+    environment["INFERNIX_DEEPSEEK_DSPARK_FIXED_WINDOW"] = "0";
+    require(!parse().enabled && !parse().fixed_draft_window,
+            "disabled fixed window does not load a drafter");
+    environment.erase("INFERNIX_DEEPSEEK_DSPARK_FIXED_WINDOW");
     environment["INFERNIX_DEEPSEEK_DSPARK_ACTIVE"] = "1";
     rejects([&] { (void)parse(); });
     environment["INFERNIX_DEEPSEEK_DSPARK_ACTIVE"] = "0";
@@ -390,6 +509,36 @@ void dspark_runtime_options() {
             "explicit public DSpark selects the bounded default window");
     require(parse().enabled && parse().active && parse().path == "draft.gguf",
             "public backend loads the requested drafter");
+    require(parse().expert_upload_pipeline,
+            "loaded DSpark defaults to the qualified expert upload pipeline");
+    for (const auto value : {"1", "0", "1", "0"}) {
+        environment["INFERNIX_DEEPSEEK_DSPARK_UPLOAD_PIPELINE"] = value;
+        require(parse().expert_upload_pipeline == (std::string_view(value) == "1") && parse().enabled,
+                "upload pipeline reload keeps the selected drafter");
+    }
+    for (const auto value : {"2", "-1", "", "true", "01"}) {
+        environment["INFERNIX_DEEPSEEK_DSPARK_UPLOAD_PIPELINE"] = value;
+        rejects([&] { (void)parse(); });
+    }
+    environment.erase("INFERNIX_DEEPSEEK_DSPARK_UPLOAD_PIPELINE");
+    require(parse().expert_upload_pipeline &&
+                runtime::deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_DSPARK_UPLOAD_PIPELINE") &&
+                !runtime::deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_DSPARK_UPLOAD_PIPELINE_0"),
+            "upload pipeline is a global runtime toggle with a loaded-drafter on default");
+    for (const auto value : {"1", "0", "1", "0"}) {
+        environment["INFERNIX_DEEPSEEK_DSPARK_FIXED_WINDOW"] = value;
+        require(parse().fixed_draft_window == (std::string_view(value) == "1") && parse().enabled,
+                "fixed draft window reloads without changing drafter admission");
+    }
+    for (const auto value : {"2", "-1", "", "true", "01"}) {
+        environment["INFERNIX_DEEPSEEK_DSPARK_FIXED_WINDOW"] = value;
+        rejects([&] { (void)parse(); });
+    }
+    environment.erase("INFERNIX_DEEPSEEK_DSPARK_FIXED_WINDOW");
+    require(!parse().fixed_draft_window &&
+                runtime::deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_DSPARK_FIXED_WINDOW") &&
+                !runtime::deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_DSPARK_FIXED_WINDOW_0"),
+            "fixed draft window is a global runtime toggle with an off default");
     environment["INFERNIX_DEEPSEEK_DSPARK_ACTIVE"] = "0";
     require(parse().enabled && !parse().active,
             "runtime off retains the loaded drafter for same-fill comparison");
@@ -512,6 +661,7 @@ int main() {
         options_and_dispatch();
         sampling_and_contract();
         dspark_verify_cpu_expert_options();
+        attention_batch_fp64_options();
         dspark_runtime_options();
         fused_bandwidth_options();
         std::cout << "DeepSeek Engine adapter CPU checks passed\n";
