@@ -1,4 +1,5 @@
 #include "models/deepseek_v41/cpu/canonical_fused.h"
+#include "models/deepseek_v41/cpu/canonical_projection.h"
 
 #include <algorithm>
 #include <bit>
@@ -44,6 +45,12 @@ static_assert(sizeof(block_iq1_m) == 56 && offsetof(block_iq1_m, qh) == 32 &&
 static_assert(sizeof(block_iq2_xxs) == 66 && offsetof(block_iq2_xxs, qs) == 2);
 static_assert(sizeof(block_iq2_xs) == 74 && offsetof(block_iq2_xs, qs) == 2 &&
               offsetof(block_iq2_xs, scales) == 66);
+static_assert(sizeof(block_iq2_s) == 82 && offsetof(block_iq2_s, qh) == 66 &&
+              offsetof(block_iq2_s, scales) == 74);
+static_assert(sizeof(block_iq3_xxs) == 98 && offsetof(block_iq3_xxs, qs) == 2);
+static_assert(sizeof(block_iq3_s) == 110 && offsetof(block_iq3_s, qh) == 66 &&
+              offsetof(block_iq3_s, signs) == 74 && offsetof(block_iq3_s, scales) == 106);
+static_assert(sizeof(block_mxfp4) == 17 && offsetof(block_mxfp4, qs) == 1);
 
 // IQ2 grid entries as unsigned FP32 codes and sign patterns as FP32 sign-bit masks. The block
 // decoder computes (scale * code) * +-1; the kernel computes scale * (code xor sign). Both are
@@ -56,6 +63,13 @@ struct FusedTables {
     // IQ1_M: index = grid | (qh nibble << 8) holds 8 * (code + delta) = 8 * code -+ 1 as int8 (32
     // KB, L1-resident unlike a 128 KB FP32 table). The kernel multiplies it by scale * 0.125.
     alignas(64) std::int8_t iq1m[4096 * 8];
+    // IQ2_S grid rows, IQ3 4-value grid entries (unsigned FP32 codes), FP32 sign-bit masks of a
+    // raw 8-bit sign byte (IQ2_S, IQ3_S) and the MXFP4 code values (kvalues_mxfp4 as FP32).
+    alignas(64) float iq2s[1024 * 8];
+    alignas(64) float iq3xxs[256 * 4];
+    alignas(64) float iq3s[512 * 4];
+    alignas(64) std::uint32_t signs8[256 * 8];
+    alignas(64) float mxfp4[16];
 
     FusedTables() {
         for (std::size_t entry = 0; entry < 256; ++entry) {
@@ -84,6 +98,30 @@ struct FusedTables {
                 iq1m[entry * 8 + component] =
                     static_cast<std::int8_t>(8 * code + (entry & 2048U ? -1 : 1));
             }
+        }
+        for (std::size_t entry = 0; entry < 1024; ++entry) {
+            for (std::size_t component = 0; component < 8; ++component) {
+                iq2s[entry * 8 + component] =
+                    static_cast<float>((iq2s_grid[entry] >> (8 * component)) & 255U);
+            }
+        }
+        for (std::size_t entry = 0; entry < 256; ++entry) {
+            for (std::size_t component = 0; component < 4; ++component) {
+                iq3xxs[entry * 4 + component] =
+                    static_cast<float>((iq3xxs_grid[entry] >> (8 * component)) & 255U);
+            }
+            for (std::size_t component = 0; component < 8; ++component) {
+                signs8[entry * 8 + component] = (entry >> component) & 1U ? 0x80000000U : 0U;
+            }
+        }
+        for (std::size_t entry = 0; entry < 512; ++entry) {
+            for (std::size_t component = 0; component < 4; ++component) {
+                iq3s[entry * 4 + component] =
+                    static_cast<float>((iq3s_grid[entry] >> (8 * component)) & 255U);
+            }
+        }
+        for (std::size_t code = 0; code < 16; ++code) {
+            mxfp4[code] = static_cast<float>(kvalues_mxfp4[code]);
         }
     }
 };
@@ -389,6 +427,132 @@ INFERNIX_FUSED_SEGMENT(iq2_xs, 16)
 INFERNIX_FUSED_SEGMENT(iq1_m, 16)
 #undef INFERNIX_FUSED_SEGMENT
 
+INFERNIX_FUSED_INLINE std::uint32_t read_u8(const std::byte* source) noexcept {
+    return std::to_integer<std::uint32_t>(*source);
+}
+
+INFERNIX_FUSED_INLINE std::uint32_t read_u32(const std::byte* source) noexcept {
+    std::uint32_t result;
+    std::memcpy(&result, source, sizeof(result));
+    return result;
+}
+
+// Two 4-value grid entries (values 0..3 and 4..7 of an octet) as one FP32 vector.
+INFERNIX_FUSED_INLINE __m256 grid_pair(const float* table, std::size_t first,
+                                       std::size_t second) noexcept {
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_load_ps(table + 4 * first)),
+                                _mm_load_ps(table + 4 * second), 1);
+}
+
+// Decoded FP32 weights of one 256-value superblock (one IQ2_S / IQ3_XXS / IQ3_S block, or eight
+// MXFP4 blocks) as 32 octets, weights[q] = values 8q..8q+7, each the value ops::gguf::decode_blocks
+// produces. Group scales use the decoder's own scalar expressions in its order: IQ2_S
+// (d * (0.5 + local)) * 0.25, IQ3_XXS (d * (0.5 + local)) * 0.5, IQ3_S d * (1 + 2 * local) (an
+// int operand, as in the decoder); MXFP4 is the E8M0 power of two. The decoder's
+// (scale * grid) * +-1 is computed as scale * (grid xor sign): the grid product is exact for every
+// finite scale (at most 16 significant bits times a code below 64), and infinite, NaN and
+// signed-zero scales give the same bits because the scale is the first operand. MXFP4 multiplies
+// the scale by the FP32 code value exactly as the decoder does.
+template <QType Format>
+INFERNIX_FUSED_INLINE void decode_superblock(const FusedTables& table, const std::byte* block,
+                                             __m256* weights) noexcept {
+    if constexpr (Format == QType::GGUF_MXFP4) {
+        const auto low_codes  = _mm256_load_ps(table.mxfp4);
+        const auto high_codes = _mm256_load_ps(table.mxfp4 + 8);
+        const auto fifteen    = _mm256_set1_epi32(15);
+        const auto seven      = _mm256_set1_epi32(7);
+        for (std::size_t part = 0; part < 8; ++part, block += 17) {
+            const auto exponent = read_u8(block);
+            const auto bits     = exponent < 2 ? 0x00200000U << exponent : (exponent - 1) << 23;
+            const auto scale    = _mm256_set1_ps(std::bit_cast<float>(bits));
+            const auto packed   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 1));
+            for (std::size_t octet = 0; octet < 4; ++octet) {
+                // Values 0..15 are the low nibbles of qs[0..15], values 16..31 the high nibbles.
+                const auto bytes  = _mm256_cvtepu8_epi32(octet % 2 ? _mm_srli_si128(packed, 8) : packed);
+                const auto codes  = octet < 2 ? _mm256_and_si256(bytes, fifteen)
+                                              : _mm256_srli_epi32(bytes, 4);
+                const auto value  = _mm256_blendv_ps(
+                    _mm256_permutevar8x32_ps(low_codes, codes),
+                    _mm256_permutevar8x32_ps(high_codes, codes),
+                    _mm256_castsi256_ps(_mm256_cmpgt_epi32(codes, seven)));
+                weights[4 * part + octet] = _mm256_mul_ps(scale, value);
+            }
+        }
+    } else {
+        const float base = half_value(read_word(block));
+        for (std::size_t group = 0; group < 8; ++group) {
+            for (std::size_t octet = 0; octet < 4; ++octet) {
+                float scale;
+                __m256 code;
+                if constexpr (Format == QType::GGUF_IQ2_S) {
+                    const auto local =
+                        (read_u8(block + 74 + group) >> (4 * (octet / 2))) & 15U;
+                    scale = base * (0.5F + local) * 0.25F;
+                    const auto index = read_u8(block + 2 + 4 * group + octet) |
+                                       (((read_u8(block + 66 + group) >> (2 * octet)) & 3U) << 8);
+                    code = _mm256_xor_ps(
+                        _mm256_load_ps(table.iq2s + 8 * index),
+                        _mm256_load_ps(reinterpret_cast<const float*>(
+                            table.signs8 + 8 * read_u8(block + 34 + 4 * group + octet))));
+                } else if constexpr (Format == QType::GGUF_IQ3_XXS) {
+                    const auto high = read_u32(block + 66 + 4 * group);
+                    scale           = base * (0.5F + (high >> 28)) * 0.5F;
+                    code            = _mm256_xor_ps(
+                        grid_pair(table.iq3xxs, read_u8(block + 2 + 8 * group + 2 * octet),
+                                  read_u8(block + 3 + 8 * group + 2 * octet)),
+                        _mm256_load_ps(reinterpret_cast<const float*>(
+                            table.signs + 8 * ((high >> (7 * octet)) & 127U))));
+                } else {
+                    static_assert(Format == QType::GGUF_IQ3_S);
+                    const auto local =
+                        (read_u8(block + 106 + group / 2) >> (4 * (group % 2))) & 15U;
+                    scale = base * static_cast<int>(1 + 2 * local);
+                    const auto high  = read_u8(block + 66 + group);
+                    const auto first = read_u8(block + 2 + 8 * group + 2 * octet) |
+                                       (((high >> (2 * octet)) & 1U) << 8);
+                    const auto second = read_u8(block + 3 + 8 * group + 2 * octet) |
+                                        (((high >> (2 * octet + 1)) & 1U) << 8);
+                    code = _mm256_xor_ps(
+                        grid_pair(table.iq3s, first, second),
+                        _mm256_load_ps(reinterpret_cast<const float*>(
+                            table.signs8 + 8 * read_u8(block + 74 + 4 * group + octet))));
+                }
+                weights[4 * group + octet] = _mm256_mul_ps(_mm256_set1_ps(scale), code);
+            }
+        }
+    }
+}
+
+// acc[r] += w[q] * x[8q..8q+7] for octets in natural order: a 256-value block feeds register
+// q mod 8 (lanes l, l + 64, l + 128, l + 192); an MXFP4 superblock feeds register q mod 4 (lane l
+// takes l + 32 j), so registers 4..7 (lanes 32..63) are never touched and remain +0.
+template <QType Format>
+INFERNIX_FUSED_INLINE void accumulate_superblock(const __m256* weights, const float* x,
+                                                 __m256* acc) noexcept {
+    constexpr std::size_t registers = Format == QType::GGUF_MXFP4 ? 4 : 8;
+    for (std::size_t octet = 0; octet < 32; ++octet) {
+        acc[octet % registers] = _mm256_add_ps(
+            acc[octet % registers], _mm256_mul_ps(weights[octet], _mm256_loadu_ps(x + 8 * octet)));
+    }
+}
+
+// Segment of `count` superblocks for the formats decoded block by block (IQ2_S, IQ3_XXS, IQ3_S,
+// MXFP4): every lane still sees its elements in block order.
+template <QType Format>
+void segment_decoded(const FusedTables& table, const std::byte* row, const float* x,
+                     std::size_t count, std::size_t prefetch, __m256* acc) noexcept {
+    constexpr auto bytes = canonical_superblock_bytes(Format);
+    __m256 lanes[8];
+    for (std::size_t index = 0; index < 8; ++index) { lanes[index] = acc[index]; }
+    __m256 weights[32];
+    for (std::size_t block = 0; block < count; ++block, row += bytes, x += 256) {
+        prefetch_block(row, prefetch, bytes);
+        decode_superblock<Format>(table, row, weights);
+        accumulate_superblock<Format>(weights, x, lanes);
+    }
+    for (std::size_t index = 0; index < 8; ++index) { acc[index] = lanes[index]; }
+}
+
 using SegmentFn = void (*)(const FusedTables&, const std::byte*, const float*, std::size_t,
                            std::size_t, __m256*) noexcept;
 
@@ -400,6 +564,14 @@ SegmentFn segment_function(QType format) noexcept {
         return segment_iq2_xxs;
     case QType::GGUF_IQ2_XS:
         return segment_iq2_xs;
+    case QType::GGUF_IQ2_S:
+        return segment_decoded<QType::GGUF_IQ2_S>;
+    case QType::GGUF_IQ3_XXS:
+        return segment_decoded<QType::GGUF_IQ3_XXS>;
+    case QType::GGUF_IQ3_S:
+        return segment_decoded<QType::GGUF_IQ3_S>;
+    case QType::GGUF_MXFP4:
+        return segment_decoded<QType::GGUF_MXFP4>;
     default:
         return nullptr;
     }
@@ -455,6 +627,13 @@ void decode_reuse_block(const FusedTables& table, const std::byte* block,
     }
 }
 
+template <QType Format>
+void decode_reuse_superblock(const FusedTables& table, const std::byte* block,
+                             std::size_t prefetch, __m256* weights) noexcept {
+    prefetch_block(block, prefetch, canonical_superblock_bytes(Format));
+    decode_superblock<Format>(table, block, weights);
+}
+
 using ReuseBlockFn = void (*)(const FusedTables&, const std::byte*, std::size_t, __m256*) noexcept;
 
 ReuseBlockFn reuse_block_function(QType format) noexcept {
@@ -465,6 +644,14 @@ ReuseBlockFn reuse_block_function(QType format) noexcept {
         return decode_reuse_block<QType::GGUF_IQ2_XXS>;
     case QType::GGUF_IQ2_XS:
         return decode_reuse_block<QType::GGUF_IQ2_XS>;
+    case QType::GGUF_IQ2_S:
+        return decode_reuse_superblock<QType::GGUF_IQ2_S>;
+    case QType::GGUF_IQ3_XXS:
+        return decode_reuse_superblock<QType::GGUF_IQ3_XXS>;
+    case QType::GGUF_IQ3_S:
+        return decode_reuse_superblock<QType::GGUF_IQ3_S>;
+    case QType::GGUF_MXFP4:
+        return decode_reuse_superblock<QType::GGUF_MXFP4>;
     default:
         return nullptr;
     }
@@ -499,6 +686,7 @@ void dot_rows_batch_reuse(const FusedTables& table, const FusedMatrixView& matri
                           std::size_t last_row, std::size_t prefetch_rows, float* output,
                           std::size_t output_stride, std::size_t output_offset) noexcept {
     const auto decode = reuse_block_function(matrix.format);
+    const bool mxfp4  = matrix.format == QType::GGUF_MXFP4;
     const auto blocks = matrix.columns / 256;
     const auto block_bytes = matrix.row_bytes / blocks;
     const auto prefetch = prefetch_rows * matrix.row_bytes;
@@ -513,8 +701,12 @@ void dot_rows_batch_reuse(const FusedTables& table, const FusedMatrixView& matri
                    prefetch, weights);
             for (std::size_t token = 0; token < tokens; ++token) {
                 const auto* values = input + token * matrix.columns + block * 256;
-                accumulate_reuse_half<0>(weights, values, accumulators[token]);
-                accumulate_reuse_half<1>(weights, values, accumulators[token]);
+                if (mxfp4) {
+                    accumulate_superblock<QType::GGUF_MXFP4>(weights, values, accumulators[token]);
+                } else {
+                    accumulate_reuse_half<0>(weights, values, accumulators[token]);
+                    accumulate_reuse_half<1>(weights, values, accumulators[token]);
+                }
             }
         }
         for (std::size_t token = 0; token < tokens; ++token) {

@@ -69,8 +69,11 @@ bool gguf_projection_avx2_available() noexcept {
 void gguf_projection_tile_avx2(QType format, std::span<const std::byte> weights,
                                std::span<const std::uint16_t> input, std::span<float> output) {
     if (format != QType::GGUF_IQ1_M && format != QType::GGUF_IQ2_XXS &&
-        format != QType::GGUF_IQ2_XS) {
-        throw std::invalid_argument("CPU expert projection requires IQ1_M, IQ2_XXS or IQ2_XS");
+        format != QType::GGUF_IQ2_XS && format != QType::GGUF_IQ2_S &&
+        format != QType::GGUF_IQ3_XXS && format != QType::GGUF_IQ3_S &&
+        format != QType::GGUF_MXFP4) {
+        throw std::invalid_argument(
+            "CPU expert projection requires IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S or MXFP4");
     }
     const auto block   = gguf_block_shape(format);
     const auto maximum = std::numeric_limits<std::size_t>::max();
@@ -78,7 +81,7 @@ void gguf_projection_tile_avx2(QType format, std::span<const std::byte> weights,
         output.size() > gguf_projection_tile_rows || input.size() > maximum / sizeof(input[0]) ||
         input.size() / block.elements > maximum / block.bytes) {
         throw std::invalid_argument(
-            "CPU expert projection requires K divisible by 256 and 1..8 rows");
+            "CPU expert projection requires K divisible by the block width and 1..8 rows");
     }
     const auto row_bytes = input.size() / block.elements * block.bytes;
     if (row_bytes > maximum / output.size() || weights.size() != row_bytes * output.size()) {

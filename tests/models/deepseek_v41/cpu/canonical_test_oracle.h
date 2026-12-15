@@ -16,7 +16,18 @@
 
 namespace infernix::test::deepseek_canonical {
 
-inline constexpr std::array formats{QType::GGUF_IQ1_M, QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS};
+inline constexpr std::array formats{QType::GGUF_IQ1_M,  QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS,
+                                     QType::GGUF_IQ2_S,  QType::GGUF_IQ3_XXS, QType::GGUF_IQ3_S,
+                                     QType::GGUF_MXFP4};
+
+// Packed bytes of 256 values of a row (MXFP4: eight 17-byte blocks).
+inline std::size_t block_bytes_256(QType format) {
+    return format == QType::GGUF_MXFP4 ? 8 * 17 : gguf_block_shape(format).bytes;
+}
+
+// Canonical GPU lane stride: lane l takes values l, l + stride, ... (MXFP4 blocks have 32 values,
+// so only lanes 0..31 accumulate).
+inline std::size_t lane_stride(QType format) { return format == QType::GGUF_MXFP4 ? 32 : 64; }
 
 inline void require(bool condition, const char* message) {
     if (!condition) { throw std::runtime_error(message); }
@@ -72,8 +83,20 @@ inline std::uint16_t bf16_round(float value) {
     return static_cast<std::uint16_t>(retained);
 }
 
+// E8M0 exponent standing in for an FP16 scale in MXFP4 fixtures: FP16 zero -> 0 (2^-128),
+// negative zero -> 1, FP16 subnormal -> 2, normal 2^E -> E + 128 (so 2^-14..2^15).
+inline std::uint32_t mxfp4_exponent(std::uint16_t scale) {
+    const auto exponent = (scale >> 10) & 31U;
+    if (exponent == 0) { return scale & 1023U ? 2U : (scale & 0x8000U ? 1U : 0U); }
+    return exponent + 113U;
+}
+
 inline void set_scale(QType format, std::span<std::byte> block, std::uint16_t scale) {
-    if (format != QType::GGUF_IQ1_M) {
+    if (format == QType::GGUF_MXFP4) {
+        for (std::size_t part = 0; part < 8; ++part) {
+            block[17 * part] = std::byte(mxfp4_exponent(scale));
+        }
+    } else if (format != QType::GGUF_IQ1_M) {
         write_word(block, 0, scale);
     } else {
         for (std::size_t nibble = 0; nibble < 4; ++nibble) {
@@ -84,12 +107,24 @@ inline void set_scale(QType format, std::span<std::byte> block, std::uint16_t sc
     }
 }
 
+// Independent value decode from the ggml-quants.c row decoders (dequantize_row_*), in exact
+// FP64 and rounded once; every reference FP32 product chain is exact for finite scales.
 inline float decode_value(QType format, std::span<const std::byte> block, std::size_t column) {
     const auto octet     = column / 8;
     const auto component = column % 8;
     std::uint64_t grid;
     double scale;
     double code;
+    if (format == QType::GGUF_MXFP4) {
+        // dequantize_row_mxfp4: d = E8M0 half (2^(e - 128)); y[j] = d * kvalues[qs[j] & 15],
+        // y[j + 16] = d * kvalues[qs[j] >> 4].
+        constexpr std::array<int, 16> values{0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+        const auto part  = column / 32;
+        const auto index = column % 32;
+        const auto e     = read_byte(block, 17 * part);
+        const auto q     = (read_byte(block, 17 * part + 1 + index % 16) >> (4 * (index / 16))) & 15;
+        return static_cast<float>(std::ldexp(double(values[q]), int(e) - 128));
+    }
     if (format == QType::GGUF_IQ1_M) {
         std::uint32_t half = 0;
         for (std::size_t nibble = 0; nibble < 4; ++nibble) {
@@ -111,12 +146,51 @@ inline float decode_value(QType format, std::span<const std::byte> block, std::s
             grid  = iq2xxs_grid[read_byte(block, base + octet % 4)];
             signs = (high >> (7 * (octet % 4))) & 127;
             local = high >> 28;
-        } else {
-            require(format == QType::GGUF_IQ2_XS, "unsupported oracle format");
+        } else if (format == QType::GGUF_IQ2_XS) {
             const auto packed = read_word(block, 2 + 2 * octet);
             grid  = iq2xs_grid[packed & 511];
             signs = packed >> 9;
             local = (read_byte(block, 66 + column / 32) >> (4 * ((column / 16) % 2))) & 15;
+        } else if (format == QType::GGUF_IQ2_S) {
+            // dequantize_row_iq2_s: qs[32] grid low bytes, qs[32..63] sign bytes, qh[8] two high
+            // index bits per octet, scales[8] (low nibble octets 0-1, high nibble octets 2-3).
+            const auto group = column / 32;
+            const auto slot  = octet % 4;
+            grid  = iq2s_grid[read_byte(block, 2 + octet) |
+                             (((read_byte(block, 66 + group) >> (2 * slot)) & 3) << 8)];
+            signs = read_byte(block, 34 + octet);
+            local = (read_byte(block, 74 + group) >> (4 * (slot / 2))) & 15;
+            code  = double((grid >> (8 * component)) & 255) * ((signs >> component) & 1 ? -1 : 1);
+            scale = half_value(read_word(block, 0)) * (2 * local + 1) / 8.0;
+            return static_cast<float>(scale * code);
+        } else {
+            require(format == QType::GGUF_IQ3_XXS || format == QType::GGUF_IQ3_S,
+                    "unsupported oracle format");
+            const auto group  = column / 32;
+            const auto slot   = octet % 4;
+            const auto second = component / 4;
+            std::uint32_t entry;
+            if (format == QType::GGUF_IQ3_XXS) {
+                // dequantize_row_iq3_xxs: qs[64] grid bytes, then 8 x 32-bit (7-bit signs x 4,
+                // 4-bit scale); db = d * (0.5 + scale) * 0.5.
+                const auto high = read_word(block, 66 + 4 * group) |
+                                  (read_word(block, 68 + 4 * group) << 16);
+                entry = iq3xxs_grid[read_byte(block, 2 + 8 * group + 2 * slot + second)];
+                signs = (high >> (7 * slot)) & 127;
+                signs |= (std::popcount(signs) % 2) << 7;
+                scale = half_value(read_word(block, 0)) * (2 * (high >> 28) + 1) / 4.0;
+            } else {
+                // dequantize_row_iq3_s: qs[64] at 2, qh[8] at 66 (bit 2 * slot + second is the
+                // ninth index bit), signs[32] at 74, scales[4] at 106; db = d * (1 + 2 * nibble).
+                const auto high_bit = (read_byte(block, 66 + group) >> (2 * slot + second)) & 1;
+                entry = iq3s_grid[read_byte(block, 2 + 8 * group + 2 * slot + second) | (high_bit << 8)];
+                signs = read_byte(block, 74 + 4 * group + slot);
+                local = (read_byte(block, 106 + group / 2) >> (4 * (group % 2))) & 15;
+                scale = half_value(read_word(block, 0)) * (2 * local + 1);
+            }
+            code = double((entry >> (8 * (component % 4))) & 255) *
+                   ((signs >> component) & 1 ? -1 : 1);
+            return static_cast<float>(scale * code);
         }
         signs |= (std::popcount(signs) % 2) << 7;
         code = double((grid >> (8 * component)) & 255) * ((signs >> component) & 1 ? -1 : 1);
@@ -154,7 +228,7 @@ struct PackedMatrix {
 
 inline PackedMatrix make_matrix(QType format, std::size_t rows, std::size_t columns,
                                  std::uint32_t seed = 0xD541U) {
-    const auto block_bytes = gguf_block_shape(format).bytes;
+    const auto block_bytes = block_bytes_256(format);
     PackedMatrix result{format, rows, columns,
                         std::vector<std::byte>(rows * (columns / 256) * block_bytes + 2,
                                                std::byte{0xA5})};
@@ -189,7 +263,7 @@ inline std::vector<std::uint16_t> make_input(std::size_t columns, std::size_t to
 }
 
 inline std::vector<float> decode_matrix(const PackedMatrix& matrix) {
-    const auto block_bytes = gguf_block_shape(matrix.format).bytes;
+    const auto block_bytes = block_bytes_256(matrix.format);
     const auto row_bytes   = matrix.columns / 256 * block_bytes;
     std::vector<float> result(matrix.rows * matrix.columns);
     for (std::size_t row = 0; row < matrix.rows; ++row) {
@@ -208,16 +282,19 @@ inline float reduction_tree(const float* lanes, std::size_t first = 0, std::size
                   reduction_tree(lanes, first + stride, stride * 2));
 }
 
+// stride 64: lane l takes columns l + 64 j (256-value blocks); stride 32: lanes 0..31 take
+// l + 32 j and lanes 32..63 stay +0 (MXFP4).
 inline std::vector<float> projection_oracle(std::span<const float> decoded,
                                             std::span<const std::uint16_t> input,
                                             std::size_t rows, std::size_t columns,
-                                            std::size_t tokens) {
+                                            std::size_t tokens, std::size_t stride = 64) {
+    require(stride == 64 || stride == 32, "oracle lane stride must be 64 or 32");
     std::vector<float> result(rows * tokens);
     for (std::size_t token = 0; token < tokens; ++token) {
         for (std::size_t row = 0; row < rows; ++row) {
             std::array<float, 64> lanes{};
-            for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
-                for (std::size_t column = lane; column < columns; column += lanes.size()) {
+            for (std::size_t lane = 0; lane < stride; ++lane) {
+                for (std::size_t column = lane; column < columns; column += stride) {
                     lanes[lane] = rn_add(lanes[lane], rn_mul(decoded[row * columns + column],
                                                            bf16_value(input[token * columns + column])));
                 }
@@ -272,10 +349,13 @@ inline std::vector<float> expert_oracle(const PackedMatrix& gate, const PackedMa
                                         const PackedMatrix& down,
                                         std::span<const std::uint16_t> input,
                                         std::size_t tokens, float limit) {
-    const auto gates = projection_oracle(decode_matrix(gate), input, gate.rows, gate.columns, tokens);
-    const auto ups   = projection_oracle(decode_matrix(up), input, up.rows, up.columns, tokens);
+    const auto gates = projection_oracle(decode_matrix(gate), input, gate.rows, gate.columns, tokens,
+                                         lane_stride(gate.format));
+    const auto ups   = projection_oracle(decode_matrix(up), input, up.rows, up.columns, tokens,
+                                         lane_stride(up.format));
     const auto activation = activation_oracle(gates, ups, limit);
-    return projection_oracle(decode_matrix(down), activation, down.rows, down.columns, tokens);
+    return projection_oracle(decode_matrix(down), activation, down.rows, down.columns, tokens,
+                             lane_stride(down.format));
 }
 
 inline void exact(std::span<const float> actual, std::span<const float> expected) {

@@ -61,12 +61,62 @@ double bf16_oracle(std::uint16_t bits) {
     return bits & 0x8000 ? -magnitude : magnitude;
 }
 
+// Bytes per 256 values (one block, or eight 32-value MXFP4 blocks).
+std::size_t super_bytes(QType format) {
+    const auto shape = gguf_block_shape(format);
+    return shape.bytes * (256 / shape.elements);
+}
+
 float weight_oracle(QType format, std::span<const std::byte> block, std::size_t column) {
     const auto octet     = column / 8;
     const auto component = column % 8;
     std::uint64_t grid;
     double scale;
     double value;
+    if (format == QType::GGUF_MXFP4) {
+        constexpr std::array<int, 16> codes{0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+        const auto part   = column / 32;
+        const auto within = column % 32;
+        const auto packed = byte(block, 17 * part + 1 + within % 16);
+        const auto code   = within < 16 ? packed & 15 : packed >> 4;
+        // codes are twice the FP4 values; E8M0 exponent e scales by 2^(e-127), so 2^(e-128) here.
+        return static_cast<float>(std::ldexp(double(codes[code]), int(byte(block, 17 * part)) - 128));
+    }
+    if (format == QType::GGUF_IQ2_S || format == QType::GGUF_IQ3_XXS ||
+        format == QType::GGUF_IQ3_S) {
+        const auto group  = column / 32;
+        const auto local  = (column % 32) / 8;
+        std::uint32_t signs;
+        if (format == QType::GGUF_IQ2_S) {
+            const auto index = byte(block, 2 + 4 * group + local) |
+                               (((byte(block, 66 + group) >> (2 * local)) & 3) << 8);
+            grid  = iq2s_grid[index];
+            signs = byte(block, 34 + 4 * group + local);
+            const auto nibble = (byte(block, 74 + group) >> (4 * ((column / 16) % 2))) & 15;
+            scale = half_oracle(word(block, 0)) * (2 * nibble + 1) / 8;
+            value = double((grid >> (8 * component)) & 255);
+        } else {
+            const auto slot = 8 * group + 2 * local + component / 4;
+            std::uint32_t nibble;
+            if (format == QType::GGUF_IQ3_XXS) {
+                const auto packed = dword(block, 66 + 4 * group);
+                const auto index  = (packed >> (7 * local)) & 127;
+                signs  = index | ((std::popcount(index) % 2) << 7);
+                grid   = iq3xxs_grid[byte(block, 2 + slot)];
+                nibble = packed >> 28;
+                scale  = half_oracle(word(block, 0)) * (2 * nibble + 1) / 4;
+            } else {
+                const auto high = (byte(block, 66 + group) >> (2 * local + component / 4)) & 1;
+                grid   = iq3s_grid[byte(block, 2 + slot) | (high << 8)];
+                signs  = byte(block, 74 + 4 * group + local);
+                nibble = (byte(block, 106 + group / 2) >> (4 * (group % 2))) & 15;
+                scale  = half_oracle(word(block, 0)) * (2 * nibble + 1);
+            }
+            value = double((grid >> (8 * (component % 4))) & 255);
+        }
+        value *= (signs >> component) & 1 ? -1 : 1;
+        return static_cast<float>(scale * value);
+    }
     if (format == QType::GGUF_IQ1_M) {
         std::uint32_t half = 0;
         for (std::size_t nibble = 0; nibble < 4; ++nibble) {
@@ -102,6 +152,18 @@ float weight_oracle(QType format, std::span<const std::byte> block, std::size_t 
 }
 
 void set_scale(QType format, std::span<std::byte> block, std::uint16_t scale) {
+    if (format == QType::GGUF_MXFP4) {
+        // Map the half scale onto E8M0: +0 -> 0 (2^-128), -0 -> 1, subnormal -> 2, normal E -> E+113.
+        const auto exponent = (scale >> 10) & 31;
+        const auto e        = scale == 0        ? 0
+                              : scale == 0x8000 ? 1
+                              : exponent == 0   ? 2
+                                                : exponent + 113;
+        for (std::size_t part = 0; part < 8; ++part) {
+            block[17 * part] = std::byte(e + (part & 1));
+        }
+        return;
+    }
     if (format != QType::GGUF_IQ1_M) {
         store_word(block, 0, scale);
         return;
@@ -113,16 +175,16 @@ void set_scale(QType format, std::span<std::byte> block, std::uint16_t scale) {
 }
 
 std::vector<std::byte> make_weights(QType format, std::size_t rows, std::size_t columns) {
-    const auto shape = gguf_block_shape(format);
-    std::vector<std::byte> storage(rows * (columns / 256) * shape.bytes + 2, std::byte{0xA5});
+    const auto shape = super_bytes(format);
+    std::vector<std::byte> storage(rows * (columns / 256) * shape + 2, std::byte{0xA5});
     std::minstd_rand random(0xD541 + static_cast<unsigned>(format));
     auto weights = std::span(storage).subspan(1, storage.size() - 2);
     for (auto& value : weights) { value = std::byte(random() & 255); }
     constexpr std::array<std::uint16_t, 14> scales{0,      0x8000, 1,      0x8001, 0x03FF,
                                                    0x83FF, 0x0400, 0x8400, 0x2801, 0xA801,
                                                    0x3C01, 0xBC01, 0x7BFF, 0xFBFF};
-    for (std::size_t index = 0; index < weights.size() / shape.bytes; ++index) {
-        set_scale(format, weights.subspan(index * shape.bytes, shape.bytes),
+    for (std::size_t index = 0; index < weights.size() / shape; ++index) {
+        set_scale(format, weights.subspan(index * shape, shape),
                   scales[(index + 4) % scales.size()]);
     }
     return storage;
@@ -131,7 +193,7 @@ std::vector<std::byte> make_weights(QType format, std::size_t rows, std::size_t 
 void project_rows(QType format, std::span<const std::byte> weights,
                   std::span<const std::uint16_t> input, std::span<float> output,
                   std::size_t tile_rows) {
-    const auto row_bytes = input.size() / 256 * gguf_block_shape(format).bytes;
+    const auto row_bytes = input.size() / 256 * super_bytes(format);
     for (std::size_t first = 0; first < output.size(); first += tile_rows) {
         const auto count = std::min(tile_rows, output.size() - first);
         gguf_projection_tile_avx2(format, weights.subspan(first * row_bytes, count * row_bytes),
@@ -150,14 +212,13 @@ void check_matrix(QType format, std::span<const std::byte> weights,
     project_rows(format, weights, input, output, gguf_projection_tile_rows);
     require((_mm_getcsr() & 0xFFC0U) == controls, "projection changed MXCSR controls");
     require(storage.front() == canary && storage.back() == canary, "output canary overwritten");
-    const auto shape     = gguf_block_shape(format);
-    const auto row_bytes = input.size() / 256 * shape.bytes;
+    const auto shape     = super_bytes(format);
+    const auto row_bytes = input.size() / 256 * shape;
     for (std::size_t row = 0; row < rows; ++row) {
         double expected  = 0;
         double magnitude = 0;
         for (std::size_t first = 0; first < input.size(); first += 256) {
-            const auto block =
-                weights.subspan(row * row_bytes + (first / 256) * shape.bytes, shape.bytes);
+            const auto block = weights.subspan(row * row_bytes + (first / 256) * shape, shape);
             std::array<float, 256> qualified;
             ops::gguf::decode_blocks(format, block, qualified);
             for (std::size_t column = 0; column < 256; ++column) {
@@ -211,12 +272,48 @@ void check_shape(QType format, std::size_t rows, std::size_t columns, bool cance
 void check_codebooks(QType format) {
     auto storage     = make_weights(format, 1, 64 * 256);
     auto weights     = std::span(storage).subspan(1, storage.size() - 2);
-    const auto shape = gguf_block_shape(format);
+    const auto shape = super_bytes(format);
     for (std::size_t index = 0; index < 64; ++index) {
-        auto block = weights.subspan(index * shape.bytes, shape.bytes);
+        auto block = weights.subspan(index * shape, shape);
         for (std::size_t octet = 0; octet < 32; ++octet) {
             const auto code = std::uint32_t(index * 32 + octet);
-            if (format == QType::GGUF_IQ1_M) {
+            if (format == QType::GGUF_MXFP4) {
+                // Every FP4 code in both nibbles of every byte position.
+                block[17 * (octet / 4) + 1 + 4 * (octet % 4)]     = std::byte(code & 255);
+                block[17 * (octet / 4) + 1 + 4 * (octet % 4) + 1] = std::byte((code * 7) & 255);
+                block[17 * (octet / 4) + 1 + 4 * (octet % 4) + 2] = std::byte((code * 13) & 255);
+                block[17 * (octet / 4) + 1 + 4 * (octet % 4) + 3] = std::byte((code * 29) & 255);
+            } else if (format == QType::GGUF_IQ2_S) {
+                // Every 10-bit grid index, every raw sign byte.
+                const auto shift = 2 * (octet % 4);
+                block[2 + octet]  = std::byte(code & 255);
+                block[34 + octet] = std::byte((code * 37 + index) & 255);
+                block[66 + octet / 4] = std::byte((byte(block, 66 + octet / 4) & ~(3U << shift)) |
+                                                  (((code >> 8) & 3) << shift));
+                block[74 + octet / 4] = std::byte((index + octet) & 255);
+            } else if (format == QType::GGUF_IQ3_XXS) {
+                // Every grid byte in both halves, every 7-bit sign index, every scale nibble.
+                block[2 + 2 * octet]     = std::byte(code & 255);
+                block[2 + 2 * octet + 1] = std::byte((code * 3 + 1) & 255);
+                const auto base   = 66 + 4 * (octet / 4);
+                const auto shift  = 7 * (octet % 4);
+                auto packed = (dword(block, base) & ~(127U << shift)) | ((code & 127) << shift);
+                packed = (packed & 0x0FFFFFFFU) | ((std::uint32_t(index + octet / 4) & 15) << 28);
+                store_word(block, base, packed);
+                store_word(block, base + 2, packed >> 16);
+            } else if (format == QType::GGUF_IQ3_S) {
+                // Every 9-bit grid index in both halves, every raw sign byte, every scale nibble.
+                for (std::size_t half = 0; half < 2; ++half) {
+                    const auto slot  = 2 * octet + half;
+                    const auto index9 = (2 * code + half) & 511;
+                    block[2 + slot]  = std::byte(index9 & 255);
+                    const auto shift = slot % 8;
+                    block[66 + slot / 8] = std::byte((byte(block, 66 + slot / 8) & ~(1U << shift)) |
+                                                     ((index9 >> 8) << shift));
+                }
+                block[74 + octet] = std::byte((code * 37 + index) & 255);
+                block[106 + octet % 4] = std::byte((index * 4 + octet) & 255);
+            } else if (format == QType::GGUF_IQ1_M) {
                 block[octet]     = std::byte(code & 255);
                 const auto high  = ((code >> 8) & 7) | ((code & 1) << 3);
                 const auto shift = 4 * (octet % 2);
@@ -275,7 +372,9 @@ void check_one_hot(QType format) {
         }
         input[column] = 0;
     }
-    require(observed_non_bf16, "one-hot fixture failed to distinguish weight BF16 narrowing");
+    // MXFP4 weights are FP4 codes times powers of two, which BF16 represents exactly.
+    require(observed_non_bf16 || format == QType::GGUF_MXFP4,
+            "one-hot fixture failed to distinguish weight BF16 narrowing");
     set_scale(format, weights, 1);
     for (const std::uint16_t bits : {0x7F7F, 0xFF7F}) {
         input[255] = bits;
@@ -293,9 +392,9 @@ void check_all_finite_bf16(QType format) {
     constexpr std::size_t columns = 65536;
     auto storage                  = make_weights(format, 1, columns);
     auto weights                  = std::span(storage).subspan(1, storage.size() - 2);
-    const auto shape              = gguf_block_shape(format);
-    for (std::size_t offset = 0; offset < weights.size(); offset += shape.bytes) {
-        set_scale(format, weights.subspan(offset, shape.bytes), 1);
+    const auto shape              = super_bytes(format);
+    for (std::size_t offset = 0; offset < weights.size(); offset += shape) {
+        set_scale(format, weights.subspan(offset, shape), 1);
     }
     std::vector<std::uint16_t> input(columns);
     for (std::size_t bits = 0; bits < columns; ++bits) {
@@ -321,7 +420,7 @@ void check_validation() {
     const auto encoded    = std::span(weights).first(66);
     const auto activation = std::span(input).first(256);
     const auto result     = std::span(output).first(1);
-    for (const auto unsupported : {QType::FP32, QType::GGUF_IQ1_S, QType::GGUF_IQ2_S,
+    for (const auto unsupported : {QType::FP32, QType::GGUF_IQ1_S, QType::GGUF_Q6_K,
                                    QType::GGUF_Q8_0, static_cast<QType>(65535)}) {
         rejects([&] { gguf_projection_tile_avx2(unsupported, encoded, activation, result); });
     }
@@ -395,7 +494,9 @@ int main(int argc, char** argv) {
         const FloatEnvironment environment;
         _mm_setcsr(environment.original & ~(0x6000U | 0x8000U | 0x0040U));
         check_float_environment();
-        for (const auto format : {QType::GGUF_IQ1_M, QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS}) {
+        for (const auto format : {QType::GGUF_IQ1_M, QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS,
+                                  QType::GGUF_IQ2_S, QType::GGUF_IQ3_XXS, QType::GGUF_IQ3_S,
+                                  QType::GGUF_MXFP4}) {
             for (const std::size_t columns : {256, 512, 768, 2304, 5120}) {
                 for (const std::size_t rows : {1, 2, 7, 8, 9, 17}) {
                     check_shape(format, rows, columns);

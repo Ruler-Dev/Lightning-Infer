@@ -57,7 +57,9 @@ Weight host_view(const Matrix& matrix) {
 
 bool canonical_format(QType format) {
     return format == QType::GGUF_IQ1_M || format == QType::GGUF_IQ2_XXS ||
-           format == QType::GGUF_IQ2_XS;
+           format == QType::GGUF_IQ2_XS || format == QType::GGUF_IQ2_S ||
+           format == QType::GGUF_IQ3_XXS || format == QType::GGUF_IQ3_S ||
+           format == QType::GGUF_MXFP4;
 }
 
 std::vector<float> expert_input(int hidden, int tokens, bool zero) {
@@ -367,7 +369,9 @@ Matrix synthetic(int rows, int columns, int seed, QType format = QType::GGUF_Q8_
         for (std::size_t code = 0; code < block.bytes; ++code) {
             bytes[offset + code] = std::byte((offset * 7 + code * 13 + seed) % 256);
         }
-        if (format == QType::GGUF_IQ1_M) {
+        if (format == QType::GGUF_MXFP4) {
+            bytes[offset] = std::byte{120}; // E8M0 scale 2^-8
+        } else if (format == QType::GGUF_IQ1_M) {
             for (int part = 0; part < 4; ++part) {
                 std::uint16_t word;
                 auto* packed = bytes.data() + offset + 48 + 2 * part;
@@ -540,11 +544,17 @@ int main(int argc, char** argv) {
             qualify(synthetic(256, 256, 1, format), synthetic(256, 256, 7, format),
                     synthetic(256, 256, 13, format), 1, false);
         }
-        const auto unsupported = synthetic(256, 256, 19, QType::GGUF_IQ2_S);
-        qualify(unsupported, unsupported, unsupported, 1, false);
+        // Outside the GPU fast-path gate (generic GPU projection), now inside the canonical CPU
+        // path, whose output must equal the GPU bitwise.
+        for (const auto format : {QType::GGUF_IQ2_S, QType::GGUF_IQ3_XXS, QType::GGUF_IQ3_S,
+                                  QType::GGUF_MXFP4}) {
+            const auto generic = synthetic(256, 256, 19, format);
+            qualify(generic, generic, generic, 1, false);
+        }
+        const auto generic_down = synthetic(256, 256, 19, QType::GGUF_IQ2_S);
         qualify(synthetic(256, 256, 1, QType::GGUF_IQ2_XXS),
                 synthetic(256, 256, 7, QType::GGUF_IQ2_XS), down, 1, false);
-        qualify(gate, up, unsupported, 1, false);
+        qualify(gate, up, generic_down, 1, false);
         qualify(synthetic(2304, 5120, 1, QType::GGUF_Q5_K),
                 synthetic(2304, 5120, 7, QType::GGUF_Q5_K),
                 synthetic(5120, 2304, 13, QType::GGUF_Q5_K), 1, false);

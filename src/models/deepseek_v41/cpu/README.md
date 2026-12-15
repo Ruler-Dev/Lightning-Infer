@@ -10,7 +10,10 @@ gguf_projection_tile_avx2(format, weights, input, output) computes one token
 against 1..8 contiguous expert rows. K = input.size() must be positive and
 divisible by 256; N = output.size() is the tile row count. The weight span is
 exactly N * (K / 256) * block_bytes original row-major GGUF bytes, including
-embedded scales. Only GGUF_IQ1_M, GGUF_IQ2_XXS, GGUF_IQ2_XS are admitted.
+embedded scales. Only GGUF_IQ1_M, GGUF_IQ2_XXS, GGUF_IQ2_XS, GGUF_IQ2_S, GGUF_IQ3_XXS,
+GGUF_IQ3_S and GGUF_MXFP4 are admitted (the canonical path uses the same list; MXFP4 is read
+as 256-value groups of eight 17-byte blocks and reduced with 32 canonical lanes, matching the
+GPU's 32 active lanes for 32-value blocks).
 Weights may be byte-unaligned; input/output need only their natural C++ alignment.
 The three spans must be disjoint. The caller supplies valid accessible spans,
 keeps read operands alive and unchanged, and owns output exclusively during a call.

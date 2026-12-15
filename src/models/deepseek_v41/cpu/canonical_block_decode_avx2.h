@@ -6,6 +6,7 @@
 
 namespace infernix::models::deepseek_v41::cpu::detail {
 
+// Decodes 256 values: one 256-value block, or eight consecutive 32-value MXFP4 blocks.
 using CanonicalBlockDecoderAvx2 = void (*)(const std::byte* encoded_block,
                                           float* decoded_256) noexcept;
 

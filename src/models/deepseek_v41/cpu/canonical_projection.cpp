@@ -186,16 +186,16 @@ std::size_t validate_projection(QType format, std::span<const std::byte> packed_
                                 std::span<const std::uint16_t> input_tk,
                                 std::span<float> output_tn, std::size_t rows_n,
                                 std::size_t columns_k, std::size_t tokens_t, unsigned workers) {
-    if (format != QType::GGUF_IQ1_M && format != QType::GGUF_IQ2_XXS &&
-        format != QType::GGUF_IQ2_XS) {
-        throw std::invalid_argument("canonical projection requires IQ1_M, IQ2_XXS or IQ2_XS");
+    if (!canonical_cpu_format(format)) {
+        throw std::invalid_argument(
+            "canonical projection requires IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S or MXFP4");
     }
     if (!rows_n || !columns_k || columns_k % 256 || !tokens_t || !workers ||
         workers > canonical_projection_max_workers) {
         throw std::invalid_argument(
             "canonical projection requires N,T>0, K divisible by 256 and workers in 1..11");
     }
-    const auto row_bytes    = checked_product(columns_k / 256, gguf_block_shape(format).bytes);
+    const auto row_bytes    = checked_product(columns_k / 256, canonical_superblock_bytes(format));
     const auto weight_bytes = checked_product(rows_n, row_bytes);
     const auto input_count  = checked_product(columns_k, tokens_t);
     const auto output_count = checked_product(rows_n, tokens_t);

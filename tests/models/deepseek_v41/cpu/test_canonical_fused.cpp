@@ -219,12 +219,70 @@ PackedMatrix exhaustive_matrix(QType format) {
                                                               : 64;
     auto matrix               = make_matrix(format, rows, columns, 0x5151U);
     auto bytes                = matrix.bytes();
-    const auto block_bytes    = gguf_block_shape(format).bytes;
+    const auto block_bytes    = block_bytes_256(format);
     constexpr std::array<std::uint16_t, 8> scales{0x2E66, 0x1C00, 0x3C00, 0xA400,
                                                   0x0001, 0x0000, 0x7BFF, 0x8400};
     for (std::size_t block = 0; block < bytes.size() / block_bytes; ++block) {
         auto record = bytes.subspan(block * block_bytes, block_bytes);
-        if (format == QType::GGUF_IQ2_XXS) {
+        if (format == QType::GGUF_MXFP4) {
+            // Every FP4 code pair; E8M0 exponents 0..200 (subnormal 2^-128, 2^-127 and normal
+            // scales without FP32 overflow of the products and sums).
+            for (std::size_t part = 0; part < 8; ++part) {
+                record[17 * part] = std::byte((block * 8 + part) % 201);
+                for (std::size_t value = 0; value < 16; ++value) {
+                    record[17 * part + 1 + value] = std::byte((block * 128 + part * 16 + value) & 255U);
+                }
+            }
+            continue;
+        }
+        if (format == QType::GGUF_IQ2_S) {
+            // Every 10-bit grid index and every raw sign byte; all scale nibbles.
+            for (std::size_t octet = 0; octet < 32; ++octet) {
+                const auto counter = block * 32 + octet;
+                const auto index   = counter & 1023U;
+                record[2 + octet]  = std::byte(index & 255U);
+                record[34 + octet] = std::byte((counter * 7 + (counter >> 10)) & 255U);
+                auto& high = record[66 + octet / 4];
+                high = std::byte((std::to_integer<std::uint32_t>(high) & ~(3U << (2 * (octet % 4)))) |
+                                 ((index >> 8) << (2 * (octet % 4))));
+            }
+            for (std::size_t group = 0; group < 8; ++group) {
+                record[74 + group] = std::byte((block * 8 + group * 7) & 255U);
+            }
+        } else if (format == QType::GGUF_IQ3_XXS) {
+            // Every grid byte in both halves of an octet, every 7-bit sign index, all scales.
+            for (std::size_t group = 0; group < 8; ++group) {
+                std::uint32_t high = static_cast<std::uint32_t>((block + group) & 15U) << 28;
+                for (std::size_t octet = 0; octet < 4; ++octet) {
+                    const auto counter = (block * 8 + group) * 4 + octet;
+                    record[2 + 8 * group + 2 * octet] = std::byte(counter & 255U);
+                    record[3 + 8 * group + 2 * octet] = std::byte((counter * 3 + 1) & 255U);
+                    high |= static_cast<std::uint32_t>((counter >> 8) & 127U) << (7 * octet);
+                }
+                for (std::size_t part = 0; part < 4; ++part) {
+                    record[66 + 4 * group + part] = std::byte((high >> (8 * part)) & 255U);
+                }
+            }
+        } else if (format == QType::GGUF_IQ3_S) {
+            // Every 9-bit grid index in both octet halves, every raw sign byte, all scales.
+            for (std::size_t group = 0; group < 8; ++group) {
+                std::uint32_t high = 0;
+                for (std::size_t slot = 0; slot < 8; ++slot) {
+                    const auto counter = (block * 8 + group) * 8 + slot;
+                    const auto index   = (counter + (slot % 2) * 256) & 511U;
+                    record[2 + 8 * group + slot] = std::byte(index & 255U);
+                    high |= static_cast<std::uint32_t>(index >> 8) << slot;
+                }
+                record[66 + group] = std::byte(high);
+                for (std::size_t octet = 0; octet < 4; ++octet) {
+                    const auto counter = (block * 8 + group) * 4 + octet;
+                    record[74 + 4 * group + octet] = std::byte((counter * 5 + (counter >> 9)) & 255U);
+                }
+            }
+            for (std::size_t pair = 0; pair < 4; ++pair) {
+                record[106 + pair] = std::byte((block * 4 + pair * 37) & 255U);
+            }
+        } else if (format == QType::GGUF_IQ2_XXS) {
             for (std::size_t group = 0; group < 8; ++group) {
                 std::uint32_t high = static_cast<std::uint32_t>((block + group) & 15U) << 28;
                 for (std::size_t octet = 0; octet < 4; ++octet) {
@@ -247,6 +305,7 @@ PackedMatrix exhaustive_matrix(QType format) {
                 record[66 + pair] = std::byte((block * 8 + pair * 7) & 255U);
             }
         } else {
+            require(format == QType::GGUF_IQ1_M, "exhaustive fixture format");
             for (std::size_t octet = 0; octet < 32; ++octet) {
                 const auto counter = block * 32 + octet;
                 record[octet]      = std::byte(counter & 255U);
@@ -312,8 +371,8 @@ void projection_cases() {
         const auto codes = exhaustive_matrix(format);
         for (const std::size_t tokens : {1, 2, 3, 4, 5}) {
             const auto input = make_input(codes.columns, tokens);
-            const auto expected =
-                projection_oracle(decode_matrix(codes), input, codes.rows, codes.columns, tokens);
+            const auto expected = projection_oracle(decode_matrix(codes), input, codes.rows,
+                                                    codes.columns, tokens, lane_stride(format));
             exact(tile_projection(codes, input, tokens, 1, true), expected);
             check_fused_projection(codes, input, tokens, expected, {1, 5, 11});
         }
@@ -326,8 +385,8 @@ void projection_cases() {
                                                     static_cast<std::uint32_t>(0x777U + rows));
                     for (std::size_t tokens = 1; tokens <= 7; tokens += 3) {
                         const auto input = make_input(columns, tokens);
-                        const auto expected =
-                            projection_oracle(decode_matrix(matrix), input, rows, columns, tokens);
+                        const auto expected = projection_oracle(
+                            decode_matrix(matrix), input, rows, columns, tokens, lane_stride(format));
                         check_fused_projection(matrix, input, tokens, expected, {1, 3, 11});
                     }
                 }
@@ -354,37 +413,44 @@ void projection_cases() {
 // The basis/subnormal/cancellation fixtures of the tile suite, through the fused path.
 void basis_and_subnormals() {
     for (const auto format : formats) {
+        const auto stride = lane_stride(format);
         auto matrix = make_matrix(format, 1, 256);
         set_scale(format, matrix.bytes(), 0x3800);
+        if (format == QType::GGUF_MXFP4) { // value 0 must be nonzero for the subnormal probe
+            matrix.bytes()[1] = (matrix.bytes()[1] & std::byte{0xF0}) | std::byte{0x02};
+        }
         for (std::size_t first = 0; first < 256; first += 6) {
             const auto count = std::min<std::size_t>(6, 256 - first);
             std::vector<std::uint16_t> input(256 * count);
             for (std::size_t token = 0; token < count; ++token) {
                 input[token * 256 + first + token] = 0x3F80;
             }
-            const auto expected = projection_oracle(decode_matrix(matrix), input, 1, 256, count);
+            const auto expected =
+                projection_oracle(decode_matrix(matrix), input, 1, 256, count, stride);
             check_fused_projection(matrix, input, count, expected, {1, 2});
         }
         std::vector<std::uint16_t> input(256);
         for (const std::uint16_t value : {std::uint16_t{1}, std::uint16_t{0x8001}}) {
             input[0]            = value;
-            const auto expected = projection_oracle(decode_matrix(matrix), input, 1, 256, 1);
+            const auto expected = projection_oracle(decode_matrix(matrix), input, 1, 256, 1, stride);
             check_fused_projection(matrix, input, 1, expected, {1});
             const auto bits = std::bit_cast<std::uint32_t>(expected[0]) & 0x7FFFFFFFU;
             require(bits != 0 && bits < 0x00800000U, "subnormal fixture is ineffective");
         }
-        std::fill(matrix.bytes().begin(), matrix.bytes().end(), std::byte{0});
+        std::fill(matrix.bytes().begin(), matrix.bytes().end(),
+                  std::byte{format == QType::GGUF_MXFP4 ? std::uint8_t{0x22} : std::uint8_t{0}});
         set_scale(format, matrix.bytes(), 0x3C00);
         input.assign(256, 0);
         input[0]            = 0x3F80;
         input[32]           = 0x3080;
         input[64]           = 0xBF80;
-        const auto expected = projection_oracle(decode_matrix(matrix), input, 1, 256, 1);
-        require(expected[0] != 0, "64-lane association fixture is ineffective");
+        const auto expected = projection_oracle(decode_matrix(matrix), input, 1, 256, 1, stride);
+        // 64 lanes keep the 2^-30 term; MXFP4's canonical 32-lane order cancels it.
+        require((expected[0] != 0) == (stride == 64), "lane association fixture is ineffective");
         check_fused_projection(matrix, input, 1, expected, {1});
         // Signed zero: all-zero input gives +0 from +0 accumulators.
         input.assign(256, 0x8000);
-        const auto zero = projection_oracle(decode_matrix(matrix), input, 1, 256, 1);
+        const auto zero = projection_oracle(decode_matrix(matrix), input, 1, 256, 1, stride);
         check_fused_projection(matrix, input, 1, zero, {1});
     }
 }
@@ -407,7 +473,7 @@ void projection_rejections() {
     const auto valid_input  = std::span(input).first(256);
     const auto valid_output = std::span(output).first(1);
     for (const auto format :
-         {QType::BF16, QType::GGUF_Q8_0, QType::GGUF_IQ1_S, QType::GGUF_IQ2_S}) {
+         {QType::BF16, QType::GGUF_Q8_0, QType::GGUF_IQ1_S, QType::GGUF_Q6_K}) {
         invoke(format, weights, valid_input, valid_output, 1, 256, 1);
     }
     const auto format = matrix.format;
@@ -476,12 +542,18 @@ void expert_cases() {
         }
     }
     // Full model shape, each uniform class and the real mixed classes, T = 1, 3 and 5.
-    const std::array<std::array<QType, 3>, 5> classes{
+    // The last four are DeepSeek-V4.1-Flash-1214 UD-Q2_K_XL style mixes (IQ2_S/IQ3_XXS gate/up,
+    // IQ3_S/IQ3_XXS/MXFP4/IQ2_XXS down).
+    const std::array<std::array<QType, 3>, 9> classes{
         std::array{QType::GGUF_IQ1_M, QType::GGUF_IQ1_M, QType::GGUF_IQ1_M},
         std::array{QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XXS},
         std::array{QType::GGUF_IQ2_XS, QType::GGUF_IQ2_XS, QType::GGUF_IQ2_XS},
         std::array{QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XXS, QType::GGUF_IQ1_M},
-        std::array{QType::GGUF_IQ2_XS, QType::GGUF_IQ2_XS, QType::GGUF_IQ2_XXS}};
+        std::array{QType::GGUF_IQ2_XS, QType::GGUF_IQ2_XS, QType::GGUF_IQ2_XXS},
+        std::array{QType::GGUF_IQ2_S, QType::GGUF_IQ2_S, QType::GGUF_IQ3_S},
+        std::array{QType::GGUF_IQ3_XXS, QType::GGUF_IQ3_XXS, QType::GGUF_IQ3_XXS},
+        std::array{QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XXS, QType::GGUF_MXFP4},
+        std::array{QType::GGUF_IQ2_S, QType::GGUF_IQ2_XS, QType::GGUF_IQ2_XXS}};
     for (std::size_t index = 0; index < classes.size(); ++index) {
         const auto& formats_of = classes[index];
         const auto gate =
@@ -569,7 +641,7 @@ void batch_reuse_boundary_cases() {
     for (std::size_t format_index = 0; format_index < formats.size(); ++format_index) {
         for (const std::size_t columns : {2560, 2816}) {
             auto matrix = make_matrix(formats[format_index], 17, columns, 0xB471U);
-            const auto block_bytes = gguf_block_shape(matrix.format).bytes;
+            const auto block_bytes = block_bytes_256(matrix.format);
             const auto row_bytes = matrix.bytes().size() / matrix.rows;
             for (std::size_t block = 0; block < matrix.bytes().size(); block += block_bytes) {
                 set_scale(matrix.format, matrix.bytes().subspan(block, block_bytes), 0x2800);
@@ -582,7 +654,7 @@ void batch_reuse_boundary_cases() {
             for (const std::size_t tokens : {1, 2, 3, 4, 5}) {
                 const auto input = make_input(columns, tokens);
                 const auto expected = projection_oracle(decoded, input, matrix.rows, columns,
-                                                         tokens);
+                                                         tokens, lane_stride(matrix.format));
                 check_fused_projection(matrix, input, tokens, expected, {1});
                 std::vector<float> widened(input.size());
                 for (std::size_t index = 0; index < input.size(); ++index) {
@@ -633,8 +705,10 @@ void batch_reuse_boundary_cases() {
                                               up.bytes().size() / up.rows};
         for (const std::size_t tokens : {1, 2, 3, 4, 5}) {
             const auto input = make_input(256, tokens);
-            const auto gates = projection_oracle(decode_matrix(gate), input, 65, 256, tokens);
-            const auto ups = projection_oracle(decode_matrix(up), input, 65, 256, tokens);
+            const auto gates = projection_oracle(decode_matrix(gate), input, 65, 256, tokens,
+                                                 lane_stride(gate.format));
+            const auto ups = projection_oracle(decode_matrix(up), input, 65, 256, tokens,
+                                               lane_stride(up.format));
             std::vector<float> widened(input.size());
             for (std::size_t index = 0; index < input.size(); ++index) {
                 widened[index] = scalar_widen(input[index]);
@@ -851,6 +925,14 @@ QType ggml_format(std::uint32_t type) {
         return QType::GGUF_IQ2_XS;
     case 29:
         return QType::GGUF_IQ1_M;
+    case 18:
+        return QType::GGUF_IQ3_XXS;
+    case 21:
+        return QType::GGUF_IQ3_S;
+    case 22:
+        return QType::GGUF_IQ2_S;
+    case 39:
+        return QType::GGUF_MXFP4;
     default:
         throw std::runtime_error("unexpected expert tensor type");
     }
@@ -860,7 +942,7 @@ PackedMatrix read_rows(const GgufTensor& tensor, std::size_t expert, std::size_t
     const auto format    = ggml_format(tensor.type);
     const auto columns   = static_cast<std::size_t>(tensor.dims.at(0));
     const auto all_rows  = static_cast<std::size_t>(tensor.dims.at(1));
-    const auto row_bytes = columns / 256 * gguf_block_shape(format).bytes;
+    const auto row_bytes = columns / 256 * block_bytes_256(format);
     require(expert < tensor.dims.at(2) && rows <= all_rows, "expert outside tensor");
     PackedMatrix matrix{format, rows, columns, std::vector<std::byte>(rows * row_bytes + 2)};
     std::ifstream file(tensor.path, std::ios::binary);
@@ -907,8 +989,9 @@ void real_cases(std::span<char*> paths) {
                 const auto matrix = read_rows(*matrix_tensor, expert, 128);
                 for (const std::size_t tokens : {1, 2}) {
                     const auto input    = realistic_input(matrix.columns, tokens, 0x5EED + tokens);
-                    const auto expected = projection_oracle(decode_matrix(matrix), input,
-                                                            matrix.rows, matrix.columns, tokens);
+                    const auto expected =
+                        projection_oracle(decode_matrix(matrix), input, matrix.rows,
+                                          matrix.columns, tokens, lane_stride(matrix.format));
                     exact(tile_projection(matrix, input, tokens, 4, true), expected);
                     check_fused_projection(matrix, input, tokens, expected, {1, 11});
                     ++projections;

@@ -40,16 +40,14 @@ std::size_t checked_product(std::size_t first, std::size_t second) {
 }
 
 std::span<const std::byte> packed_view(const Weight& weight) {
-    if ((weight.qtype != QType::GGUF_IQ1_M && weight.qtype != QType::GGUF_IQ2_XXS &&
-         weight.qtype != QType::GGUF_IQ2_XS) ||
-        weight.layout != QuantLayout::GgufBlocks || weight.n <= 0 || weight.k <= 0 ||
+    if (!canonical_cpu_format(weight.qtype) || weight.layout != QuantLayout::GgufBlocks || weight.n <= 0 || weight.k <= 0 ||
         weight.k % 256 || !weight.payload || !weight.qdata || weight.scales || weight.qhigh ||
         weight.high_plane_bytes) {
         throw std::invalid_argument(
-            "canonical expert requires original packed IQ1_M/IQ2 weight views");
+            "canonical expert requires original packed IQ1_M/IQ2/IQ3/MXFP4 weight views");
     }
     const auto row_bytes = checked_product(static_cast<std::size_t>(weight.k) / 256,
-                                           gguf_block_shape(weight.qtype).bytes);
+                                           canonical_superblock_bytes(weight.qtype));
     const auto bytes     = checked_product(static_cast<std::size_t>(weight.n), row_bytes);
     const auto parent    = reinterpret_cast<std::uintptr_t>(weight.payload);
     const auto begin     = reinterpret_cast<std::uintptr_t>(weight.qdata);

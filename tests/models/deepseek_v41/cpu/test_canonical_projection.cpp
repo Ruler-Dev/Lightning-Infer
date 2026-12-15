@@ -51,7 +51,8 @@ void check_projection(const PackedMatrix& matrix, std::span<const std::uint16_t>
     const auto original_weights = matrix.storage;
     const std::vector<std::uint16_t> original_input(input.begin(), input.end());
     const auto decoded  = decode_matrix(matrix);
-    const auto expected = projection_oracle(decoded, input, matrix.rows, matrix.columns, tokens);
+    const auto expected = projection_oracle(decoded, input, matrix.rows, matrix.columns, tokens,
+                                            lane_stride(matrix.format));
     std::vector<float> storage(matrix.rows * tokens + 2, canary);
     const auto output = std::span(storage).subspan(1, expected.size());
     canonical_projection_avx2(matrix.format, matrix.bytes(), input, output, matrix.rows,
@@ -104,6 +105,9 @@ void basis_and_subnormals() {
     for (const auto format : formats) {
         auto matrix = make_matrix(format, 1, 256);
         set_scale(format, matrix.bytes(), 0x3800);
+        if (format == QType::GGUF_MXFP4) { // value 0 must be nonzero for the subnormal probe
+            matrix.bytes()[1] = (matrix.bytes()[1] & std::byte{0xF0}) | std::byte{0x02};
+        }
         for (std::size_t first = 0; first < 256; first += 6) {
             const auto count = std::min<std::size_t>(6, 256 - first);
             std::vector<std::uint16_t> input(256 * count);
@@ -125,22 +129,33 @@ void basis_and_subnormals() {
         input[0] = 0x8001;
         check_projection(matrix, input, 1);
 
-        std::fill(matrix.bytes().begin(), matrix.bytes().end(), std::byte{0});
+        // MXFP4 codes 0 and 8 are zero: use code 2 (1.0) so every weight is the same nonzero value.
+        std::fill(matrix.bytes().begin(), matrix.bytes().end(),
+                  std::byte{format == QType::GGUF_MXFP4 ? std::uint8_t{0x22} : std::uint8_t{0}});
         set_scale(format, matrix.bytes(), 0x3C00);
         input.assign(256, 0);
         input[0]            = 0x3F80;
         input[32]           = 0x3080;
         input[64]           = 0xBF80;
         const auto decoded  = decode_matrix(matrix);
-        const auto expected = projection_oracle(decoded, input, 1, 256, 1);
-        require(expected[0] != 0, "64-lane association fixture is ineffective");
+        const auto expected = projection_oracle(decoded, input, 1, 256, 1, lane_stride(format));
+        // A 64-lane block keeps 1 and -1 in different lanes (result 2^-30 survives), whereas a
+        // 32-lane association cancels them first; MXFP4's canonical order is the 32-lane one.
         std::array<float, 32> wrong_lanes{};
         for (std::size_t column = 0; column < 256; ++column) {
             wrong_lanes[column % 32] = rn_add(wrong_lanes[column % 32],
                                               rn_mul(decoded[column], bf16_value(input[column])));
         }
-        require(reduction_tree(wrong_lanes.data()) == 0,
-                "32-lane cancellation fixture is ineffective");
+        if (format == QType::GGUF_MXFP4) {
+            require(expected[0] == reduction_tree(wrong_lanes.data()),
+                    "MXFP4 32-lane association fixture mismatch");
+            const auto as_64 = projection_oracle(decoded, input, 1, 256, 1, 64);
+            require(as_64[0] != expected[0], "MXFP4 64/32-lane fixture is ineffective");
+        } else {
+            require(expected[0] != 0, "64-lane association fixture is ineffective");
+            require(reduction_tree(wrong_lanes.data()) == 0,
+                    "32-lane cancellation fixture is ineffective");
+        }
         check_projection(matrix, input, 1);
     }
 }
@@ -164,8 +179,8 @@ void projection_rejections() {
     };
     const auto valid_input  = std::span(input).first(256);
     const auto valid_output = std::span(output).first(1);
-    for (const auto format : {QType::BF16, QType::GGUF_Q8_0, QType::GGUF_IQ1_S, QType::GGUF_IQ2_S,
-                              QType::GGUF_IQ3_XXS, static_cast<QType>(65535)}) {
+    for (const auto format : {QType::BF16, QType::GGUF_Q8_0, QType::GGUF_IQ1_S, QType::GGUF_IQ4_NL,
+                              QType::GGUF_Q5_K, QType::GGUF_Q6_K, static_cast<QType>(65535)}) {
         invoke(format, weights, valid_input, valid_output, 1, 256, 1);
     }
     const auto format = matrix.format;
@@ -346,7 +361,7 @@ void expert_rejections() {
         auto invalid = valid;
         switch (mutation) {
         case 0:
-            invalid.qtype = QType::GGUF_IQ2_S;
+            invalid.qtype = QType::GGUF_Q6_K;
             break;
         case 1:
             invalid.layout = QuantLayout::RowSplit;

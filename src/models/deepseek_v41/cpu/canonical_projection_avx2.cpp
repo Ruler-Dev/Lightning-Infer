@@ -35,9 +35,10 @@ void canonical_projection_tile_avx2_unchecked(QType format, const std::byte* pac
     constexpr std::size_t tile_tokens = 6;
     constexpr std::size_t lanes       = 64;
     const auto decoder = fast_blocks ? canonical_block_decoder_avx2_unchecked(format) : nullptr;
-    const auto block                  = gguf_block_shape(format);
+    const auto block_bytes            = canonical_superblock_bytes(format); // 256 values
+    const auto lane_stride            = canonical_lane_stride(format);      // 64, MXFP4 32
     const auto blocks_per_row         = columns / 256;
-    const auto row_bytes              = blocks_per_row * block.bytes;
+    const auto row_bytes              = blocks_per_row * block_bytes;
     alignas(32) float activation[tile_tokens][256];
     alignas(32) std::array<float, 256> decoded;
     alignas(32) float partials[tile_rows][tile_tokens][lanes];
@@ -60,16 +61,17 @@ void canonical_projection_tile_avx2_unchecked(QType format, const std::byte* pac
             }
             for (std::size_t row = 0; row < rows; ++row) {
                 const auto* packed_block =
-                    packed_rows + row * row_bytes + block_index * block.bytes;
+                    packed_rows + row * row_bytes + block_index * block_bytes;
                 if (decoder) {
                     decoder(packed_block, decoded.data());
                 } else {
-                    ops::gguf::decode_blocks(format, {packed_block, block.bytes}, decoded);
+                    ops::gguf::decode_blocks(format, {packed_block, block_bytes}, decoded);
                 }
+                // Lanes at or above the stride (MXFP4: 32..63) are never accumulated and stay +0.
                 for (std::size_t token = 0; token < token_count; ++token) {
-                    for (std::size_t lane = 0; lane < lanes; lane += 8) {
+                    for (std::size_t lane = 0; lane < lane_stride; lane += 8) {
                         auto sums = _mm256_load_ps(partials[row][token] + lane);
-                        for (std::size_t value = lane; value < 256; value += lanes) {
+                        for (std::size_t value = lane; value < 256; value += lane_stride) {
                             const auto products =
                                 _mm256_mul_ps(_mm256_load_ps(decoded.data() + value),
                                               _mm256_load_ps(activation[token] + value));

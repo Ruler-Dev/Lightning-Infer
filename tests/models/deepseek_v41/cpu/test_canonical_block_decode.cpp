@@ -75,6 +75,7 @@ void equal_bits(float actual, float expected, QType format, std::string_view lab
 }
 
 std::uint32_t stored_half(QType format, std::span<const std::byte> block) {
+    if (format == QType::GGUF_MXFP4) { return 0; } // E8M0 scales: the FP64 oracle covers all 256
     if (format != QType::GGUF_IQ1_M) { return read_word(block, 0); }
     std::uint32_t result = 0;
     for (std::size_t nibble = 0; nibble < 4; ++nibble) {
@@ -87,8 +88,8 @@ void check_block(QType format, std::span<const std::byte> block, std::string_vie
                  std::size_t output_offset = 1) {
     const auto decoder = canonical_block_decoder_avx2_unchecked(format);
     require(decoder != nullptr, "routed format has no candidate");
-    require(block.size() == gguf_block_shape(format).bytes, "invalid fixture block size");
-    std::array<std::byte, 74> original{};
+    require(block.size() == block_bytes_256(format), "invalid fixture block size");
+    std::array<std::byte, 136> original{};
     std::copy(block.begin(), block.end(), original.begin());
     alignas(32) std::array<float, values_per_block + 16> guarded;
     guarded.fill(std::bit_cast<float>(canary_bits));
@@ -120,7 +121,7 @@ void check_block(QType format, std::span<const std::byte> block, std::string_vie
 }
 
 std::vector<std::byte> random_blocks(QType format, std::size_t count, std::uint32_t seed) {
-    const auto block_bytes = gguf_block_shape(format).bytes;
+    const auto block_bytes = block_bytes_256(format);
     std::vector<std::byte> packed(count * block_bytes);
     for (auto& value : packed) {
         seed  = seed * 1664525U + 1013904223U;
@@ -134,13 +135,69 @@ std::vector<std::byte> random_blocks(QType format, std::size_t count, std::uint3
 }
 
 void code_cases(QType format) {
-    const std::size_t count = format == QType::GGUF_IQ1_M ? 2048
-                             : format == QType::GGUF_IQ2_XS ? 512 : 256;
-    std::array<std::byte, 74> storage{};
-    const auto block = std::span(storage).first(gguf_block_shape(format).bytes);
+    const std::size_t count = format == QType::GGUF_IQ1_M  ? 2048
+                              : format == QType::GGUF_IQ2_S ? 1024
+                              : format == QType::GGUF_IQ2_XS || format == QType::GGUF_IQ3_S ? 512
+                                                                                             : 256;
+    std::array<std::byte, 136> storage{};
+    const auto block = std::span(storage).first(block_bytes_256(format));
     for (std::size_t code = 0; code < count; ++code) {
         for (unsigned variant = 0; variant < 2; ++variant) {
-            if (format == QType::GGUF_IQ1_M) {
+            if (format == QType::GGUF_MXFP4) {
+                // code = E8M0 exponent of every block; all 16 FP4 codes in both nibbles.
+                for (std::size_t part = 0; part < 8; ++part) {
+                    block[17 * part] = std::byte(code);
+                    for (std::size_t value = 0; value < 16; ++value) {
+                        block[17 * part + 1 + value] = std::byte(
+                            ((value + part + variant) & 15U) | (((value + 3 * part + code) & 15U) << 4));
+                    }
+                }
+                check_block(format, block, "all E8M0 exponents and FP4 codes");
+                continue;
+            }
+            if (format == QType::GGUF_IQ2_S) {
+                for (std::size_t group = 0; group < 8; ++group) {
+                    std::uint32_t high = 0;
+                    for (std::size_t octet = 0; octet < 4; ++octet) {
+                        const auto index = (code + 97 * octet + 389 * group * variant) & 1023U;
+                        block[2 + 4 * group + octet]  = std::byte(index & 255U);
+                        block[34 + 4 * group + octet] = std::byte((code + 37 * variant + 13 * octet) & 255U);
+                        high |= (index >> 8) << (2 * octet);
+                    }
+                    block[66 + group] = std::byte(high);
+                    block[74 + group] = std::byte(((code + group + variant) & 15U) |
+                                                   (((code + group + variant + 1) & 15U) << 4));
+                }
+            } else if (format == QType::GGUF_IQ3_XXS) {
+                for (std::size_t group = 0; group < 8; ++group) {
+                    std::uint32_t high = ((code + group + variant) & 15U) << 28;
+                    for (std::size_t octet = 0; octet < 4; ++octet) {
+                        block[2 + 8 * group + 2 * octet] = std::byte(code);
+                        block[3 + 8 * group + 2 * octet] = std::byte((code + 41 * octet + group) & 255U);
+                        high |= ((code + 37 * variant + 13 * octet) & 127U) << (7 * octet);
+                    }
+                    write_word(block, 66 + 4 * group, high & 65535U);
+                    write_word(block, 68 + 4 * group, high >> 16);
+                }
+            } else if (format == QType::GGUF_IQ3_S) {
+                for (std::size_t group = 0; group < 8; ++group) {
+                    std::uint32_t high = 0;
+                    for (std::size_t slot = 0; slot < 8; ++slot) {
+                        const auto index = (code + 131 * slot * variant + 7 * group) & 511U;
+                        block[2 + 8 * group + slot] = std::byte(index & 255U);
+                        high |= (index >> 8) << slot;
+                    }
+                    block[66 + group] = std::byte(high);
+                    for (std::size_t octet = 0; octet < 4; ++octet) {
+                        block[74 + 4 * group + octet] =
+                            std::byte((code + 37 * variant + 13 * octet + group) & 255U);
+                    }
+                }
+                for (std::size_t pair = 0; pair < 4; ++pair) {
+                    block[106 + pair] = std::byte(((code + 2 * pair + variant) & 15U) |
+                                                  (((code + 2 * pair + 1) & 15U) << 4));
+                }
+            } else if (format == QType::GGUF_IQ1_M) {
                 for (std::size_t word = 0; word < 4; ++word) {
                     std::uint32_t local = 0;
                     for (std::size_t field = 0; field < 4; ++field) {
@@ -183,9 +240,20 @@ void code_cases(QType format) {
 
 void header_cases(QType format) {
     auto storage = random_blocks(format, 1, 0xD541U);
-    for (std::uint32_t half = 0; half <= 65535U; ++half) {
-        set_scale(format, storage, static_cast<std::uint16_t>(half));
-        check_block(format, storage, "all 65536 embedded half headers including NaNs/infinities");
+    if (format == QType::GGUF_MXFP4) {
+        for (std::uint32_t exponent = 0; exponent < 256; ++exponent) {
+            for (std::uint32_t other = 0; other < 256; other += 51) {
+                for (std::size_t part = 0; part < 8; ++part) {
+                    storage[17 * part] = std::byte(part % 2 ? other : exponent);
+                }
+                check_block(format, storage, "all 256 E8M0 exponents including overflow");
+            }
+        }
+    } else {
+        for (std::uint32_t half = 0; half <= 65535U; ++half) {
+            set_scale(format, storage, static_cast<std::uint16_t>(half));
+            check_block(format, storage, "all 65536 embedded half headers including NaNs/infinities");
+        }
     }
     set_scale(format, storage, 0x3C01U);
     for (std::size_t bit = 0; bit < storage.size() * 8; ++bit) {
@@ -196,7 +264,7 @@ void header_cases(QType format) {
 }
 
 void alignment_and_batch_cases(QType format) {
-    const auto block_bytes = gguf_block_shape(format).bytes;
+    const auto block_bytes = block_bytes_256(format);
     const auto fixture     = random_blocks(format, 1, 0xACEDU);
     for (std::size_t offset = 0; offset < 32; ++offset) {
         std::vector<std::byte> packed(offset + block_bytes, std::byte{0xA5});
@@ -222,10 +290,11 @@ void alignment_and_batch_cases(QType format) {
     }
 }
 
-float canonical_seam(const float* decoded, std::span<const std::uint16_t> input) {
+float canonical_seam(const float* decoded, std::span<const std::uint16_t> input,
+                     std::size_t stride) {
     std::array<float, 64> sums{};
-    for (std::size_t lane = 0; lane < sums.size(); ++lane) {
-        for (std::size_t column = lane; column < values_per_block; column += sums.size()) {
+    for (std::size_t lane = 0; lane < stride; ++lane) {
+        for (std::size_t column = lane; column < values_per_block; column += stride) {
             sums[lane] = rn_add(sums[lane], rn_mul(decoded[column], bf16_value(input[column])));
         }
     }
@@ -253,21 +322,22 @@ void seam_cases(QType format) {
     for (std::size_t column = 0; column < values_per_block; ++column) {
         std::array<std::uint16_t, values_per_block> input{};
         input[column] = edges[column % edges.size()];
-        const auto oracle = projection_oracle(expected, input, 1, values_per_block, 1)[0];
-        equal_bits(canonical_seam(actual.data(), input), oracle, format,
+        const auto oracle =
+            projection_oracle(expected, input, 1, values_per_block, 1, lane_stride(format))[0];
+        equal_bits(canonical_seam(actual.data(), input, lane_stride(format)), oracle, format,
                     "one-hot BF16/FP32 product and canonical reduction seam", column);
     }
     const auto input  = make_input(values_per_block, 1);
-    const auto oracle = projection_oracle(expected, input, 1, values_per_block, 1)[0];
-    const auto result = canonical_seam(actual.data(), input);
+    const auto oracle =
+        projection_oracle(expected, input, 1, values_per_block, 1, lane_stride(format))[0];
+    const auto result = canonical_seam(actual.data(), input, lane_stride(format));
     equal_bits(result, oracle, format, "dense BF16/FP32 reduction seam", 0);
     require(bf16_round(result) == bf16_round(oracle), "downstream BF16 seam mismatch");
 }
 
 template <QType Format>
 void scalar_block(const std::byte* packed, float* output) noexcept {
-    ops::gguf::decode_blocks(Format, {packed, gguf_block_shape(Format).bytes},
-                             {output, values_per_block});
+    ops::gguf::decode_blocks(Format, {packed, block_bytes_256(Format)}, {output, values_per_block});
 }
 
 CanonicalBlockDecoderAvx2 scalar_decoder(QType format) {
@@ -275,6 +345,10 @@ CanonicalBlockDecoderAvx2 scalar_decoder(QType format) {
     case QType::GGUF_IQ1_M: return scalar_block<QType::GGUF_IQ1_M>;
     case QType::GGUF_IQ2_XXS: return scalar_block<QType::GGUF_IQ2_XXS>;
     case QType::GGUF_IQ2_XS: return scalar_block<QType::GGUF_IQ2_XS>;
+    case QType::GGUF_IQ2_S: return scalar_block<QType::GGUF_IQ2_S>;
+    case QType::GGUF_IQ3_XXS: return scalar_block<QType::GGUF_IQ3_XXS>;
+    case QType::GGUF_IQ3_S: return scalar_block<QType::GGUF_IQ3_S>;
+    case QType::GGUF_MXFP4: return scalar_block<QType::GGUF_MXFP4>;
     default: throw std::runtime_error("unsupported benchmark format");
     }
 }
@@ -305,7 +379,7 @@ void benchmark(std::size_t calls) {
     for (const auto format : formats) {
         const auto candidate = canonical_block_decoder_avx2_unchecked(format);
         const auto baseline  = scalar_decoder(format);
-        const auto bytes     = gguf_block_shape(format).bytes;
+        const auto bytes     = block_bytes_256(format);
         for (const std::size_t count : {1, 32, 1024}) {
             const auto packed = random_blocks(format, count, 0xBEEFU);
             std::array<double, 5> old_times;

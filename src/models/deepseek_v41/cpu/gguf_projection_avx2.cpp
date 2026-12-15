@@ -32,7 +32,7 @@ void gguf_projection_tile_avx2_unchecked(QType format, std::span<const std::byte
         for (std::size_t row = 0; row < output.size(); ++row) {
             ops::gguf::decode_blocks(
                 format, weights.subspan(row * row_bytes + block_index * block.bytes, block.bytes),
-                decoded);
+                std::span(decoded).first(block.elements));
             auto sum0 = _mm256_load_ps(partials[row]);
             auto sum1 = _mm256_load_ps(partials[row] + 8);
             auto sum2 = _mm256_load_ps(partials[row] + 16);
