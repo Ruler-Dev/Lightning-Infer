@@ -268,7 +268,10 @@ struct ExpertResidency::Impl {
             options.device_bytes > std::numeric_limits<std::size_t>::max()) {
             throw std::invalid_argument("DeepSeek residency: capacity overflows address space");
         }
-        constexpr std::uint64_t scratch_bytes = 65 * 4096;
+        // One direct read per stored matrix chunk of up to 8 MiB: QD1 throughput on the QLC drive
+        // rises from ~0.2 GB/s at 256 KiB to ~1.3-1.7 GB/s at 4-13 MiB (ssdbench, 2026-12-15).
+        constexpr std::uint64_t read_chunk_pages = 2048;
+        constexpr std::uint64_t scratch_bytes = (read_chunk_pages + 1) * 4096;
         if (largest > std::numeric_limits<std::size_t>::max() - scratch_bytes) {
             throw std::invalid_argument("DeepSeek residency: staging overflows address space");
         }
@@ -410,10 +413,35 @@ struct ExpertResidency::Impl {
         const auto address   = reinterpret_cast<std::uintptr_t>(ring.data());
         auto* aligned        = ring.data() + ((4096 - address % 4096) % 4096);
         std::uint64_t copied = 0, total = 0;
+        // Whole 2 MiB pieces inside the file are read with up to four overlapped reads in flight
+        // (QD4: ~2.1-2.3 GB/s on this drive versus ~0.3 GB/s serial); the tail uses the serial path.
+        constexpr std::uint64_t piece = 2ULL << 20;
+        const auto end = matrix.offset + matrix.bytes;
+        std::vector<std::uint64_t> pieces;
+        auto at = matrix.offset / 4096 * 4096;
+        while (at < end && at + piece <= extent) {
+            pieces.push_back(at);
+            at += piece;
+        }
+        if (!pieces.empty()) {
+            const auto slots = (ring.size() - 4096) / piece;
+            file.read_direct_blocks(
+                pieces, static_cast<std::size_t>(piece),
+                {aligned, static_cast<std::size_t>(slots * piece)},
+                [&](std::size_t index, std::span<const std::byte> data) {
+                    const auto begin = pieces[index];
+                    const auto low = std::max(begin, matrix.offset);
+                    const auto high = std::min(begin + piece, end);
+                    std::memcpy(destination + (low - matrix.offset), data.data() + (low - begin),
+                                static_cast<std::size_t>(high - low));
+                });
+            total += pieces.size() * piece;
+            copied = std::min(at, end) - matrix.offset;
+        }
         while (copied < matrix.bytes) {
             const auto at = matrix.offset + copied, block = at / 4096 * 4096;
             const auto skip      = at - block;
-            const auto wanted    = std::min(matrix.bytes - copied, 64 * 4096 - skip);
+            const auto wanted    = std::min(matrix.bytes - copied, (ring.size() - 4096) - skip);
             const auto requested = (skip + wanted + 4095) / 4096 * 4096;
             const auto received =
                 file.read_direct(block, {aligned, static_cast<std::size_t>(requested)});

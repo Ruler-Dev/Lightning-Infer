@@ -344,9 +344,11 @@ def prepare(hf_dir: Path, gguf: Path, engram: Path | None):
                   | {t["file"] for t in tables})
     file_records = []
     for index, file in enumerate(src.files):
+        # A metadata-only first shard ends before its aligned data offset.
+        header_bytes = min(file.data_offset, file.file_bytes)
         with file.path.open("rb") as stream:
-            header = stream.read(file.data_offset)
-        file_records.append({"path": str(file.path), "bytes": file.file_bytes, "header_bytes": file.data_offset,
+            header = stream.read(header_bytes)
+        file_records.append({"path": str(file.path), "bytes": file.file_bytes, "header_bytes": header_bytes,
                              "header_sha256": hashlib.sha256(header).hexdigest(),
                              "header_fnv1a64": fnv1a64(header)})
     storage = {"version": 1, "files": file_records, "experts": experts, "engram": tables}

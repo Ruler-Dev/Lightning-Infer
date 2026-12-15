@@ -76,7 +76,7 @@ GgufStorage::GgufStorage(const artifact::Json& resource, const TextConfig& confi
         const auto parsed = std::from_chars(fingerprint.data(), fingerprint.data() + fingerprint.size(),
                                             file.header_fingerprint, 16);
         if (!file.path.is_absolute() || !paths.insert(file.path.lexically_normal()).second ||
-            file.header_bytes > 64ULL * 1024 * 1024 || file.header_bytes >= file.bytes ||
+            file.header_bytes > 64ULL * 1024 * 1024 || file.header_bytes > file.bytes ||
             fingerprint.size() != 16 || parsed.ec != std::errc{} ||
             parsed.ptr != fingerprint.data() + fingerprint.size()) {
             throw std::invalid_argument("invalid DeepSeek source file identity");
