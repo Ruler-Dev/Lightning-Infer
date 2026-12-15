@@ -1338,6 +1338,32 @@ int self_test() {
     check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
           "DSPARK_BATCHED=2 rejected");
     values.erase("INFERNIX_DEEPSEEK_DSPARK_BATCHED");
+    // Decode-shaped verification (ProgramToggles::verify_lean).
+    check(deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN") &&
+              deepseek_v41_runtime_switchable(
+                  "INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN_COLUMN_ATTENTION"),
+          "DSPARK_VERIFY_LEAN switchable");
+    check(!base.options.toggles.verify_lean && !base.options.toggles.verify_lean_column_attention,
+          "DSPARK_VERIFY_LEAN defaults to 0");
+    values["INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN"] = "1";
+    {
+        const auto lean = runtime::parse_deepseek_v41_environment(engine, fake);
+        check(lean.options.toggles.verify_lean && !lean.dspark.batched,
+              "DSPARK_VERIFY_LEAN=1 parsed; nothing to verify without a drafter or lookup");
+        check(runtime::deepseek_v41_environment_changes(base.keys, lean.keys).construction.empty(),
+              "DSPARK_VERIFY_LEAN is a runtime change");
+    }
+    values["INFERNIX_DEEPSEEK_LOOKUP_DRAFT"] = "1";
+    {
+        const auto lean = runtime::parse_deepseek_v41_environment(engine, fake);
+        check(lean.dspark.batched && lean.dspark.lookup,
+              "DSPARK_VERIFY_LEAN=1 implies batched rounds for LOOKUP_DRAFT=1");
+    }
+    values.erase("INFERNIX_DEEPSEEK_LOOKUP_DRAFT");
+    values["INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN"] = "2";
+    check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
+          "DSPARK_VERIFY_LEAN=2 rejected");
+    values.erase("INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN");
     check(!base.profile_counters, "PROFILE_COUNTERS defaults to 0");
     check(base.keys.contains("INFERNIX_DEEPSEEK_CPU_WORKERS_1"), "per-segment key recorded");
     check(base.keys.contains("INFERNIX_DEEPSEEK_EXCLUSIVE_TIERS"), "construction key recorded");

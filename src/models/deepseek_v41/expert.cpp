@@ -2,6 +2,8 @@
 
 #include "models/deepseek_v41/ds4_experts.h"
 
+#include "core/device.h"
+
 #include "infernix/ops/moe_gates.h"
 #include "infernix/ops/projection_fp32.h"
 #include "ops/gguf_decode_fast/gemv_v2.h"
@@ -45,7 +47,7 @@ ExpertBlock::ExpertBlock(Weight gate, Weight up, Weight down, float limit, bool 
 }
 
 void ExpertBlock::execute(const Tensor& input, Tensor& gate_up, Tensor& activation, Tensor& output,
-                          cudaStream_t stream, int gemv_v2_mode) const {
+                          cudaStream_t stream, int gemv_v2_mode, bool batch_columns) const {
     if (gemv_v2_mode < 0 || gemv_v2_mode > 2) {
         throw std::invalid_argument("DeepSeek expert: GEMV v2 mode must be 0, 1 or 2");
     }
@@ -96,6 +98,23 @@ void ExpertBlock::execute(const Tensor& input, Tensor& gate_up, Tensor& activati
         if (!ops::detail::try_gguf_gemv_v2(activation, down_, output, stream, mode)) {
             project(activation, down_, output);
         }
+        return;
+    }
+    if (batch_columns && tokens > 1 && tokens <= 6 && hidden >= width) {
+        // gate [W, T] and up [W, T] land in `output` (hidden >= W) and are interleaved into the
+        // per-column [gate | up] layout of gate_up; exact copies, same projections per column.
+        Tensor staged(output.data, DType::FP32, {width, tokens});
+        const auto pitch = std::size_t(2) * width * sizeof(float);
+        for (const auto* weight : {&gate_, &up_}) {
+            project(input, *weight, staged);
+            auto* target = static_cast<float*>(gate_up.data) + (weight == &up_ ? width : 0);
+            CUDA_CHECK(cudaMemcpy2DAsync(target, pitch, staged.data,
+                                         std::size_t(width) * sizeof(float),
+                                         std::size_t(width) * sizeof(float), tokens,
+                                         cudaMemcpyDeviceToDevice, stream));
+        }
+        ops::clamped_swiglu(gate_up, limit_, nullptr, 1, activation, stream);
+        project(activation, down_, output);
         return;
     }
     for (int token = 0; token < tokens; ++token) {

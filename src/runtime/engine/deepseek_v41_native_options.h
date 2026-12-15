@@ -59,6 +59,10 @@ inline DeepSeekDSparkOptions deepseek_v41_dspark_options(
     const auto lookup = environment("INFERNIX_DEEPSEEK_LOOKUP_DRAFT");
     const auto lookup_ngram = environment("INFERNIX_DEEPSEEK_LOOKUP_NGRAM");
     const auto lookup_max = environment("INFERNIX_DEEPSEEK_LOOKUP_MAX");
+    const auto verify_lean = environment("INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN");
+    if (verify_lean && *verify_lean != "0" && *verify_lean != "1") {
+        throw std::invalid_argument("INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN must be 0 or 1");
+    }
     if (lookup && *lookup != "0" && *lookup != "1") {
         throw std::invalid_argument("INFERNIX_DEEPSEEK_LOOKUP_DRAFT must be 0 or 1");
     }
@@ -106,6 +110,11 @@ inline DeepSeekDSparkOptions deepseek_v41_dspark_options(
     result.expert_upload_pipeline = upload ? *upload == "1" : result.enabled;
     result.batched = batched && *batched == "1";
     result.lookup = lookup && *lookup == "1";
+    // DSPARK_VERIFY_LEAN=1 (decode-shaped verification) implies the batched round structure
+    // whenever there is something to verify (a drafter or prompt-lookup drafting).
+    if (verify_lean && *verify_lean == "1" && (result.enabled || result.lookup)) {
+        result.batched = true;
+    }
     result.lookup_ngram = static_cast<std::uint32_t>(
         bounded(lookup_ngram, "INFERNIX_DEEPSEEK_LOOKUP_NGRAM", 2, 8, 4));
     result.lookup_max = static_cast<std::uint32_t>(
@@ -361,6 +370,10 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         toggles.lean_decode       = flag("INFERNIX_DEEPSEEK_LEAN_DECODE", false);
         // Sync-lean decode (ProgramToggles::sync_lean): device-gated CPU lane, no host lane join.
         toggles.sync_lean         = flag("INFERNIX_DEEPSEEK_SYNC_LEAN", false);
+        // Decode-shaped batched verification (ProgramToggles::verify_lean).
+        toggles.verify_lean       = flag("INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN", false);
+        toggles.verify_lean_column_attention =
+            flag("INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN_COLUMN_ATTENTION", false);
         const auto verify_cpu_experts = environment("INFERNIX_DEEPSEEK_DSPARK_VERIFY_CPU_EXPERTS");
         if (verify_cpu_experts && *verify_cpu_experts != "0" && *verify_cpu_experts != "1") {
             throw std::invalid_argument(
@@ -472,11 +485,12 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "CPU_BYTES_PER_SECOND", "CPU_HOST_UPLOAD_ADVANTAGE"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 14> schedule{
+    static constexpr std::array<std::string_view, 16> schedule{
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
         "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
         "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64", "LEAN_DECODE",
-        "DSPARK_VERIFY_OVERLAP", "SYNC_LEAN"};
+        "DSPARK_VERIFY_OVERLAP", "SYNC_LEAN", "DSPARK_VERIFY_LEAN",
+        "DSPARK_VERIFY_LEAN_COLUMN_ATTENTION"};
     if (std::find(schedule.begin(), schedule.end(), key) != schedule.end()) { return true; }
     for (const auto name : per_segment) {
         if (key == name) { return true; }

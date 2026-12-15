@@ -100,6 +100,23 @@ struct ProgramToggles {
     // promotions, no trace/audit); otherwise the lean schedule runs unchanged. Same kernels, same
     // bytes, same route-order combine: outputs are bitwise those of lean_decode.
     bool sync_lean = false;
+    // Decode-shaped DSpark verification (Program::verify_columns only;
+    // INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN). The C <= 6 columns of a verification pass run the
+    // lean decode step generalized to C consecutive positions instead of the prefill-shaped
+    // path: per layer one batched attention (projections for all columns, one causal
+    // sparse_mqa_prefill call; FP32 or partitioned FP64 attention, otherwise the per-column
+    // decode attention), one routing readback of all C x top_k ids, every routed expert of the
+    // union computed once for the columns that selected it (VRAM experts on this segment's GPU,
+    // the worker's VRAM experts on the worker as in decode, every other expert on the CPU lane
+    // concurrently, behind the sync-lean lane gate when sync_lean applies), the shared expert
+    // once for all columns, Engram rows of all columns staged once per pass, one logits readback.
+    // Placement follows the decode step (CPU_MISS=host: no uploads); kernels are the decode
+    // kernels or their T-independent batched forms, so outputs equal C decode steps (except with
+    // INFERNIX_DEEPSEEK_DS4_EXPERTS=1, whose multi-column kernels quantize activations).
+    bool verify_lean = false;
+    // INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN_COLUMN_ATTENTION=1: verify_lean keeps the per-column
+    // decode attention (A/B check of the batched attention; the rest of the pass unchanged).
+    bool verify_lean_column_attention = false;
 
     void validate_attention_batch_fp64(bool prefill_batch, bool fp64_partitioned,
                                        bool fp32) const {
@@ -175,6 +192,20 @@ struct ProgramStats {
     // Route lookahead (ExpertCacheOptions::miss_prefetch): predicted routes scored against the
     // real routing of their layer, and how many of them it selected (precision = hits / routes).
     std::uint64_t route_predictions = 0, route_prediction_hits = 0;
+    // Decode-shaped verification (ProgramToggles::verify_lean), per segment: passes, columns,
+    // host wall of the segment's part of a pass, and its split (event or host scopes as the
+    // other profile counters): attention, shared expert, GPU routed experts (own device),
+    // borrowed experts (worker, enqueue span), CPU lane compute (sum of the lane's expert
+    // times), host waits for the lane, for the routing readback and for the logits. Union:
+    // distinct routed experts per layer summed over layers (cpu / gpu / remote split), and
+    // routed jobs (column, expert) summed over layers.
+    std::uint64_t verify_passes = 0, verify_columns = 0, verify_layers = 0;
+    std::uint64_t verify_union = 0, verify_union_cpu = 0, verify_union_gpu = 0;
+    std::uint64_t verify_union_remote = 0, verify_jobs = 0;
+    double verify_wall_seconds = 0, verify_attention_seconds = 0, verify_shared_seconds = 0;
+    double verify_gpu_seconds = 0, verify_remote_seconds = 0, verify_cpu_seconds = 0;
+    double verify_lane_wait_seconds = 0, verify_route_wait_seconds = 0;
+    double verify_logits_seconds = 0;
 };
 
 class ProgramStateCapacityError : public std::runtime_error {

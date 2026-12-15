@@ -80,6 +80,11 @@ infernix_add_test(infernix_deepseek_v41_lane_gate_test
   LIBRARIES infernix_deepseek_ds4_experts infernix_cuda_runtime)
 set_tests_properties(infernix_deepseek_v41_lane_gate_test PROPERTIES
   LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 120)
+# Decode-shaped DSpark verification helpers (INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN): the plan is
+# host only (default run); --gpu adds the synthetic copy/combine kernel checks.
+infernix_add_test(infernix_deepseek_v41_verify_lean_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_verify_lean.cpp"
+  LIBRARIES infernix_deepseek_ds4_experts infernix_cuda_runtime)
 # Source-miss staging (INFERNIX_DEEPSEEK_MISS_PREFETCH) on a synthetic shard: CPU and disk only.
 infernix_add_test(infernix_deepseek_v41_miss_stager_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_miss_stager.cpp"

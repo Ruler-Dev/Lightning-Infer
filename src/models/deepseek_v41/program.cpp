@@ -41,6 +41,7 @@
 #include "models/deepseek_v41/ds4_experts.h"
 #include "models/deepseek_v41/lane_gate.h"
 #include "models/deepseek_v41/verification_undo.h"
+#include "models/deepseek_v41/verify_lean.h"
 #include "ops/manifold_hyper_connection/residual_finite.h"
 
 #include <algorithm>
@@ -409,6 +410,13 @@ struct SegmentExecution {
         remote_expert_plan;
     std::function<void(std::uint32_t, std::span<const std::int32_t>, std::span<const std::uint8_t>,
                        const Tensor&, Tensor&)> remote_expert_run;
+    // Decode-shaped verification (verify_lean): whether the worker serves an expert of this
+    // segment from its VRAM (the decode borrowed-route predicate), and the run of such experts:
+    // `rows` packed BF16 input rows (this device) -> the same FP32 rows of `output` (this device),
+    // each expert of `experts` once on its rows (rows relative to experts.front().first).
+    std::function<bool(std::uint32_t, std::uint32_t)> remote_verify_plan;
+    std::function<void(std::uint32_t, std::span<const VerifyLeanPlan::Expert>, std::uint32_t,
+                       const void*, float*)> remote_verify_run;
     std::vector<LayerState> layers;
     DeviceArena workspace;
     DeviceBuffer metadata{64}, frequency_window, frequency_compressed, expert_device, engram_device;
@@ -460,6 +468,8 @@ struct SegmentExecution {
     DeviceBuffer engram_stage_device;
     cudaEvent_t engram_stage_event = nullptr;
     bool engram_stage_pending = false, engram_staged = false;
+    // Decode-shaped verification (verify_lean): the column whose staged rows engram() reads.
+    std::uint32_t engram_column = 0;
     std::unique_ptr<PinnedHostBuffer> logits_host;
     cudaEvent_t logits_event = nullptr;
     // ---- sync-lean decode (ProgramToggles::sync_lean) and the sync profile ---------------------
@@ -499,6 +509,14 @@ struct SegmentExecution {
         std::vector<std::array<Weight, 3>> weights;
         std::vector<std::uint32_t> slots;
         std::vector<double> seconds;
+        // Decode-shaped verification (verify_lean): job n computes rows[n] packed rows of
+        // verify_input starting at row first[n] into the same rows of verify_output; its timing
+        // sample has works[n] multiply-adds.
+        bool verify = false;
+        std::vector<std::uint32_t> first, rows;
+        std::vector<std::uint64_t> works;
+        const std::uint16_t* verify_input = nullptr;
+        float* verify_output = nullptr;
     } deferred_lane;
     // ---- batched DSpark verification undo (Program::verify_columns, verification_undo.h) -----
     // window: per window layer, verification_max_columns ring rows saved before the pass;
@@ -662,7 +680,8 @@ struct SegmentExecution {
         device.bind_to_current_thread_noexcept();
         cudaStreamSynchronize(device.stream);
         for (auto* event : {route_event, cpu_out_event, finite_event, lookahead_event,
-                            engram_stage_event, logits_event}) {
+                            engram_stage_event, logits_event, verify_route_event,
+                            verify_out_event, verify_logits_event}) {
             if (event) { (void)cudaEventDestroy(event); }
         }
     }
@@ -805,9 +824,32 @@ struct SegmentExecution {
             ~Publish() { lane_gate_publish(words, sequence); }
         } publish{*gate_words, sequence};
         auto& job = deferred_lane;
+        if (job.verify) {
+            for (std::size_t n = 0; n < job.weights.size(); ++n) {
+                job.seconds[n] = cpu_expert_rows(job.weights[n], job.verify_input,
+                                                 job.verify_output, job.first[n], job.rows[n]);
+            }
+            return;
+        }
         for (std::size_t n = 0; n < job.weights.size(); ++n) {
             job.seconds[n] = cpu_expert_column(job.weights[n], job.slots[n]);
         }
+    }
+
+    // Decode-shaped verification: one CPU expert on `rows` packed rows (BF16 [hidden, rows] at
+    // row `first` of `input`) into the same rows of `output` (FP32), all columns in one call.
+    double cpu_expert_rows(const std::array<Weight, 3>& weights_on_host, const std::uint16_t* input,
+                           float* output, std::uint32_t first, std::uint32_t rows) {
+        const auto hidden   = std::size_t(c.hidden_size);
+        const auto elements = std::size_t(rows) * hidden;
+        const std::span<const std::uint16_t> host_input(input + std::size_t(first) * hidden,
+                                                        elements);
+        const std::span<float> host_output(output + std::size_t(first) * hidden, elements);
+        const auto started = std::chrono::steady_clock::now();
+        cpu::canonical_expert_avx2(weights_on_host[0], weights_on_host[1], weights_on_host[2],
+                                   host_input, host_output, rows, c.swiglu_limit,
+                                   options.cpu_miss.workers, options.cpu_miss.fast_blocks);
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     }
 
     void check_lane_gate() {
@@ -826,9 +868,17 @@ struct SegmentExecution {
         const bool busy       = cpu_lane().busy();
         cpu_lane().wait();
         note_sync(sync_lane_deferred, started, busy);
-        counters.cpu_lane_wait_seconds +=
-            std::chrono::duration<double>(SyncClock::now() - started).count();
+        const auto waited = std::chrono::duration<double>(SyncClock::now() - started).count();
+        counters.cpu_lane_wait_seconds += waited;
         check_lane_gate();
+        if (deferred_lane.verify) {
+            counters.verify_lane_wait_seconds += waited;
+            for (std::size_t n = 0; n < deferred_lane.seconds.size(); ++n) {
+                observe_cpu_seconds(deferred_lane.works[n], deferred_lane.seconds[n]);
+                counters.verify_cpu_seconds += deferred_lane.seconds[n];
+            }
+            return;
+        }
         for (const auto seconds : deferred_lane.seconds) {
             observe_cpu_seconds(deferred_lane.work, seconds);
         }
@@ -1150,7 +1200,17 @@ struct SegmentExecution {
     // same EngramRows::read calls engram() makes, from the same hashes) into pinned memory and
     // enqueues one upload. The pinned block is rewritten only after the previous upload completed.
     void stage_engram() {
+        stage_engram_columns(std::span<const std::vector<std::uint64_t>>(&hashes, 1));
+    }
+
+    // The same staging for the consecutive columns of a decode-shaped verification pass
+    // (verify_lean): column n's rows land in block n (engram() reads block engram_column); one
+    // upload for all columns. The blocks are sized for verification_max_columns columns.
+    void stage_engram_columns(std::span<const std::vector<std::uint64_t>> columns) {
         engram_staged = false;
+        if (columns.empty() || columns.size() > verification_max_columns) {
+            throw std::invalid_argument("DeepSeek Engram staging: column count");
+        }
         if (engram_stage_layout.slot_bytes == 0) {
             engram_stage_layout = engram_staging_layout(c.engram.layers, ownership.begin,
                                                         ownership.end, engram_host.size());
@@ -1159,8 +1219,9 @@ struct SegmentExecution {
                 return;
             }
             device.bind_to_current_thread();
-            engram_stage_host   = std::make_unique<PinnedHostBuffer>(engram_stage_layout.total_bytes);
-            engram_stage_device = DeviceBuffer(engram_stage_layout.total_bytes);
+            const auto blocks   = engram_stage_layout.total_bytes * verification_max_columns;
+            engram_stage_host   = std::make_unique<PinnedHostBuffer>(blocks);
+            engram_stage_device = DeviceBuffer(blocks);
             engram_stage_event  = make_event();
         }
         if (engram_stage_layout.layers.empty()) { return; }
@@ -1171,17 +1232,22 @@ struct SegmentExecution {
         }
         const auto reading = SyncClock::now();
         auto* host = static_cast<std::byte*>(engram_stage_host->data());
-        for (const auto layer : engram_stage_layout.layers) {
-            const auto index = c.engram.index(layer);
-            const auto rows  = std::span<const std::uint64_t>(hashes).subspan(
-                std::size_t(index) * c.engram.columns(), c.engram.columns());
-            engram_rows.read(layer, rows,
-                             {host + engram_stage_layout.offset(layer), engram_stage_layout.slot_bytes},
-                             engram_workspace);
+        for (std::size_t column = 0; column < columns.size(); ++column) {
+            auto* block = host + column * engram_stage_layout.total_bytes;
+            for (const auto layer : engram_stage_layout.layers) {
+                const auto index = c.engram.index(layer);
+                const auto rows  = std::span<const std::uint64_t>(columns[column]).subspan(
+                    std::size_t(index) * c.engram.columns(), c.engram.columns());
+                engram_rows.read(layer, rows,
+                                 {block + engram_stage_layout.offset(layer),
+                                  engram_stage_layout.slot_bytes},
+                                 engram_workspace);
+            }
         }
         sync_profile.engram_read_seconds +=
             std::chrono::duration<double>(SyncClock::now() - reading).count();
-        CUDA_CHECK(cudaMemcpyAsync(engram_stage_device.p, host, engram_stage_layout.total_bytes,
+        CUDA_CHECK(cudaMemcpyAsync(engram_stage_device.p, host,
+                                   engram_stage_layout.total_bytes * columns.size(),
                                    cudaMemcpyHostToDevice, stream()));
         CUDA_CHECK(cudaEventRecord(engram_stage_event, stream()));
         engram_stage_pending = engram_staged = true;
@@ -1196,6 +1262,7 @@ struct SegmentExecution {
                                       {c.engram.columns(), c.engram.head_dim}};
             const auto packed = record_weight(
                 staged, static_cast<std::byte*>(engram_stage_device.p) +
+                            std::size_t(engram_column) * engram_stage_layout.total_bytes +
                             engram_stage_layout.offset(layer));
             auto row_vectors = alloc(DType::BF16, c.engram.columns() * c.engram.head_dim);
             auto keys_values = alloc(DType::FP32, (c.hc_mult + 1) * c.hidden_size);
@@ -2249,6 +2316,7 @@ struct SegmentExecution {
                     if (lane_work && gated) {
                         // The job owns copies of its weights and slots: this scope may end first.
                         auto& job = deferred_lane;
+                        job.verify = false;
                         job.weights.clear();
                         job.slots.clear();
                         for (std::size_t n = 0; n < cpu_routes.size(); ++n) {
@@ -2453,22 +2521,39 @@ struct SegmentExecution {
             return static_cast<std::size_t>(result);
         }
 
-        PromptAttention(const TextConfig& config, std::uint32_t columns)
+        // verify_lean: per-layer metadata of the pass (positions | counts | sequences), uploaded
+        // once per pass, and the decode attention's FP64 profile (partitioned when the decode
+        // step uses ATTENTION_FP64_PARTITIONED) instead of ATTENTION_BATCH_FP64.
+        std::int32_t* metadata_view = nullptr;
+        bool verify_lean = false;
+
+        PromptAttention(const TextConfig& config, std::uint32_t columns,
+                        std::uint32_t tile = prefill_attention_tile_columns)
             : query(bytes(std::uint64_t(config.head_dim) * config.num_attention_heads, columns, 2)),
               kv(bytes(config.head_dim, columns, 2)), output(query.bytes),
               coefficients(bytes(2 * std::uint64_t(config.hc_mult) +
                                      std::uint64_t(config.hc_mult) * config.hc_mult, columns, 4)),
               pre(bytes(config.hc_mult, columns, 4)),
               metadata(bytes(3, columns, sizeof(std::int32_t))),
-              input(bytes(config.hidden_size, prefill_attention_tile_columns, 2)),
-              input32(bytes(config.hidden_size, prefill_attention_tile_columns, 4)),
-              query_a(bytes(config.q_lora_rank, prefill_attention_tile_columns, 4)),
-              qr(bytes(config.q_lora_rank, prefill_attention_tile_columns, 2)),
-              qr32(bytes(config.q_lora_rank, prefill_attention_tile_columns, 4)),
-              kv_raw(bytes(config.head_dim, prefill_attention_tile_columns, 4)),
+              input(bytes(config.hidden_size, tile, 2)),
+              input32(bytes(config.hidden_size, tile, 4)),
+              query_a(bytes(config.q_lora_rank, tile, 4)),
+              qr(bytes(config.q_lora_rank, tile, 2)),
+              qr32(bytes(config.q_lora_rank, tile, 4)),
+              kv_raw(bytes(config.head_dim, tile, 4)),
               query_raw(bytes(std::uint64_t(config.head_dim) * config.num_attention_heads,
-                              prefill_attention_tile_columns, 4)) {}
+                              tile, 4)) {
+            if (!tile || tile > prefill_attention_tile_columns ||
+                (tile < prefill_attention_tile_columns && columns > tile)) {
+                throw std::invalid_argument("DeepSeek prompt attention: tile extent");
+            }
+        }
     };
+
+    static std::int32_t* prompt_metadata(PromptAttention& batch) {
+        return batch.metadata_view ? batch.metadata_view
+                                   : static_cast<std::int32_t*>(batch.metadata.p);
+    }
 
     void attention_prompt_front(PromptFrame& frame, std::span<const std::int32_t> tokens,
                                 std::uint32_t layer, const std::string& prefix,
@@ -2501,8 +2586,7 @@ struct SegmentExecution {
         auto query = Tensor(static_cast<std::uint16_t*>(batch.query.p) +
                                 std::size_t(first) * query_width,
                             DType::BF16, {static_cast<int>(query_width), static_cast<int>(columns)});
-        Tensor positions(static_cast<std::int32_t*>(batch.metadata.p) + first, DType::I32,
-                         {static_cast<int>(columns)});
+        Tensor positions(prompt_metadata(batch) + first, DType::I32, {static_cast<int>(columns)});
         for (std::uint32_t local = 0; local < columns; ++local) {
             const auto column = first + local;
             workspace.reset();
@@ -2511,7 +2595,9 @@ struct SegmentExecution {
             scalar(position, next);
             hashes = frame.hashes[column];
             prompt_column(frame, column, false);
+            engram_column = column; // staged rows of this column (verify_lean)
             engram(layer, residual, prefix + "engram/");
+            engram_column = 0;
             const auto coefficients = this->coefficients(residual, prefix + "hc_attention/");
             auto input_column = input.slice(1, local, 1);
             auto input32_column = input32.slice(1, local, 1);
@@ -2596,8 +2682,7 @@ struct SegmentExecution {
         Tensor output(static_cast<std::uint16_t*>(batch.output.p) +
                           std::size_t(first) * query_width,
                       DType::BF16, {static_cast<int>(query_width), static_cast<int>(columns)});
-        Tensor positions(static_cast<std::int32_t*>(batch.metadata.p) + first, DType::I32,
-                         {static_cast<int>(columns)});
+        Tensor positions(prompt_metadata(batch) + first, DType::I32, {static_cast<int>(columns)});
         attention_ops.measure("output_rope_round", stream(), [&] {
             auto shaped = output.reshape({static_cast<int>(c.head_dim),
                 static_cast<int>(c.num_attention_heads), static_cast<int>(columns)});
@@ -2661,15 +2746,17 @@ struct SegmentExecution {
                           std::uint32_t layer, const std::string& prefix,
                           PromptAttention& batch) {
         const auto columns = frame.count;
-        std::vector<std::int32_t> host_metadata(std::size_t(columns) * 3);
-        for (std::uint32_t column = 0; column < columns; ++column) {
-            const auto at = frame.begin + column;
-            host_metadata[column] = static_cast<std::int32_t>(at);
-            host_metadata[columns + column] = c.compress_ratios[layer]
-                ? static_cast<std::int32_t>(std::min(c.index_topk,
-                    (at + 1) / c.compress_ratios[layer])) : 0;
+        if (!batch.metadata_view) {
+            std::vector<std::int32_t> host_metadata(std::size_t(columns) * 3);
+            for (std::uint32_t column = 0; column < columns; ++column) {
+                const auto at = frame.begin + column;
+                host_metadata[column] = static_cast<std::int32_t>(at);
+                host_metadata[columns + column] = c.compress_ratios[layer]
+                    ? static_cast<std::int32_t>(std::min(c.index_topk,
+                        (at + 1) / c.compress_ratios[layer])) : 0;
+            }
+            batch.metadata.copy_from_host(host_metadata.data(), batch.metadata.bytes);
         }
-        batch.metadata.copy_from_host(host_metadata.data(), batch.metadata.bytes);
         for (std::uint32_t first = 0; first < columns;) {
             const auto tile_columns = std::min(prefill_attention_tile_columns, columns - first);
             attention_prompt_front(frame, tokens, layer, prefix, batch, first, tile_columns);
@@ -2689,8 +2776,7 @@ struct SegmentExecution {
         Tensor selected(static_cast<std::byte*>(frame.columns.p) + topk_offset, DType::I32,
                         {static_cast<int>(c.index_topk), static_cast<int>(columns)});
         selected.nb[1] = static_cast<std::int64_t>(carry.bytes);
-        Tensor counts(static_cast<std::int32_t*>(batch.metadata.p) + columns, DType::I32,
-                      {static_cast<int>(columns)});
+        Tensor counts(prompt_metadata(batch) + columns, DType::I32, {static_cast<int>(columns)});
         Tensor latents;
         if (c.compress_ratios[layer]) {
             latents = bank(layers[c.kv_source_of(layer)].latents, c.head_dim, capacity);
@@ -2704,14 +2790,14 @@ struct SegmentExecution {
                 1 / std::sqrt(float(c.head_dim)), output, stream(),
                 options.attention_fp32 ? ops::SparseMqaPrecision::fp32
                                        : ops::SparseMqaPrecision::fp64,
-                options.toggles.attention_batch_fp64);
+                batch.verify_lean ? options.attention_fp64_partitioned
+                                  : options.toggles.attention_batch_fp64);
         });
         const auto retained = std::min(columns, c.sliding_window);
         const auto first = columns - retained;
         auto suffix = chunk_kv.slice(1, first, retained);
-        Tensor positions(static_cast<std::int32_t*>(batch.metadata.p) + first, DType::I32,
-                         {static_cast<int>(retained)});
-        Tensor sequences(static_cast<std::int32_t*>(batch.metadata.p) + 2 * columns, DType::I32,
+        Tensor positions(prompt_metadata(batch) + first, DType::I32, {static_cast<int>(retained)});
+        Tensor sequences(prompt_metadata(batch) + 2 * columns, DType::I32,
                          {static_cast<int>(retained)});
         attention_ops.measure("window_write", stream(), [&] {
             ops::mqa_ring_write(suffix, positions, sequences, window, stream());
@@ -3497,6 +3583,572 @@ struct SegmentExecution {
         return all_logits.back();
     }
 
+    // ---- decode-shaped verification (ProgramToggles::verify_lean) ------------------------------
+    // Buffers of one segment, allocated on its first pass and reused (verification_max_columns
+    // columns): the column frame, the batched attention scratch (6-column tile), the MoE staging,
+    // the per-layer attention metadata of a pass (pinned; one upload per pass), the packed routed
+    // rows and GPU-job inputs of a layer, the pinned CPU-lane block (layer input BF16 [hidden, C]
+    // | routing ids [C * top_k] | packed CPU outputs FP32 [hidden, rows]) and the head output.
+    struct VerifyLeanBuffers {
+        static std::size_t align(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
+        static std::size_t input_bytes(const TextConfig& config) {
+            return align(std::size_t(config.hidden_size) * verification_max_columns * 2);
+        }
+        static std::size_t ids_bytes(const TextConfig& config) {
+            return align(std::size_t(verification_max_columns) * config.top_k_experts * 4);
+        }
+
+        VerifyLeanBuffers(const TextConfig& config, DeviceContext& context, std::size_t carry_bytes,
+                          std::uint32_t layers)
+            : frame(context),
+              attention(config, verification_max_columns, verification_max_columns),
+              moe(config, verification_max_columns, false),
+              metadata_host(std::size_t(layers) * 3 * verification_max_columns * 4 + 256),
+              metadata_device(metadata_host.size()),
+              routed(std::size_t(config.hidden_size) * verify_lean_max_rows * 4),
+              gathered(std::size_t(config.hidden_size) * verify_lean_max_rows * 2),
+              host(input_bytes(config) + ids_bytes(config) +
+                   align(std::size_t(config.hidden_size) * verify_lean_max_rows * 4)),
+              previous(std::size_t(config.hc_mult) * verification_max_columns * 4),
+              normalized(std::size_t(config.hidden_size) * verification_max_columns * 2),
+              logits(std::size_t(config.vocab_size) * verification_max_columns * 4),
+              logits_host(logits.bytes),
+              packed(std::size_t(config.hidden_size) * verify_lean_max_rows) {
+            if (std::size_t(config.top_k_experts) * verification_max_columns >
+                verify_lean_max_rows) {
+                throw std::invalid_argument("DeepSeek verify lean: top_k exceeds the row budget");
+            }
+            frame.columns = DeviceBuffer(carry_bytes * verification_max_columns);
+            attention.verify_lean = true;
+            auto* base = static_cast<std::byte*>(host.data());
+            input   = reinterpret_cast<std::uint16_t*>(base);
+            ids     = reinterpret_cast<std::int32_t*>(base + input_bytes(config));
+            outputs = reinterpret_cast<float*>(base + input_bytes(config) + ids_bytes(config));
+        }
+
+        PromptFrame frame;
+        PromptAttention attention;
+        PromptMoe moe;
+        PinnedHostBuffer metadata_host;
+        DeviceBuffer metadata_device, routed, gathered;
+        PinnedHostBuffer host;
+        std::uint16_t* input = nullptr;
+        std::int32_t* ids    = nullptr;
+        float* outputs       = nullptr;
+        DeviceBuffer previous, normalized, logits;
+        PinnedHostBuffer logits_host;
+        std::vector<std::uint16_t> packed; // CPU jobs' input rows (read by the lane)
+    };
+
+    std::unique_ptr<VerifyLeanBuffers> verify_lean_buffers;
+    cudaEvent_t verify_route_event = nullptr, verify_out_event = nullptr,
+                verify_logits_event = nullptr;
+    bool verify_out_pending = false;
+    // Cumulative per layer over verify_lean passes: distinct routed experts and CPU-lane experts.
+    std::vector<std::uint64_t> verify_layer_union, verify_layer_union_cpu;
+
+    VerifyLeanBuffers& verify_buffers() {
+        if (!verify_lean_buffers) {
+            device.bind_to_current_thread();
+            verify_lean_buffers = std::make_unique<VerifyLeanBuffers>(
+                c, device, carry.bytes, ownership.end - ownership.begin);
+            if (!verify_route_event) { verify_route_event = make_event(); }
+            if (!verify_out_event) { verify_out_event = make_event(); }
+            if (!verify_logits_event) { verify_logits_event = make_event(); }
+            verify_layer_union.assign(c.num_hidden_layers, 0);
+            verify_layer_union_cpu.assign(c.num_hidden_layers, 0);
+        }
+        return *verify_lean_buffers;
+    }
+
+    // Feeds the pass's tokens into the column frame (begin_token per column and the undo
+    // histories, as prepare_prompt), stages every column's Engram rows with one upload and
+    // uploads the attention metadata of every layer of the segment once.
+    void prepare_verify_lean(std::span<const std::int32_t> tokens) {
+        device.bind_to_current_thread();
+        auto& buffers      = verify_buffers();
+        auto& frame        = buffers.frame;
+        const auto columns = static_cast<std::uint32_t>(tokens.size());
+        if (!columns || columns > verification_max_columns) {
+            throw std::invalid_argument("DeepSeek verify lean: column count");
+        }
+        if (residency) {
+            residency->cancel_prefetch();
+            residency->set_prompt_phase(false);
+        }
+        frame.begin = next;
+        frame.count = columns;
+        frame.hashes.clear();
+        if (verify_undo.recording) {
+            verify_undo.histories.clear();
+            verify_undo.histories.push_back(history);
+        }
+        for (std::uint32_t column = 0; column < columns; ++column) {
+            next = frame.begin + column;
+            begin_token(tokens[column]);
+            if (verify_undo.recording) { verify_undo.histories.push_back(history); }
+            frame.hashes.push_back(hashes);
+            CUDA_CHECK(cudaMemcpyAsync(
+                static_cast<std::byte*>(frame.columns.p) + std::size_t(column) * carry.bytes,
+                carry.p, carry.bytes, cudaMemcpyDeviceToDevice, stream()));
+        }
+        next = frame.begin;
+        stage_engram_columns(frame.hashes);
+        auto* words = static_cast<std::int32_t*>(buffers.metadata_host.data());
+        for (auto layer = ownership.begin; layer < ownership.end; ++layer) {
+            auto* layer_words = words + std::size_t(layer - ownership.begin) * 3 * columns;
+            const auto ratio  = c.compress_ratios[layer];
+            for (std::uint32_t column = 0; column < columns; ++column) {
+                const auto at = frame.begin + column;
+                layer_words[column] = static_cast<std::int32_t>(at);
+                layer_words[columns + column] =
+                    ratio ? static_cast<std::int32_t>(std::min(c.index_topk, (at + 1) / ratio)) : 0;
+                layer_words[2 * columns + column] = 0;
+            }
+        }
+        // The previous pass's upload of this block completed before its first routing readback.
+        CUDA_CHECK(cudaMemcpyAsync(buffers.metadata_device.p, words,
+                                   std::size_t(ownership.end - ownership.begin) * 3 * columns * 4,
+                                   cudaMemcpyHostToDevice, stream()));
+    }
+
+    // The segment's layers for the pass's columns: the lean decode step generalized to C
+    // consecutive positions (see ProgramToggles::verify_lean).
+    void run_verify_lean(std::span<const std::int32_t> tokens) {
+        device.bind_to_current_thread();
+        arm_finite_check();
+        auto& buffers         = verify_buffers();
+        auto& frame           = buffers.frame;
+        auto& moe             = buffers.moe;
+        const auto columns    = frame.count;
+        const auto top_k      = c.top_k_experts;
+        const auto hidden     = std::size_t(c.hidden_size);
+        moe.columns           = columns;
+        moe.chosen.assign(std::size_t(columns) * top_k, 0);
+        const bool batched    = !audit && !options.toggles.verify_lean_column_attention &&
+                                (options.attention_fp32 || options.attention_fp64_partitioned);
+        const bool lane_input = cpu_policy && residency;
+        for (auto layer = ownership.begin; layer < ownership.end; ++layer) {
+            const auto prefix = "text/layers/" + std::to_string(layer) + "/";
+            if (options.dspark_taps && layer >= 37 && layer <= 39) {
+                Tensor incoming(frame.columns.p, DType::FP32,
+                    {static_cast<int>(c.hc_mult * c.hidden_size), static_cast<int>(columns)});
+                incoming.nb[1] = static_cast<std::int64_t>(carry.bytes);
+                capture_dspark_taps(layer, incoming, frame.begin);
+            }
+            const auto enqueue_started = SyncClock::now();
+            if (batched) {
+                buffers.attention.metadata_view =
+                    static_cast<std::int32_t*>(buffers.metadata_device.p) +
+                    std::size_t(layer - ownership.begin) * 3 * columns;
+                timed(counters.verify_attention_seconds, [&] {
+                    attention_prompt(frame, tokens, layer, prefix, buffers.attention);
+                });
+                if (!event_scopes()) { attention_ops.collect_after_sync(); }
+            }
+            for (std::uint32_t column = 0; column < columns; ++column) {
+                workspace.reset();
+                next = frame.begin + column;
+                scalar(token, tokens[column]);
+                scalar(position, next);
+                hashes = frame.hashes[column];
+                prompt_column(frame, column, false);
+                Coefficients attention_coefficients;
+                if (batched) {
+                    attention_coefficients.pre = matrix(
+                        static_cast<float*>(buffers.attention.pre.p) +
+                            std::size_t(column) * c.hc_mult, DType::FP32, c.hc_mult);
+                } else {
+                    engram_column = column;
+                    engram(layer, residual, prefix + "engram/");
+                    engram_column = 0;
+                    attention_coefficients = coefficients(residual, prefix + "hc_attention/");
+                    timed(counters.verify_attention_seconds, [&] {
+                        attention(layer, residual, layer ? &previous : nullptr,
+                                  attention_coefficients, topk, candidates, prefix);
+                    });
+                    if (!event_scopes()) { attention_ops.collect_after_sync(); }
+                }
+                const auto ffn_coefficients = coefficients(residual, prefix + "hc_ffn/");
+                auto input32 = alloc(DType::FP32, c.hidden_size);
+                auto input   = normalize(residual, prefix + "ffn_norm", &input32,
+                                         &attention_coefficients.pre, c.hc_mult);
+                auto logits  = alloc(DType::FP32, c.num_experts);
+                auto ids     = alloc(DType::I32, top_k);
+                auto weights = alloc(DType::FP32, top_k);
+                project(input32, prefix + "moe/router", logits);
+                ops::sqrt_softplus_topk(logits, vector(prefix + "moe/router_bias"), top_k,
+                                        c.routed_scaling_factor, ids, weights, stream());
+                const auto copy = [&](void* target, const Tensor& source) {
+                    CUDA_CHECK(cudaMemcpyAsync(target, source.data, source.bytes(),
+                                               cudaMemcpyDeviceToDevice, stream()));
+                };
+                copy(static_cast<std::uint16_t*>(moe.input.p) + std::size_t(column) * hidden, input);
+                copy(static_cast<std::int32_t*>(moe.ids.p) + std::size_t(column) * top_k, ids);
+                copy(static_cast<float*>(moe.weights.p) + std::size_t(column) * top_k, weights);
+                auto* saved = static_cast<float*>(moe.coefficients.p) +
+                              std::size_t(column) * (c.hc_mult + c.hc_mult * c.hc_mult);
+                copy(saved, ffn_coefficients.post);
+                copy(saved + c.hc_mult, ffn_coefficients.comb);
+                copy(previous.data, ffn_coefficients.pre);
+                prompt_column(frame, column, true);
+            }
+            sync_profile.attention_enqueue_seconds +=
+                std::chrono::duration<double>(SyncClock::now() - enqueue_started).count();
+            // One readback of every column's routing ids (and the layer input for the CPU lane).
+            CUDA_CHECK(cudaMemcpyAsync(buffers.ids, moe.ids.p, std::size_t(columns) * top_k * 4,
+                                       cudaMemcpyDeviceToHost, stream()));
+            if (lane_input) {
+                CUDA_CHECK(cudaMemcpyAsync(buffers.input, moe.input.p, hidden * columns * 2,
+                                           cudaMemcpyDeviceToHost, stream()));
+                counters.cpu_transfer_bytes += hidden * columns * 2;
+            }
+            CUDA_CHECK(cudaEventRecord(verify_route_event, stream()));
+            device.flush();
+            {
+                const auto started = SyncClock::now();
+                wait_event(verify_route_event);
+                note_sync(sync_route, started, true);
+                counters.verify_route_wait_seconds +=
+                    std::chrono::duration<double>(SyncClock::now() - started).count();
+            }
+            std::memcpy(moe.chosen.data(), buffers.ids, moe.chosen.size() * 4);
+            // Sync-lean: the previous layer's lane job is past its gate (this readback follows it).
+            join_deferred_lane();
+            verify_lean_moe(layer, buffers);
+            device.bind_to_current_thread();
+            for (std::uint32_t column = 0; column < columns; ++column) {
+                workspace.reset();
+                next = frame.begin + column;
+                prompt_column(frame, column, false);
+                auto result =
+                    matrix(static_cast<float*>(moe.result.p) + std::size_t(column) * hidden,
+                           DType::FP32, c.hidden_size);
+                auto* saved = static_cast<float*>(moe.coefficients.p) +
+                              std::size_t(column) * (c.hc_mult + c.hc_mult * c.hc_mult);
+                ops::manifold_hc_post(result, matrix(saved, DType::FP32, c.hc_mult),
+                                      matrix(saved + c.hc_mult, DType::FP32, c.hc_mult * c.hc_mult),
+                                      c.hc_mult, residual, stream());
+                record_layer(layer);
+                prompt_column(frame, column, true);
+            }
+            // Sync-lean: submit the gate, the upload, the combine and the column updates now.
+            if (deferred_lane.pending) { device.flush(); }
+            route_prediction[layer].assign(moe.chosen.end() - top_k, moe.chosen.end());
+            ++counters.verify_layers;
+        }
+        // The last layer's lane job is joined before the segment hands off (the next segment's
+        // residency may serve this segment's host frames).
+        join_deferred_lane();
+        next = frame.begin + columns;
+        workspace.reset();
+        enqueue_finite_readback();
+    }
+
+    // One layer's routed and shared experts for all columns of the pass (verify_lean): each
+    // expert of the union once on the columns that selected it, placed as the decode step places
+    // it; the CPU lane runs concurrently with the GPU work; the routed contributions are added per
+    // column in rank order (verify_routed_combine).
+    void verify_lean_moe(std::uint32_t layer, VerifyLeanBuffers& buffers) {
+        auto& moe = buffers.moe;
+        device.bind_to_current_thread();
+        workspace.reset();
+        const auto columns = moe.columns;
+        const auto top_k   = c.top_k_experts;
+        const auto hidden  = std::size_t(c.hidden_size);
+        const auto width   = static_cast<int>(c.moe_intermediate_size);
+        const auto prefix  = "text/layers/" + std::to_string(layer) + "/moe/";
+        if (residency) {
+            for (std::uint32_t column = 0; column < columns; ++column) {
+                residency->touch(layer, std::span<const std::int32_t>(moe.chosen)
+                                            .subspan(std::size_t(column) * top_k, top_k));
+            }
+        }
+        // The decode step's placement (ffn_pipelined): the worker's VRAM experts that are not in
+        // this device's VRAM are borrowed, then the CPU policy (CPU_MISS=host: every expert that
+        // is not VRAM-resident), otherwise this GPU (a non-resident one is uploaded, as in decode).
+        const Tensor one_column(moe.input.p, DType::BF16, {static_cast<int>(c.hidden_size), 1});
+        const bool remote_ok = options.cpu_miss.mode != CpuMissMode::cpu && remote_verify_plan &&
+                               remote_verify_run;
+        const bool lane_ok = cpu_policy && residency;
+        const auto plan = plan_verify_lean(
+            moe.chosen, columns, top_k, c.num_experts, [&](std::uint32_t id) {
+                if (remote_ok && remote_verify_plan(layer, id)) { return VerifyPlacement::remote; }
+                if (lane_ok && choose_cpu_route(layer, id, one_column)) {
+                    return VerifyPlacement::cpu;
+                }
+                return VerifyPlacement::gpu;
+            });
+        constexpr auto gpu_group    = static_cast<std::size_t>(VerifyPlacement::gpu);
+        constexpr auto remote_group = static_cast<std::size_t>(VerifyPlacement::remote);
+        constexpr auto cpu_group    = static_cast<std::size_t>(VerifyPlacement::cpu);
+        counters.verify_union += plan.experts.size();
+        counters.verify_union_gpu += plan.experts_of[gpu_group];
+        counters.verify_union_remote += plan.experts_of[remote_group];
+        counters.verify_union_cpu += plan.experts_of[cpu_group];
+        counters.verify_jobs += plan.rows;
+        verify_layer_union.at(layer) += plan.experts.size();
+        verify_layer_union_cpu.at(layer) += plan.experts_of[cpu_group];
+        auto* routed   = static_cast<float*>(buffers.routed.p);
+        auto* gathered = static_cast<std::uint16_t*>(buffers.gathered.p);
+        const auto device_rows = plan.rows_of[gpu_group] + plan.rows_of[remote_group];
+        const auto cpu_first   = plan.first_of[cpu_group];
+        const auto cpu_rows    = plan.rows_of[cpu_group];
+        std::vector<std::size_t> cpu_experts;
+        std::size_t remote_begin = plan.experts.size(), remote_end = 0;
+        for (std::size_t n = 0; n < plan.experts.size(); ++n) {
+            if (plan.experts[n].placement == VerifyPlacement::cpu) { cpu_experts.push_back(n); }
+            if (plan.experts[n].placement == VerifyPlacement::remote) {
+                remote_begin = std::min(remote_begin, n);
+                remote_end   = n + 1;
+            }
+        }
+        if (cpu_rows) {
+            if (verify_out_pending) {
+                // The previous layer's upload from the pinned outputs preceded this layer's
+                // routing readback, which the host has waited for: a query only.
+                const auto started = SyncClock::now();
+                note_sync(sync_cpu_out, started, await_event(verify_out_event));
+                verify_out_pending = false;
+            }
+            for (std::uint32_t row = 0; row < cpu_rows; ++row) {
+                std::copy_n(buffers.input + std::size_t(plan.column[cpu_first + row]) * hidden,
+                            hidden, buffers.packed.data() + std::size_t(row) * hidden);
+            }
+        }
+        const auto work_per_row = cpu_expert_work(one_column);
+        const auto compute = [&](const std::array<Weight, 3>& weights_on_host, std::size_t n) {
+            const auto& job = plan.experts[cpu_experts[n]];
+            return cpu_expert_rows(weights_on_host, buffers.packed.data(), buffers.outputs,
+                                   job.first - cpu_first, job.rows);
+        };
+        auto gate_up    = workspace.alloc(DType::FP32, {2 * width, static_cast<int>(columns)});
+        auto activation = workspace.alloc(DType::BF16, {width, static_cast<int>(columns)});
+        const auto run_gpu = [&] {
+            const ExpertBlock shared(model.weight(prefix + "shared_gate"),
+                                     model.weight(prefix + "shared_up"),
+                                     model.weight(prefix + "shared_down"), c.swiglu_limit,
+                                     options.fast_experts);
+            Tensor input(moe.input.p, DType::BF16,
+                         {static_cast<int>(c.hidden_size), static_cast<int>(columns)});
+            Tensor result(moe.result.p, DType::FP32,
+                          {static_cast<int>(c.hidden_size), static_cast<int>(columns)});
+            timed(counters.verify_shared_seconds, [&] {
+                shared.execute(input, gate_up, activation, result, stream(), options.gemv_v2_mode,
+                               true);
+            });
+            if (!device_rows) { return; }
+            // Packed inputs of the GPU and borrowed jobs: one copy kernel.
+            std::vector<std::int32_t> targets(device_rows);
+            for (std::uint32_t row = 0; row < device_rows; ++row) {
+                targets[row] = static_cast<std::int32_t>(row);
+            }
+            verify_copy_columns(moe.input.p, hidden * 2, gathered, hidden * 2, hidden * 2,
+                                std::span<const std::int32_t>(plan.column).first(device_rows),
+                                targets, stream());
+            if (remote_end > remote_begin) {
+                // The worker starts on its experts while this device runs its own.
+                const auto first = plan.first_of[remote_group];
+                remote_verify_run(layer,
+                                  std::span<const VerifyLeanPlan::Expert>(plan.experts)
+                                      .subspan(remote_begin, remote_end - remote_begin),
+                                  plan.rows_of[remote_group], gathered + std::size_t(first) * hidden,
+                                  routed + std::size_t(first) * hidden);
+                device.bind_to_current_thread();
+            }
+            for (const auto& job : plan.experts) {
+                if (job.placement != VerifyPlacement::gpu) { continue; }
+                const auto block = expert(layer, job.id, hold_decode_tiers());
+                Tensor rows_in(gathered + std::size_t(job.first) * hidden, DType::BF16,
+                               {static_cast<int>(c.hidden_size), static_cast<int>(job.rows)});
+                Tensor rows_out(routed + std::size_t(job.first) * hidden, DType::FP32,
+                                {static_cast<int>(c.hidden_size), static_cast<int>(job.rows)});
+                auto gates       = gate_up.slice(1, 0, static_cast<int>(job.rows));
+                auto activations = activation.slice(1, 0, static_cast<int>(job.rows));
+                timed(counters.verify_gpu_seconds, [&] {
+                    block.execute(rows_in, gates, activations, rows_out, stream(),
+                                  options.gemv_v2_mode, true);
+                });
+            }
+        };
+        std::vector<std::array<Weight, 3>> held(cpu_experts.size());
+        std::vector<std::uint8_t> on_lane(cpu_experts.size(), 0);
+        std::vector<double> seconds(cpu_experts.size(), 0.0);
+        const bool gated = cpu_rows && sync_lean_ready() && lane_gate_usable();
+        bool deferred = false, gpu_ran = false;
+        (void)hold_nested(
+            cpu_experts.size(),
+            [&](std::size_t n, const std::function<void()>& inner) {
+                residency->on_host(layer, plan.experts[cpu_experts[n]].id,
+                                   [&](const std::array<Weight, 3>& weights_on_host) {
+                    if (residency->landing_contains(weights_on_host[0].payload)) {
+                        // The landing frame is reused by the next lease: computed at once here.
+                        seconds[n] = compute(weights_on_host, n);
+                    } else {
+                        held[n]    = weights_on_host;
+                        on_lane[n] = 1;
+                    }
+                    inner();
+                });
+            },
+            [&] {
+                auto& thread = cpu_lane();
+                const bool lane_work =
+                    std::find(on_lane.begin(), on_lane.end(), std::uint8_t{1}) != on_lane.end();
+                if (lane_work && gated) {
+                    // The job owns copies of its weights; it reads `packed` and writes `outputs`
+                    // until it is joined after the next routing readback.
+                    auto& job = deferred_lane;
+                    job.verify = true;
+                    job.weights.clear();
+                    job.slots.clear();
+                    job.first.clear();
+                    job.rows.clear();
+                    job.works.clear();
+                    for (std::size_t n = 0; n < cpu_experts.size(); ++n) {
+                        if (!on_lane[n]) { continue; }
+                        const auto& expert_job = plan.experts[cpu_experts[n]];
+                        job.weights.push_back(held[n]);
+                        job.first.push_back(expert_job.first - cpu_first);
+                        job.rows.push_back(expert_job.rows);
+                        job.works.push_back(work_per_row * expert_job.rows);
+                    }
+                    job.seconds.assign(job.weights.size(), 0.0);
+                    job.work          = work_per_row;
+                    job.verify_input  = buffers.packed.data();
+                    job.verify_output = buffers.outputs;
+                    if (++gate_sequence == 0) { ++gate_sequence; }
+                    job.sequence = gate_sequence;
+                    thread.start([this, sequence = job.sequence] { run_deferred_lane(sequence); });
+                    job.pending = deferred = gate_pending = true;
+                } else if (lane_work) {
+                    thread.start([&] {
+                        for (std::size_t n = 0; n < cpu_experts.size(); ++n) {
+                            if (on_lane[n]) { seconds[n] = compute(held[n], n); }
+                        }
+                    });
+                }
+                CpuLaneJoin join(thread);
+                run_gpu();
+                gpu_ran = true;
+                device.flush();
+                if (deferred) {
+                    join.detach(); // joined after the next routing readback
+                    return;
+                }
+                if (!lane_work) { return; }
+                const auto waited = SyncClock::now();
+                const bool busy   = thread.busy();
+                join.wait();
+                note_sync(sync_lane_join, waited, busy);
+                const auto wait_seconds =
+                    std::chrono::duration<double>(SyncClock::now() - waited).count();
+                counters.cpu_lane_wait_seconds += wait_seconds;
+                counters.verify_lane_wait_seconds += wait_seconds;
+            });
+        if (!gpu_ran) {
+            // A host lease was not granted (as in decode, the routes then run one by one here).
+            run_gpu();
+            for (std::size_t n = 0; n < cpu_experts.size(); ++n) {
+                if (on_lane[n] || seconds[n] > 0) { continue; }
+                residency->on_host(layer, plan.experts[cpu_experts[n]].id,
+                                   [&](const std::array<Weight, 3>& weights_on_host) {
+                                       seconds[n] = compute(weights_on_host, n);
+                                   });
+            }
+            for (std::size_t n = 0; n < cpu_experts.size(); ++n) {
+                if (!on_lane[n]) { continue; }
+                on_lane[n] = 0; // its lease was released: computed again under a new lease
+                residency->on_host(layer, plan.experts[cpu_experts[n]].id,
+                                   [&](const std::array<Weight, 3>& weights_on_host) {
+                                       seconds[n] = compute(weights_on_host, n);
+                                   });
+            }
+        }
+        for (std::size_t n = 0; n < cpu_experts.size(); ++n) {
+            if (deferred && on_lane[n]) { continue; } // booked when the lane is joined
+            observe_cpu_seconds(work_per_row * plan.experts[cpu_experts[n]].rows, seconds[n]);
+            counters.verify_cpu_seconds += seconds[n];
+        }
+        if (!cpu_experts.empty()) { ++counters.cpu_lane_overlaps; }
+        if (cpu_rows) {
+            const auto started = std::chrono::steady_clock::now();
+            if (gate_pending) {
+                // Sync-lean: the device (not the host) waits here until the lane published.
+                enqueue_lane_gate(gate_device, deferred_lane.sequence, lane_gate_timeout_ns,
+                                  stream());
+                gate_pending = false;
+                ++sync_profile.gated_layers;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(routed + std::size_t(cpu_first) * hidden, buffers.outputs,
+                                       std::size_t(cpu_rows) * hidden * 4,
+                                       cudaMemcpyHostToDevice, stream()));
+            CUDA_CHECK(cudaEventRecord(verify_out_event, stream()));
+            verify_out_pending = true;
+            counters.cpu_transfer_bytes += std::uint64_t(cpu_rows) * hidden * 4;
+            counters.cpu_transfer_seconds +=
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        }
+        verify_routed_combine(static_cast<float*>(moe.result.p), routed,
+                              static_cast<const float*>(moe.weights.p), plan.slot,
+                              static_cast<int>(c.hidden_size), static_cast<int>(columns),
+                              static_cast<int>(top_k), stream());
+        ++sync_profile.layers;
+        sync_profile.cpu_layers += cpu_rows ? 1 : 0;
+        sync_profile.cpu_routes += cpu_rows;
+    }
+
+    // The head for every column of the pass: one projection, one pinned readback.
+    void enqueue_verify_logits() {
+        device.bind_to_current_thread();
+        auto& buffers      = verify_buffers();
+        auto& frame        = buffers.frame;
+        const auto columns = frame.count;
+        Tensor incoming(frame.columns.p, DType::FP32,
+                        {static_cast<int>(c.hc_mult * c.hidden_size), static_cast<int>(columns)});
+        incoming.nb[1] = static_cast<std::int64_t>(carry.bytes);
+        Tensor previous_mix(buffers.previous.p, DType::FP32,
+                            {static_cast<int>(c.hc_mult), static_cast<int>(columns)});
+        const auto previous_offset =
+            static_cast<std::byte*>(previous.data) - static_cast<std::byte*>(carry.p);
+        CUDA_CHECK(cudaMemcpy2DAsync(previous_mix.data, std::size_t(c.hc_mult) * sizeof(float),
+            static_cast<std::byte*>(frame.columns.p) + previous_offset, carry.bytes,
+            std::size_t(c.hc_mult) * sizeof(float), columns, cudaMemcpyDeviceToDevice, stream()));
+        Tensor normalized(buffers.normalized.p, DType::BF16,
+                          {static_cast<int>(c.hidden_size), static_cast<int>(columns)});
+        Tensor output(buffers.logits.p, DType::FP32,
+                      {static_cast<int>(c.vocab_size), static_cast<int>(columns)});
+        ops::manifold_hc_pre_norm(incoming, &previous_mix, vector("text/final_norm"), c.hc_mult,
+                                  c.rms_norm_eps, normalized, nullptr, stream());
+        ops::projection_fp32(normalized, model.weight("text/output_head"), output, stream());
+        CUDA_CHECK(cudaMemcpyAsync(buffers.logits_host.data(), output.data, output.bytes(),
+                                   cudaMemcpyDeviceToHost, stream()));
+        CUDA_CHECK(cudaEventRecord(verify_logits_event, stream()));
+        device.flush();
+    }
+
+    void read_verify_logits(std::vector<std::vector<float>>& all_logits) {
+        device.bind_to_current_thread();
+        auto& buffers      = verify_buffers();
+        const auto columns = buffers.frame.count;
+        const auto started = SyncClock::now();
+        note_sync(sync_logits, started, await_event(verify_logits_event));
+        counters.verify_logits_seconds +=
+            std::chrono::duration<double>(SyncClock::now() - started).count();
+        const auto* values = static_cast<const float*>(buffers.logits_host.data());
+        const auto count   = std::size_t(columns) * c.vocab_size;
+        if (!std::all_of(values, values + count, [](float value) { return std::isfinite(value); })) {
+            throw std::runtime_error("DeepSeek verify: nonfinite vocabulary logits");
+        }
+        all_logits.clear();
+        all_logits.reserve(columns);
+        for (std::uint32_t column = 0; column < columns; ++column) {
+            const auto* first = values + std::size_t(column) * c.vocab_size;
+            all_logits.emplace_back(first, first + c.vocab_size);
+        }
+    }
+    // ---- end decode-shaped verification -------------------------------------------------------
+
     std::vector<float> logits() { return read_logits(enqueue_logits()); }
 
     Tensor enqueue_logits() {
@@ -3573,6 +4225,7 @@ struct Program::Impl {
     std::uint64_t handoff_bytes = 0;
     std::uint64_t steps         = 0;
     double step_wall_seconds    = 0;
+    double verify_wall_seconds  = 0; // verify_lean passes (host wall)
     bool local_prefill_chunk    = false; // WP3: this prefill chunk uses prompt_moe_local
 
     // Any state change but verify_columns makes the recorded verification undo unusable.
@@ -3854,6 +4507,19 @@ struct Program::Impl {
                             run_borrowed_experts(owner, worker, layer, chosen, handled, input,
                                                  output);
                             segments[worker]->device.flush();
+                        };
+                    // Decode-shaped verification: the same borrowed routes, grouped by expert.
+                    segments[owner]->remote_verify_plan = [this, owner, worker](std::uint32_t layer,
+                                                                                std::uint32_t id) {
+                        const std::array<std::int32_t, 1> chosen{static_cast<std::int32_t>(id)};
+                        return plan_borrowed_experts(owner, worker, layer, chosen)[0] != 0;
+                    };
+                    segments[owner]->remote_verify_run =
+                        [this, owner, worker](std::uint32_t layer,
+                                              std::span<const VerifyLeanPlan::Expert> experts,
+                                              std::uint32_t rows, const void* input,
+                                              float* output) {
+                            verify_remote_run(owner, worker, layer, experts, rows, input, output);
                         };
                 }
             }
@@ -4377,6 +5043,208 @@ struct Program::Impl {
         poisoned = false;
     }
 
+    // ---- decode-shaped verification (ProgramToggles::verify_lean) ------------------------------
+    // The owner's experts that only the worker holds in VRAM (decode borrowed routes): the packed
+    // input rows go to the worker, each expert runs once on its rows there with the decode
+    // kernels, and the packed outputs come back into the owner's routed rows. Enqueue only.
+    void verify_remote_run(std::size_t owner, std::size_t worker, std::uint32_t layer,
+                           std::span<const VerifyLeanPlan::Expert> experts, std::uint32_t rows,
+                           const void* input, float* output) {
+        if (experts.empty() || !rows) { return; }
+        auto& source = *segments[owner];
+        auto& target = *segments[worker];
+        const auto first  = experts.front().first;
+        const auto hidden = static_cast<int>(c.hidden_size);
+        const auto width  = static_cast<int>(c.moe_intermediate_size);
+        const DeviceGuard restore(target.device.device);
+        target.device.bind_to_current_thread();
+        target.workspace.reset();
+        auto inputs  = target.workspace.alloc(DType::BF16, {hidden, static_cast<int>(rows)});
+        auto outputs = target.workspace.alloc(DType::FP32, {hidden, static_cast<int>(rows)});
+        auto gates   = target.workspace.alloc(DType::FP32,
+                                              {2 * width, static_cast<int>(verification_max_columns)});
+        auto activated = target.workspace.alloc(DType::BF16,
+                                                {width, static_cast<int>(verification_max_columns)});
+        transfer(owner, worker, input, inputs.data, std::size_t(rows) * hidden * 2,
+                 HandoffKind::borrowed);
+        for (const auto& job : experts) {
+            if (job.first < first || job.first - first + job.rows > rows ||
+                job.rows > verification_max_columns) {
+                throw std::logic_error("DeepSeek verify lean: borrowed rows outside the batch");
+            }
+            const std::array<std::int32_t, 1> used{static_cast<std::int32_t>(job.id)};
+            for (std::uint32_t row = 0; row < job.rows; ++row) {
+                target.residency->touch(layer, used);
+            }
+            const auto block = target.expert(layer, job.id);
+            auto rows_in  = inputs.slice(1, static_cast<int>(job.first - first), static_cast<int>(job.rows));
+            auto rows_out = outputs.slice(1, static_cast<int>(job.first - first), static_cast<int>(job.rows));
+            auto gate_up  = gates.slice(1, 0, static_cast<int>(job.rows));
+            auto middle   = activated.slice(1, 0, static_cast<int>(job.rows));
+            target.timed(source.counters.verify_remote_seconds, [&] {
+                block.execute(rows_in, gate_up, middle, rows_out, target.stream(),
+                              target.options.gemv_v2_mode, true);
+            });
+        }
+        transfer(worker, owner, outputs.data, output, std::size_t(rows) * hidden * 4,
+                 HandoffKind::borrowed);
+        source.counters.borrowed_decode_hits += rows;
+        target.device.flush();
+    }
+
+    // One decode-shaped verification pass of `tokens` (1..6 columns at positions next..):
+    // per segment prepare_verify_lean + run_verify_lean (the lean step generalized to C
+    // columns), the columns handed to the next segment in one copy, then the head of all
+    // columns with one readback. The undo record (verification_undo.h) is kept by the caller.
+    void verify_lean(std::span<const std::int32_t> tokens,
+                     std::vector<std::vector<float>>& all_logits) {
+        poisoned = true;
+        const auto pass_started = std::chrono::steady_clock::now();
+        const auto columns      = static_cast<std::uint32_t>(tokens.size());
+        const bool lines =
+            options.profile && (options.toggles.event_profile || options.toggles.step_profile);
+        std::vector<ProgramStats> before;
+        for (auto& segment : segments) {
+            before.push_back(segment->counters);
+            segment->sync_profile = {};
+        }
+        // Lean schedule for the pass (stream-ordered expert loads, device finite guard, sync-lean
+        // lane gate); cleared on every exit.
+        struct LeanScope {
+            std::vector<std::unique_ptr<SegmentExecution>>& segments;
+            explicit LeanScope(std::vector<std::unique_ptr<SegmentExecution>>& all) : segments(all) {
+                for (auto& segment : segments) { segment->lean_step = true; }
+            }
+            ~LeanScope() {
+                for (auto& segment : segments) {
+                    segment->lean_step       = false;
+                    segment->engram_staged   = false;
+                    segment->engram_column   = 0;
+                    segment->logits_readback = false;
+                    if (segment->verify_lean_buffers) {
+                        segment->verify_lean_buffers->attention.metadata_view = nullptr;
+                    }
+                }
+            }
+        } lean_scope(segments);
+        std::vector<double> segment_seconds(segments.size(), 0.0);
+        guard_finite([&] {
+            for (std::size_t index = 0; index < segments.size(); ++index) {
+                auto& segment = *segments[index];
+                const auto segment_started = std::chrono::steady_clock::now();
+                if (segment.residency) { segment.residency->begin_round(); }
+                if (segment.cpu_policy) {
+                    segment.counters.observed_cpu_load =
+                        sample_system_cpu_load(segment.cpu_load_meter);
+                }
+                segment.prepare_verify_lean(tokens);
+                if (index) {
+                    auto& sender = *segments[index - 1];
+                    transfer(index - 1, index, sender.verify_lean_buffers->frame.columns.p,
+                             segment.verify_lean_buffers->frame.columns.p,
+                             std::size_t(segment.carry.bytes) * columns, HandoffKind::boundary);
+                    {
+                        // Submit the sender's tail now (WDDM batches launches).
+                        const DeviceGuard guard(sender.device.device);
+                        sender.device.flush();
+                    }
+                    import_sources(index, next, next + columns);
+                }
+                segment.run_verify_lean(tokens);
+                segment_seconds[index] = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - segment_started).count();
+            }
+            auto& last = *segments.back();
+            last.enqueue_verify_logits();
+            for (auto& segment : segments) { segment->check_finite(); }
+            last.read_verify_logits(all_logits);
+            for (auto& segment : segments) { segment->check_lane_gate(); }
+            return 0;
+        });
+        for (auto& segment : segments) { segment->collect_profile(); }
+        if (options.dspark_taps) {
+            for (auto& segment : segments) { segment->flush_dspark_taps(); }
+        }
+        next += columns;
+        const auto wall =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - pass_started).count();
+        verify_wall_seconds += wall;
+        for (std::size_t index = 0; index < segments.size(); ++index) {
+            auto& counters = segments[index]->counters;
+            ++counters.verify_passes;
+            counters.verify_columns += columns;
+            counters.verify_wall_seconds += segment_seconds[index];
+        }
+        if (lines) { emit_verify_profile(next, columns, wall, before, segment_seconds); }
+        poisoned = false;
+    }
+
+    // One line per segment and pass (profile + event_profile or step_profile): the segment's
+    // host span and its split (milliseconds), the union of routed experts summed over its layers
+    // and the routed jobs; the sync profile of the pass follows; every 32 passes the cumulative
+    // mean union per layer (all / CPU lane).
+    void emit_verify_profile(std::uint32_t position, std::uint32_t columns, double wall,
+                             const std::vector<ProgramStats>& before,
+                             const std::vector<double>& segment_seconds) const {
+        for (std::size_t index = 0; index < segments.size(); ++index) {
+            const auto& now  = segments[index]->counters;
+            const auto& then = before[index];
+            const auto layers = now.verify_layers - then.verify_layers;
+            const auto per_layer = [&](std::uint64_t value) {
+                return layers ? double(value) / double(layers) : 0.0;
+            };
+            std::fprintf(stderr,
+                         "deepseek_verify_lean position=%u columns=%u segment=%zu wall_ms=%.3f "
+                         "segment_ms=%.3f attention_ms=%.3f shared_ms=%.3f gpu_experts_ms=%.3f "
+                         "borrowed_ms=%.3f cpu_lane_ms=%.3f lane_wait_ms=%.3f route_wait_ms=%.3f "
+                         "logits_wait_ms=%.3f union=%llu union_gpu=%llu union_borrowed=%llu "
+                         "union_cpu=%llu jobs=%llu layers=%llu union_per_layer=%.2f "
+                         "cpu_union_per_layer=%.2f\n",
+                         position, columns, index, wall * 1e3, segment_seconds[index] * 1e3,
+                         (now.verify_attention_seconds - then.verify_attention_seconds) * 1e3,
+                         (now.verify_shared_seconds - then.verify_shared_seconds) * 1e3,
+                         (now.verify_gpu_seconds - then.verify_gpu_seconds) * 1e3,
+                         (now.verify_remote_seconds - then.verify_remote_seconds) * 1e3,
+                         (now.verify_cpu_seconds - then.verify_cpu_seconds) * 1e3,
+                         (now.verify_lane_wait_seconds - then.verify_lane_wait_seconds) * 1e3,
+                         (now.verify_route_wait_seconds - then.verify_route_wait_seconds) * 1e3,
+                         (now.verify_logits_seconds - then.verify_logits_seconds) * 1e3,
+                         static_cast<unsigned long long>(now.verify_union - then.verify_union),
+                         static_cast<unsigned long long>(now.verify_union_gpu - then.verify_union_gpu),
+                         static_cast<unsigned long long>(now.verify_union_remote -
+                                                         then.verify_union_remote),
+                         static_cast<unsigned long long>(now.verify_union_cpu - then.verify_union_cpu),
+                         static_cast<unsigned long long>(now.verify_jobs - then.verify_jobs),
+                         static_cast<unsigned long long>(layers),
+                         per_layer(now.verify_union - then.verify_union),
+                         per_layer(now.verify_union_cpu - then.verify_union_cpu));
+        }
+        emit_sync_profile(position);
+        const auto passes = segments.front()->counters.verify_passes;
+        if (passes % 32 == 0) {
+            for (std::size_t index = 0; index < segments.size(); ++index) {
+                const auto& segment = *segments[index];
+                if (segment.verify_layer_union.empty()) { continue; }
+                std::string line;
+                char item[64];
+                for (auto layer = segment.ownership.begin; layer < segment.ownership.end; ++layer) {
+                    std::snprintf(item, sizeof(item), " L%u=%.2f/%.2f", layer,
+                                  double(segment.verify_layer_union[layer]) / double(passes),
+                                  double(segment.verify_layer_union_cpu[layer]) / double(passes));
+                    line += item;
+                }
+                std::fprintf(stderr,
+                             "deepseek_verify_union segment=%zu passes=%llu "
+                             "mean_columns=%.3f layers(union/cpu):%s\n",
+                             index, static_cast<unsigned long long>(passes),
+                             double(segment.counters.verify_columns) / double(passes),
+                             line.c_str());
+            }
+        }
+        std::fflush(stderr);
+    }
+    // ---- end decode-shaped verification -------------------------------------------------------
+
     std::vector<float> step(std::int32_t id) {
         if (poisoned || next >= capacity || id < 0 || id >= static_cast<int>(c.vocab_size)) {
             throw std::invalid_argument(
@@ -4660,7 +5528,12 @@ std::vector<std::vector<float>> Program::verify_columns(std::span<const std::int
             const DeviceGuard guard(segment->device.device);
             segment->begin_verify_undo(begin, count);
         }
-        prefill_impl(tokens, &result);
+        if (impl_->options.toggles.verify_lean) {
+            // Decode-shaped pass (ProgramToggles::verify_lean); same undo record.
+            impl_->verify_lean(tokens, result);
+        } else {
+            prefill_impl(tokens, &result);
+        }
     } catch (...) {
         impl_->discard_verify_undo();
         throw;
@@ -5357,7 +6230,26 @@ ProgramStats Program::stats() const {
         result.cpu_lane_overlaps += counters.cpu_lane_overlaps;
         result.route_predictions += counters.route_predictions;
         result.route_prediction_hits += counters.route_prediction_hits;
+        // Decode-shaped verification: passes/columns per pass (every segment runs each), the
+        // rest summed over segments (layers, unions, jobs and device/host spans).
+        result.verify_passes  = std::max(result.verify_passes, counters.verify_passes);
+        result.verify_columns = std::max(result.verify_columns, counters.verify_columns);
+        result.verify_layers += counters.verify_layers;
+        result.verify_union += counters.verify_union;
+        result.verify_union_cpu += counters.verify_union_cpu;
+        result.verify_union_gpu += counters.verify_union_gpu;
+        result.verify_union_remote += counters.verify_union_remote;
+        result.verify_jobs += counters.verify_jobs;
+        result.verify_attention_seconds += counters.verify_attention_seconds;
+        result.verify_shared_seconds += counters.verify_shared_seconds;
+        result.verify_gpu_seconds += counters.verify_gpu_seconds;
+        result.verify_remote_seconds += counters.verify_remote_seconds;
+        result.verify_cpu_seconds += counters.verify_cpu_seconds;
+        result.verify_lane_wait_seconds += counters.verify_lane_wait_seconds;
+        result.verify_route_wait_seconds += counters.verify_route_wait_seconds;
+        result.verify_logits_seconds += counters.verify_logits_seconds;
     }
+    result.verify_wall_seconds = impl_->verify_wall_seconds;
     result.steps             = impl_->steps;
     result.step_wall_seconds = impl_->step_wall_seconds;
     return result;
