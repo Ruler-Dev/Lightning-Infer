@@ -1,6 +1,7 @@
 #include "models/deepseek_v41/engram.h"
 
 #include "models/deepseek_v41/gguf_storage.h"
+#include "ops/gguf_decode_fast/gemv_v2.h"
 
 #include "infernix/ops/embedding.h"
 #include "infernix/ops/normalized_key_gate.h"
@@ -34,7 +35,7 @@ EngramBlock::EngramBlock(Weight projection, Tensor gate, std::int32_t streams, f
 }
 
 void EngramBlock::execute(const Weight& packed_rows, const Tensor& row_ids, Tensor& residual,
-                          Tensor& row_vectors, Tensor& keys_values, cudaStream_t stream) const {
+                          Tensor& row_vectors, Tensor& keys_values, cudaStream_t stream, int gemv_v2_mode) const {
     const int tokens = residual.ne[1];
     const auto count = std::int64_t(tokens) * rows_per_token();
     if (tokens <= 0 || count > std::numeric_limits<std::int32_t>::max() ||
@@ -49,7 +50,11 @@ void EngramBlock::execute(const Weight& packed_rows, const Tensor& row_ids, Tens
     matrix(keys_values, DType::FP32, projection_.n, tokens);
     Tensor gathered = row_vectors.reshape({256, static_cast<int>(count)});
     ops::embedding(row_ids, packed_rows, gathered, stream);
-    ops::projection_fp32(row_vectors, projection_, keys_values, stream);
+    if (gemv_v2_mode == 0 ||
+        !ops::detail::try_gguf_gemv_v2(row_vectors, projection_, keys_values, stream,
+                                       static_cast<ops::detail::GemvV2Mode>(gemv_v2_mode))) {
+        ops::projection_fp32(row_vectors, projection_, keys_values, stream);
+    }
     ops::normalized_key_gate(keys_values, gate_, streams_, eps_, residual, stream);
 }
 

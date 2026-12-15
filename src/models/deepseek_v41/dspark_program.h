@@ -36,6 +36,11 @@ struct DSparkProgramOptions {
     std::uint64_t workspace_bytes = 32ULL << 20;
     std::uint64_t staging_bytes   = 96ULL << 20;
     bool expert_upload_pipeline = false;
+    // Device cache of routed expert triples behind the upload pipeline (0: off; each entry is one
+    // upload slot, ~18.8 MB for the MXFP4 1214 drafter; 384 entries hold every expert).
+    std::uint64_t expert_cache_bytes = 0;
+    // Per-phase draft timing on stderr (deepseek_dspark_profile every 32 drafts).
+    bool profile = false;
 };
 
 class DSparkProgramState {

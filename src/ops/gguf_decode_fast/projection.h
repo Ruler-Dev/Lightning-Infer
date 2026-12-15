@@ -52,6 +52,17 @@ namespace infernix::ops::detail {
                                             bool use_gemv_v2 = true);
 
 /**
+ * The same kernels for FP32 activations x[K,T] (contiguous, 16-byte aligned; the K*T*4 bytes
+ * take part in the disjointness check), never GEMV v2. Each product is decoded weight times the
+ * FP32 activation, accumulated in RN FP32 without FMA in the lane association of
+ * gguf::linear_kernel's FP32-input path, so every column is bitwise the GGUF projection_fp32
+ * result for FP32 x (linear_dispatch) while T=2..6 decodes each stored weight once. Same formats
+ * (others return false without inspection); malformed views throw before launch.
+ */
+[[nodiscard]] bool try_gguf_projection_fp32_float_input(const Tensor& input, const Weight& weight,
+                                                        Tensor& output, cudaStream_t stream);
+
+/**
  * Private, unqualified DeepSeek output_a T=1 candidate, never selected by public
  * or Model dispatch. Only Q5_K is supported (other formats return false without
  * tensor inspection). Exactly groups=8, N=1024, K=4096: weight.n=groups*N,

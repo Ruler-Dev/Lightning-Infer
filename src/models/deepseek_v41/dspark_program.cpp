@@ -10,15 +10,19 @@
 #include "infernix/ops/projection_fp32.h"
 #include "infernix/ops/rotary_tail.h"
 #include "infernix/ops/sparse_mqa.h"
+#include "ops/gguf_decode_fast/projection.h"
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace infernix::models::deepseek_v41 {
 namespace {
@@ -44,10 +48,21 @@ private:
 
 class ExpertUploadPipeline {
 public:
-    ExpertUploadPipeline(const DSparkModel& model, DeviceContext& device)
+    // cache_bytes > 0: a device cache of whole expert triples (slot_bytes each, least recently
+    // used out) filled by a device-to-device copy of each upload after its use, so a routed
+    // expert seen in an earlier draft is not uploaded again (INFERNIX_DEEPSEEK_DSPARK_EXPERT_CACHE_MIB).
+    ExpertUploadPipeline(const DSparkModel& model, DeviceContext& device,
+                         std::uint64_t cache_bytes = 0)
         : device_(device), slot_bytes_(maximum_slot_bytes(model)) {
         for (auto& slot : slots_) { slot = std::make_unique<Slot>(device_, slot_bytes_); }
         CUDA_CHECK(cudaStreamCreateWithFlags(&transfer_stream_, cudaStreamNonBlocking));
+        const auto all = std::uint64_t(model.config().num_hidden_layers) * model.config().num_experts;
+        const auto entries = std::min<std::uint64_t>(cache_bytes / slot_bytes_, all);
+        if (entries) {
+            cache_ = DeviceBuffer(static_cast<std::size_t>(entries) * slot_bytes_);
+            cache_entries_.resize(static_cast<std::size_t>(entries));
+            cache_index_.reserve(static_cast<std::size_t>(entries));
+        }
     }
 
     ~ExpertUploadPipeline() noexcept {
@@ -76,12 +91,17 @@ public:
         }
         if (slot.upload_recorded) { slot.ready.synchronize(); }
         if (slot.consumed_recorded) { slot.consumed.wait(transfer_stream_); }
+        const auto copy_begin = std::chrono::steady_clock::now();
         for (std::size_t matrix = 0; matrix < tensors.size(); ++matrix) {
             const auto& tensor = *tensors[matrix];
             if (tensor.device == device_.device) { continue; }
             std::memcpy(static_cast<std::byte*>(slot.host.data()) + offsets[matrix],
                         tensor.stored_bytes.data(), tensor.stored_bytes.size());
+            upload_bytes += tensor.stored_bytes.size();
         }
+        host_copy_seconds += std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - copy_begin).count();
+        slot.offsets = offsets;
         for (std::size_t matrix = 0; matrix < tensors.size(); ++matrix) {
             const auto& tensor = *tensors[matrix];
             if (tensor.device == device_.device) { continue; }
@@ -109,6 +129,64 @@ public:
         slot.consumed_recorded = true;
     }
 
+    // Cache protocol of one moe() call: begin_call(), cached() for every routed expert (hits are
+    // protected from eviction until the next call), then retain() each miss between its
+    // acquire() and consumed(). All cache writes and reads are ordered on the compute stream.
+    bool cache_enabled() const noexcept { return !cache_entries_.empty(); }
+    void begin_call() noexcept { ++call_; }
+
+    const std::array<Weight, 3>* cached(std::uint64_t key) {
+        const auto found = cache_index_.find(key);
+        if (found == cache_index_.end()) { ++cache_misses; return nullptr; }
+        auto& entry = cache_entries_[found->second];
+        entry.used = ++tick_;
+        entry.call = call_;
+        ++cache_hits;
+        return &entry.weights;
+    }
+
+    void retain(std::size_t index, std::uint64_t key, const DSparkExpertWeights& source) {
+        if (cache_entries_.empty() || cache_index_.count(key)) { return; }
+        const std::array<const DSparkTensor*, 3> tensors{&source.gate, &source.up, &source.down};
+        if (std::all_of(tensors.begin(), tensors.end(), [&](const DSparkTensor* tensor) {
+                return tensor->device == device_.device;
+            })) {
+            return;
+        }
+        std::size_t victim = cache_entries_.size();
+        for (std::size_t entry = 0; entry < cache_entries_.size(); ++entry) {
+            const auto& candidate = cache_entries_[entry];
+            if (candidate.call == call_ && candidate.key != empty_key) { continue; }
+            if (victim == cache_entries_.size() || candidate.used < cache_entries_[victim].used) {
+                victim = entry;
+            }
+        }
+        if (victim == cache_entries_.size()) { return; }
+        auto& entry = cache_entries_[victim];
+        if (entry.key != empty_key) { cache_index_.erase(entry.key); }
+        const auto& slot = *slots_.at(index);
+        auto* base = static_cast<std::byte*>(cache_.p) + victim * slot_bytes_;
+        for (std::size_t matrix = 0; matrix < tensors.size(); ++matrix) {
+            const auto& tensor = *tensors[matrix];
+            if (tensor.device == device_.device) {
+                entry.weights[matrix] = tensor.weight;
+                continue;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(base + slot.offsets[matrix],
+                static_cast<const std::byte*>(slot.device.p) + slot.offsets[matrix],
+                tensor.stored_bytes.size(), cudaMemcpyDeviceToDevice, device_.stream));
+            entry.weights[matrix] = relocated(tensor, base + slot.offsets[matrix]);
+        }
+        entry.key = key;
+        entry.used = ++tick_;
+        entry.call = call_;
+        cache_index_[key] = victim;
+    }
+
+    std::size_t cache_slots() const noexcept { return cache_entries_.size(); }
+    std::uint64_t cache_hits = 0, cache_misses = 0, upload_bytes = 0;
+    double host_copy_seconds = 0;
+
     void synchronize() {
         CUDA_CHECK(cudaStreamSynchronize(transfer_stream_));
         device_.synchronize();
@@ -124,7 +202,7 @@ public:
     }
 
     std::uint64_t host_bytes() const noexcept { return 2ULL * slot_bytes_; }
-    std::uint64_t device_bytes() const noexcept { return 2ULL * slot_bytes_; }
+    std::uint64_t device_bytes() const noexcept { return 2ULL * slot_bytes_ + cache_.bytes; }
 
 private:
     struct Slot {
@@ -132,6 +210,7 @@ private:
         DeviceBuffer device;
         CudaCompletionEvent ready, consumed;
         std::array<Weight, 3> weights{};
+        std::array<std::size_t, 3> offsets{};
         bool upload_recorded = false, consumed_recorded = false;
 
         Slot(DeviceContext& context, std::size_t bytes)
@@ -187,10 +266,20 @@ private:
         return weight;
     }
 
+    static constexpr std::uint64_t empty_key = ~std::uint64_t(0);
+    struct CacheEntry {
+        std::uint64_t key = empty_key, used = 0, call = 0;
+        std::array<Weight, 3> weights{};
+    };
+
     DeviceContext& device_;
     std::size_t slot_bytes_;
     std::array<std::unique_ptr<Slot>, 2> slots_;
     cudaStream_t transfer_stream_ = nullptr;
+    DeviceBuffer cache_;
+    std::vector<CacheEntry> cache_entries_;
+    std::unordered_map<std::uint64_t, std::size_t> cache_index_;
+    std::uint64_t tick_ = 0, call_ = 0;
 };
 
 void finite(std::span<const float> values) {
@@ -228,9 +317,23 @@ void project_device(const Tensor& input, const Weight& weight, Tensor& output,
         Tensor matrix(const_cast<void*>(weight.qdata), DType::BF16, {weight.k, weight.n});
         const Tensor* parts[] = {&matrix};
         ops::projection_fp32(input, parts, output, stream);
-    } else {
-        ops::projection_fp32(input, weight, output, stream);
+        return;
     }
+    // Original GGUF blocks (routed MXFP4 experts, the trunk's vocabulary head): the register
+    // kernels decode each stored weight once for T=2..6 and are bitwise the linear_dispatch result
+    // of ops::projection_fp32 (same lane association, RN without FMA). A view they do not accept
+    // throws before launch and keeps the original route.
+    if (is_gguf(weight.qtype) && weight.layout == QuantLayout::GgufBlocks) {
+        try {
+            const bool done = input.dtype == DType::FP32
+                ? ops::detail::try_gguf_projection_fp32_float_input(input, weight, output, stream)
+                : input.dtype == DType::BF16 &&
+                  ops::detail::try_gguf_projection_fp32(input, weight, output, stream, false);
+            if (done) { return; }
+        } catch (const std::invalid_argument&) {
+        }
+    }
+    ops::projection_fp32(input, weight, output, stream);
 }
 
 std::vector<float> dense_host(const DSparkTensor& tensor) {
@@ -419,6 +522,20 @@ struct DSparkProgram::Impl {
     bool expert_upload_pipeline_enabled = false;
     std::unique_ptr<DSparkExpertLane> lane;
     DeviceBuffer lane_one;
+    // INFERNIX_DEEPSEEK_DSPARK_PROFILE: per-phase draft wall time (phase ends synchronize the
+    // stream), printed every 32 drafts as deepseek_dspark_profile.
+    struct Profile {
+        std::uint64_t drafts = 0, experts = 0, routes = 0;
+        double total = 0, embed = 0, attention = 0, router = 0, routed = 0, shared = 0,
+               head = 0, markov = 0;
+    };
+    bool profile_enabled = false;
+    Profile profile;
+    using Clock = std::chrono::steady_clock;
+    static double since(Clock::time_point begin) {
+        return std::chrono::duration<double>(Clock::now() - begin).count();
+    }
+    void emit_profile() const;
 
     Impl(const DSparkModel& model_value, const Model& trunk_value, DeviceContext& device_value,
          std::uint32_t context_value, DSparkProgramOptions options)
@@ -459,9 +576,11 @@ struct DSparkProgram::Impl {
             const float one = 1;
             lane_one.copy_from_host(&one, 4);
         } else if (options.expert_upload_pipeline) {
-            expert_upload_pipeline = std::make_unique<ExpertUploadPipeline>(model, device);
+            expert_upload_pipeline = std::make_unique<ExpertUploadPipeline>(
+                model, device, options.expert_cache_bytes);
             expert_upload_pipeline_enabled = true;
         }
+        profile_enabled = options.profile;
     }
 
     // One routed-expert evaluation on (arena, stream): gate/up projections, clamped SwiGLU scaled
@@ -809,6 +928,7 @@ void DSparkProgram::Impl::moe(std::uint32_t block, const Tensor& input, Tensor& 
     auto logits = alloc(DType::FP32, config.num_experts, tokens);
     auto ids = alloc(DType::I32, config.experts_per_token, tokens);
     auto scales = alloc(DType::FP32, config.experts_per_token, tokens);
+    const auto router_begin = Clock::now();
     project(input, weights.router, logits);
     {
         auto weight_scope = staging.scope();
@@ -824,6 +944,15 @@ void DSparkProgram::Impl::moe(std::uint32_t block, const Tensor& input, Tensor& 
     const HostTransferFence one_transfer_fence(stream());
     CUDA_CHECK(cudaMemcpyAsync(one.data, &host_one, 4, cudaMemcpyHostToDevice, stream()));
     device.synchronize();
+    if (profile_enabled) {
+        profile.router += since(router_begin);
+        profile.routes += host_ids.size();
+        std::vector<std::int32_t> distinct(host_ids);
+        std::sort(distinct.begin(), distinct.end());
+        profile.experts += std::size_t(
+            std::unique(distinct.begin(), distinct.end()) - distinct.begin());
+    }
+    const auto routed_begin = Clock::now();
     const auto evaluate = [&](const Tensor& batch, const Weight& gate, const Weight& up,
                               const Weight& down, float limit, const Tensor* routing,
                               Tensor& result) {
@@ -859,6 +988,10 @@ void DSparkProgram::Impl::moe(std::uint32_t block, const Tensor& input, Tensor& 
             auto target = output.slice(1, static_cast<int>(token), 1);
             ops::manifold_hc_post(contribution, one, one, 1, target, stream());
         }
+        if (profile_enabled) {
+            device.synchronize();
+            profile.routed += since(routed_begin);
+        }
         return;
     }
     if (expert_upload_pipeline_enabled) {
@@ -879,12 +1012,29 @@ void DSparkProgram::Impl::moe(std::uint32_t block, const Tensor& input, Tensor& 
             }
             if (!job.routes.empty()) { expert_jobs.push_back(std::move(job)); }
         }
-        if (!expert_jobs.empty()) {
-            expert_upload_pipeline->prefetch(0, model.expert(block, expert_jobs.front().expert));
-        }
+        // Resident (cached) experts skip the upload; misses keep the double-buffered pipeline.
+        // Experts are still evaluated in ascending id order, so the output sums are unchanged.
+        auto& pipeline = *expert_upload_pipeline;
+        const auto key = [&](std::uint32_t expert) {
+            return (std::uint64_t(block) << 32) | expert;
+        };
+        std::vector<const std::array<Weight, 3>*> resident(expert_jobs.size(), nullptr);
+        std::vector<std::size_t> misses;
+        pipeline.begin_call();
         for (std::size_t index = 0; index < expert_jobs.size(); ++index) {
-            const auto slot = index % 2;
-            const auto& weights = expert_upload_pipeline->acquire(slot);
+            if (pipeline.cache_enabled()) {
+                resident[index] = pipeline.cached(key(expert_jobs[index].expert));
+            }
+            if (!resident[index]) { misses.push_back(index); }
+        }
+        if (!misses.empty()) {
+            pipeline.prefetch(0, model.expert(block, expert_jobs[misses.front()].expert));
+        }
+        std::size_t miss = 0;
+        for (std::size_t index = 0; index < expert_jobs.size(); ++index) {
+            const bool upload = resident[index] == nullptr;
+            const auto slot = miss % 2;
+            const auto& weights = upload ? pipeline.acquire(slot) : *resident[index];
             const auto& jobs = expert_jobs[index].routes;
             auto expert_scope = workspace.scope();
             const auto count = static_cast<std::uint32_t>(jobs.size());
@@ -909,11 +1059,16 @@ void DSparkProgram::Impl::moe(std::uint32_t block, const Tensor& input, Tensor& 
                 auto target = output.slice(1, static_cast<int>(jobs[row].first), 1);
                 ops::manifold_hc_post(routed, one, one, 1, target, stream());
             }
-            expert_upload_pipeline->consumed(slot);
-            if (index + 1 < expert_jobs.size()) {
+            if (!upload) { continue; }
+            if (pipeline.cache_enabled()) {
+                pipeline.retain(slot, key(expert_jobs[index].expert),
+                                model.expert(block, expert_jobs[index].expert));
+            }
+            pipeline.consumed(slot);
+            ++miss;
+            if (miss < misses.size()) {
                 device.flush();
-                expert_upload_pipeline->prefetch((index + 1) % 2,
-                    model.expert(block, expert_jobs[index + 1].expert));
+                pipeline.prefetch(miss % 2, model.expert(block, expert_jobs[misses[miss]].expert));
             }
         }
     } else {
@@ -955,6 +1110,12 @@ void DSparkProgram::Impl::moe(std::uint32_t block, const Tensor& input, Tensor& 
             }
         }
     }
+    Clock::time_point shared_begin;
+    if (profile_enabled) {
+        device.synchronize();
+        profile.routed += since(routed_begin);
+        shared_begin = Clock::now();
+    }
     {
         auto weight_scope = staging.scope();
         const auto gate = stage(weights.shared_gate), up = stage(weights.shared_up),
@@ -968,6 +1129,34 @@ void DSparkProgram::Impl::moe(std::uint32_t block, const Tensor& input, Tensor& 
         }
         ops::manifold_hc_post(result, post, post, 1, output, stream());
     }
+    if (profile_enabled) {
+        device.synchronize();
+        profile.shared += since(shared_begin);
+    }
+}
+
+void DSparkProgram::Impl::emit_profile() const {
+    const auto drafts = double(profile.drafts);
+    const auto ms = [&](double seconds) { return seconds * 1e3 / drafts; };
+    const auto* pipeline = expert_upload_pipeline.get();
+    const auto per = [&](double value) { return value / drafts; };
+    std::fprintf(stderr,
+                 "deepseek_dspark_profile drafts=%llu ms_per_draft total=%.2f embed=%.2f "
+                 "attention=%.2f router=%.2f routed=%.2f shared=%.2f head=%.2f markov=%.2f "
+                 "other=%.2f experts_per_draft=%.1f routes_per_draft=%.1f cache_slots=%zu "
+                 "cache_hits_per_draft=%.1f cache_misses_per_draft=%.1f host_copy_ms=%.2f "
+                 "upload_mib_per_draft=%.1f\n",
+                 static_cast<unsigned long long>(profile.drafts), ms(profile.total),
+                 ms(profile.embed), ms(profile.attention), ms(profile.router), ms(profile.routed),
+                 ms(profile.shared), ms(profile.head), ms(profile.markov),
+                 ms(profile.total - profile.embed - profile.attention - profile.router -
+                    profile.routed - profile.shared - profile.head - profile.markov),
+                 per(double(profile.experts)), per(double(profile.routes)),
+                 pipeline ? pipeline->cache_slots() : std::size_t(0),
+                 pipeline ? per(double(pipeline->cache_hits)) : 0.0,
+                 pipeline ? per(double(pipeline->cache_misses)) : 0.0,
+                 pipeline ? ms(pipeline->host_copy_seconds) : 0.0,
+                 pipeline ? per(double(pipeline->upload_bytes)) / 1048576.0 : 0.0);
 }
 
 Tensor DSparkProgram::Impl::embeddings(std::int32_t anchor) {
@@ -1038,9 +1227,11 @@ DSparkDraft DSparkProgram::Impl::draft(std::int32_t anchor, std::uint32_t maximu
             "DSpark: incomplete historical KV window; seed_rebase with retained target taps");
     workspace.reset();
     staging.reset();
+    const auto draft_begin = Clock::now();
     const auto tokens = config.block_size, hidden = config.hidden_size, branches = config.hc_mult;
     const auto at = positions(result.block_position, tokens);
     const auto embedding = embeddings(anchor);
+    if (profile_enabled) { profile.embed += since(draft_begin); }
     auto residual = alloc(DType::FP32, branches * hidden, tokens);
     ops::manifold_hc_expand(embedding, branches, residual, stream());
     auto previous = alloc(DType::FP32, branches, tokens);
@@ -1052,10 +1243,12 @@ DSparkDraft DSparkProgram::Impl::draft(std::int32_t anchor, std::uint32_t maximu
     for (std::uint32_t block = 0; block < config.num_hidden_layers; ++block) {
         auto block_scope = workspace.scope();
         const auto& weights = model.block(block);
+        const auto attention_begin = Clock::now();
         const auto attention_mix = coefficients(residual, weights.hc_attention);
         const auto attention_input = normalize(residual, weights.attention_norm, &previous, branches);
         auto attention_output = alloc(DType::FP32, hidden, tokens);
         attention(block, attention_input, at, result.block_position, attention_output);
+        if (profile_enabled) { profile.attention += since(attention_begin); }
         ops::manifold_hc_post(attention_output, attention_mix.post, attention_mix.comb,
                               branches, residual, stream());
         const auto ffn_mix = coefficients(residual, weights.hc_ffn);
@@ -1066,6 +1259,7 @@ DSparkDraft DSparkProgram::Impl::draft(std::int32_t anchor, std::uint32_t maximu
         CUDA_CHECK(cudaMemcpyAsync(previous.data, ffn_mix.pre.data, previous.bytes(),
                                     cudaMemcpyDeviceToDevice, stream()));
     }
+    const auto head_begin = Clock::now();
     const auto host_hidden = dspark_collapse(download(residual), download(previous), hidden,
                                             branches, tokens);
     const HostTransferFence hidden_transfer_fence(stream());
@@ -1076,6 +1270,8 @@ DSparkDraft DSparkProgram::Impl::draft(std::int32_t anchor, std::uint32_t maximu
     auto logits = alloc(DType::FP32, config.vocab_size, tokens);
     project_device(normalized, trunk.weight("text/output_head"), logits, stream());
     const auto host_logits = download(logits);
+    const auto markov_begin = Clock::now();
+    if (profile_enabled) { profile.head += since(head_begin); }
     const auto& embedding_weight = model.markov_first();
     require(embedding_weight.weight.qtype == QType::BF16 &&
                 embedding_weight.stored_bytes.size() ==
@@ -1110,6 +1306,11 @@ DSparkDraft DSparkProgram::Impl::draft(std::int32_t anchor, std::uint32_t maximu
         previous_token = prediction;
     }
     device.synchronize();
+    if (profile_enabled) {
+        profile.markov += since(markov_begin);
+        profile.total += since(draft_begin);
+        if (++profile.drafts % 32 == 0) { emit_profile(); }
+    }
     return result;
 }
 

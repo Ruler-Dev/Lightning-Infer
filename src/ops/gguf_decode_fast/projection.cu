@@ -29,6 +29,15 @@ __device__ __forceinline__ float half_value(unsigned bits) {
     return __half2float(__ushort_as_half(static_cast<unsigned short>(bits)));
 }
 
+// Activation widening: BF16 exactly to FP32, FP32 as is (gguf::linear_kernel's two inputs).
+__device__ __forceinline__ float input_value(const __nv_bfloat16* input, std::size_t index) {
+    return __bfloat162float(input[index]);
+}
+
+__device__ __forceinline__ float input_value(const float* input, std::size_t index) {
+    return input[index];
+}
+
 template <QType Format>
 __device__ __forceinline__ float decode_value(const unsigned char* source, int column) {
     const int group = column / 32;
@@ -140,8 +149,9 @@ __device__ __forceinline__ float decode_value(const unsigned char* source, int c
     }
 }
 
-template <QType Format, int BlockElements, int BlockBytes, bool Grouped = false>
-__global__ void projection_kernel(const unsigned char* encoded, const __nv_bfloat16* input,
+template <QType Format, int BlockElements, int BlockBytes, bool Grouped = false,
+          class Input = __nv_bfloat16>
+__global__ void projection_kernel(const unsigned char* encoded, const Input* input,
                                    float* output, int rows, int columns, std::int64_t jobs) {
     __shared__ float upper_warp[kRowsPerCta];
     const int row_in_cta = threadIdx.x / kThreadsPerRow;
@@ -163,7 +173,7 @@ __global__ void projection_kernel(const unsigned char* encoded, const __nv_bfloa
 #pragma unroll
                 for (int column = thread_in_row; column < block_elements; column += 64) {
                     const float decoded = decode_value<Format>(source, column);
-                    const float value = __bfloat162float(activation[start + column]);
+                    const float value = input_value(activation, std::size_t(start + column));
                     sum = __fadd_rn(sum, __fmul_rn(decoded, value));
                 }
             }
@@ -181,8 +191,8 @@ __global__ void projection_kernel(const unsigned char* encoded, const __nv_bfloa
     }
 }
 
-template <QType Format, int Tokens, int BlockElements, int BlockBytes>
-__global__ void projection_columns_kernel(const unsigned char* encoded, const __nv_bfloat16* input,
+template <QType Format, int Tokens, int BlockElements, int BlockBytes, class Input>
+__global__ void projection_columns_kernel(const unsigned char* encoded, const Input* input,
                                           float* output, int rows, int columns) {
     __shared__ float upper_warp[kRowsPerCta][Tokens];
     const int row_in_cta        = threadIdx.x / kThreadsPerRow;
@@ -203,7 +213,7 @@ __global__ void projection_columns_kernel(const unsigned char* encoded, const __
 #pragma unroll
                     for (int token = 0; token < Tokens; ++token) {
                         const float value =
-                            __bfloat162float(input[std::size_t(token) * columns + start + column]);
+                            input_value(input, std::size_t(token) * columns + start + column);
                         sums[token] = __fadd_rn(sums[token], __fmul_rn(decoded, value));
                     }
                 }
@@ -252,14 +262,16 @@ bool disjoint(Range first, Range second) {
     return first.end <= second.begin || second.end <= first.begin;
 }
 
-void validate(const Tensor& input, const Weight& weight, const Tensor& output) {
+void validate(const Tensor& input, const Weight& weight, const Tensor& output,
+              DType input_type = DType::BF16) {
     const auto block = gguf_block_shape(weight.qtype);
     require(weight.n > 0 && weight.k > 0 && weight.k % block.elements == 0,
             "positive N and whole-block K required");
     require(weight.layout == QuantLayout::GgufBlocks && !weight.scales && !weight.qhigh,
             "original contiguous embedded-scale GGUF blocks required");
-    require(input.dtype == DType::BF16 && output.dtype == DType::FP32 && input.data && output.data,
-            "BF16 input and FP32 output required");
+    require(input.dtype == input_type && output.dtype == DType::FP32 && input.data && output.data,
+            input_type == DType::BF16 ? "BF16 input and FP32 output required"
+                                      : "FP32 input and FP32 output required");
     require(input.ne[0] == weight.k && input.ne[1] > 0 && input.ne[2] == 1 && input.ne[3] == 1 &&
                 output.ne[0] == weight.n && output.ne[1] == input.ne[1] &&
                 output.ne[2] == 1 && output.ne[3] == 1 &&
@@ -275,7 +287,8 @@ void validate(const Tensor& input, const Weight& weight, const Tensor& output) {
     const auto packed = range(weight.qdata, bytes);
     require(packed.begin >= parent.begin && packed.end <= parent.end,
             "qdata must be contained in payload");
-    const auto activations = range(input.data, std::uint64_t(weight.k) * input.ne[1] * 2);
+    const auto activations = range(input.data, std::uint64_t(weight.k) * input.ne[1] *
+                                                   (input_type == DType::FP32 ? 4 : 2));
     const auto result = range(output.data, std::uint64_t(weight.n) * input.ne[1] * 4);
     require(disjoint(packed, activations) && disjoint(packed, result) &&
                 disjoint(activations, result), "operands must be disjoint");
@@ -332,33 +345,16 @@ bool try_gguf_grouped_projection_fp32(const Tensor& input, const Weight& weight,
     return true;
 }
 
-bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight, Tensor& output,
-                              cudaStream_t stream, bool use_gemv_v2) {
-    switch (weight.qtype) {
-    case QType::GGUF_Q8_0:
-    case QType::GGUF_IQ1_M:
-    case QType::GGUF_IQ2_XXS:
-    case QType::GGUF_IQ2_XS:
-    case QType::GGUF_IQ2_S:
-    case QType::GGUF_IQ3_XXS:
-    case QType::GGUF_Q5_K:
-    case QType::GGUF_Q6_K:
-    case QType::GGUF_IQ3_S:
-    case QType::GGUF_MXFP4: break;
-    default: return false;
-    }
-    validate(input, weight, output);
-    // GEMV v2 (INFERNIX_DEEPSEEK_GEMV_V2): bitwise-identical T=1 path for IQ2_XXS, IQ2_XS,
-    // IQ1_M, Q5_K and Q8_0; anything it does not serve keeps the kernels below.
-    if (use_gemv_v2 && input.ne[1] == 1 && gguf_gemv_v2_mode() != GemvV2Mode::Off &&
-        try_gguf_gemv_v2(input, weight, output, stream)) {
-        return true;
-    }
+namespace {
+
+// One launch of the kernels above for x of either input type (no validation).
+template <class Input>
+void launch_projection(const Input* activations, const Tensor& input, const Weight& weight,
+                       Tensor& output, cudaStream_t stream) {
     const auto jobs = std::int64_t(weight.n) * input.ne[1];
     const auto grid = static_cast<unsigned>(std::min<std::int64_t>(
         (jobs + kRowsPerCta - 1) / kRowsPerCta, 65535));
     const auto* encoded = static_cast<const unsigned char*>(weight.qdata);
-    const auto* activations = static_cast<const __nv_bfloat16*>(input.data);
     auto* result = static_cast<float*>(output.data);
     const auto launch       = [&]<QType Format>() {
         const auto columns_grid   = static_cast<unsigned>(std::min<std::int64_t>(
@@ -412,6 +408,53 @@ bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight, Tensor&
         throw std::runtime_error(std::string("GGUF FP32 register projection launch: ") +
                                  cudaGetErrorString(error));
     }
+}
+
+}
+
+bool try_gguf_projection_fp32(const Tensor& input, const Weight& weight, Tensor& output,
+                              cudaStream_t stream, bool use_gemv_v2) {
+    switch (weight.qtype) {
+    case QType::GGUF_Q8_0:
+    case QType::GGUF_IQ1_M:
+    case QType::GGUF_IQ2_XXS:
+    case QType::GGUF_IQ2_XS:
+    case QType::GGUF_IQ2_S:
+    case QType::GGUF_IQ3_XXS:
+    case QType::GGUF_Q5_K:
+    case QType::GGUF_Q6_K:
+    case QType::GGUF_IQ3_S:
+    case QType::GGUF_MXFP4: break;
+    default: return false;
+    }
+    validate(input, weight, output);
+    // GEMV v2 (INFERNIX_DEEPSEEK_GEMV_V2): bitwise-identical T=1 path for IQ2_XXS, IQ2_XS,
+    // IQ1_M, Q5_K and Q8_0; anything it does not serve keeps the kernels below.
+    if (use_gemv_v2 && input.ne[1] == 1 && gguf_gemv_v2_mode() != GemvV2Mode::Off &&
+        try_gguf_gemv_v2(input, weight, output, stream)) {
+        return true;
+    }
+    launch_projection(static_cast<const __nv_bfloat16*>(input.data), input, weight, output, stream);
+    return true;
+}
+
+bool try_gguf_projection_fp32_float_input(const Tensor& input, const Weight& weight,
+                                          Tensor& output, cudaStream_t stream) {
+    switch (weight.qtype) {
+    case QType::GGUF_Q8_0:
+    case QType::GGUF_IQ1_M:
+    case QType::GGUF_IQ2_XXS:
+    case QType::GGUF_IQ2_XS:
+    case QType::GGUF_IQ2_S:
+    case QType::GGUF_IQ3_XXS:
+    case QType::GGUF_Q5_K:
+    case QType::GGUF_Q6_K:
+    case QType::GGUF_IQ3_S:
+    case QType::GGUF_MXFP4: break;
+    default: return false;
+    }
+    validate(input, weight, output, DType::FP32);
+    launch_projection(static_cast<const float*>(input.data), input, weight, output, stream);
     return true;
 }
 }

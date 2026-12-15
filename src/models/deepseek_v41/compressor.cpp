@@ -2,6 +2,7 @@
 
 #include "infernix/ops/latent_compress.h"
 #include "infernix/ops/projection_fp32.h"
+#include "models/deepseek_v41/decode_layer_fast.h"
 
 #include <cmath>
 #include <stdexcept>
@@ -35,15 +36,20 @@ CompressorBlock::CompressorBlock(Weight values, const Weight* logits, Tensor nor
 
 void CompressorBlock::execute(const Tensor& input, const Tensor& positions, const Tensor& sequences,
                               const Tensor* old_values, const Tensor* old_logits, Tensor& values,
-                              Tensor* logits, Tensor& latent, cudaStream_t stream) const {
+                              Tensor* logits, Tensor& latent, cudaStream_t stream,
+                              bool fast) const {
     if (input.dtype != DType::BF16 || input.ne[0] != values_.k || input.ne[1] <= 0 ||
         input.ne[2] != 1 || input.ne[3] != 1 || (ratio_ == 2) != (logits != nullptr) ||
         (ratio_ == 1 && (old_values != nullptr || old_logits != nullptr)) ||
         (ratio_ == 2 && (old_values == nullptr || old_logits == nullptr))) {
         throw std::invalid_argument("DeepSeek compressor: malformed execution operands");
     }
-    ops::projection_fp32(input, values_, values, stream);
-    if (logits_) { ops::projection_fp32(input, *logits_, *logits, stream); }
+    if (!fast || !fast::projection_f32(input, values_, values, stream)) {
+        ops::projection_fp32(input, values_, values, stream);
+    }
+    if (logits_ && (!fast || !fast::projection_f32(input, *logits_, *logits, stream))) {
+        ops::projection_fp32(input, *logits_, *logits, stream);
+    }
     ops::latent_compress(values, logits, norm_, positions, sequences, ratio_, old_values,
                          old_logits, eps_, latent, stream);
 }

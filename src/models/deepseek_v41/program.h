@@ -123,6 +123,14 @@ struct ProgramToggles {
     // INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN_COLUMN_ATTENTION=1: verify_lean keeps the per-column
     // decode attention (A/B check of the batched attention; the rest of the pass unchanged).
     bool verify_lean_column_attention = false;
+    // INFERNIX_DEEPSEEK_FAST_LAYER=1: decode (T=1) attention/HC kernels of decode_layer_fast.h,
+    // bitwise identical to the reference path: HC coefficients + sinkhorn + the sublayer input
+    // norm in one launch per site, FP32 HC/router/indexer/compressor projections on a faster
+    // exact kernel, grouped query_a+kv GEMV v2 (with GEMV v2 on), query/kv norms + kv rope +
+    // E4M3 round + window write in one launch, FP32-input rotary (no cast launch), the FP32
+    // sparse attention (ATTENTION_FP32=1) as a partition-major kernel with the output rope +
+    // E4M3 round epilogue, the routed combine + HC post in one launch, Engram on GEMV v2.
+    bool fast_layer = false;
 
     void validate_attention_batch_fp64(bool prefill_batch, bool fp64_partitioned,
                                        bool fp32) const {

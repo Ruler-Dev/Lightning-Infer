@@ -1384,6 +1384,24 @@ int self_test() {
     check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
           "DSPARK_MAX_DRAFTS=6 rejected");
     values.erase("INFERNIX_DEEPSEEK_DSPARK_MAX_DRAFTS");
+    check(base.dspark.expert_cache_mib == 0 && !base.dspark.profile &&
+              !deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_DSPARK_EXPERT_CACHE_MIB"),
+          "DSPARK_EXPERT_CACHE_MIB / DSPARK_PROFILE default off, construction-only");
+    values["INFERNIX_DEEPSEEK_DSPARK_EXPERT_CACHE_MIB"] = "20000";
+    check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
+          "DSPARK_EXPERT_CACHE_MIB=20000 rejected");
+    values["INFERNIX_DEEPSEEK_DSPARK_EXPERT_CACHE_MIB"] = "2048";
+    check(base.dspark.enabled ||
+              throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
+          "DSPARK_EXPERT_CACHE_MIB without a drafter rejected");
+    values.erase("INFERNIX_DEEPSEEK_DSPARK_EXPERT_CACHE_MIB");
+    values["INFERNIX_DEEPSEEK_DSPARK_PROFILE"] = "2";
+    check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
+          "DSPARK_PROFILE=2 rejected");
+    values["INFERNIX_DEEPSEEK_DSPARK_PROFILE"] = "1";
+    check(runtime::parse_deepseek_v41_environment(engine, fake).dspark.profile,
+          "DSPARK_PROFILE=1 parsed");
+    values.erase("INFERNIX_DEEPSEEK_DSPARK_PROFILE");
     values["INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN"] = "2";
     check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
           "DSPARK_VERIFY_LEAN=2 rejected");

@@ -1,0 +1,1051 @@
+// Decode-layer microbenchmark (attention + HC "pre" + route + combine) with DeepSeek V4.1 1214
+// shapes (ref-official config.json) and synthetic, valid weights in the GSQ-RCO IQ2_XXS formats
+// (q_a/kv Q8_0, q_b/o_a/o_b Q5_K, HC/router/indexer/compressor FP32, Engram Q5_K). It issues the
+// same op sequence as Program::run_layer_range for one decode token (ATTENTION_FP32=1, GEMV_V2=1,
+// FAST_DENSE=1) and reports:
+//   * per-op GPU time (events around every op, as PROFILE_ATTENTION_OPS=1 does),
+//   * whole-layer GPU time without per-op events, host enqueue time, CUDA-graph replay time,
+//   * a weighted per-layer average for each segment (layers 0-23 / 24-39 of the 1214 split).
+// --dump DIR writes the outputs of one deterministic layer pass; --compare DIR compares the
+// current kernels against such a dump (bitwise count, max abs/rel error, cosine).
+// --fast 1: the FAST_LAYER kernels (decode_layer_fast.h, exact); --fused 1: FUSED_ATTENTION.
+//
+//   infernix_deepseek_v41_decode_layer_bench [--device N] [--iterations N] [--position P]
+//       [--dump DIR | --compare DIR] [--fused 0|1] [--fast 0|1]
+#include "models/deepseek_v41/compressor.h"
+#include "models/deepseek_v41/decode_layer_fast.h"
+#include "ops/gguf_decode_fast/gemv_v2.h"
+#include "ops/gguf_decode_fast/projection.h"
+#include "infernix/ops/block_float_round.h"
+#include "infernix/ops/cast.h"
+#include "infernix/ops/latent_compress.h"
+#include "infernix/ops/manifold_hyper_connection.h"
+#include "infernix/ops/moe_gates.h"
+#include "infernix/ops/normalized_key_gate.h"
+#include "infernix/ops/prefix_topk.h"
+#include "infernix/ops/projection_fp32.h"
+#include "infernix/ops/rotary_tail.h"
+#include "infernix/ops/scalar.h"
+#include "infernix/ops/sparse_mqa.h"
+#include "infernix/ops/weighted_relu_scores.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace infernix;
+using namespace infernix::models::deepseek_v41;
+
+namespace {
+
+void check(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    }
+}
+
+// ---- shapes (ref-official config.json, text_config) ------------------------------------------
+constexpr int kHidden = 5120, kHc = 4, kMixes = (2 + kHc) * kHc, kHeads = 64, kHeadDim = 512,
+              kRope = 64, kQLora = 1280, kOLora = 1024, kOGroups = 8, kWindow = 128,
+              kIndexHeads = 32, kIndexDim = 128, kTopK = 512, kExperts = 384, kRouteK = 6,
+              kBlock = 8, kCandidateBlocks = 2048, kEngramColumns = 24, kEngramDim = 256;
+constexpr int kSinkhorn = 20;
+constexpr float kEps = 1e-6F, kHcEps = 1e-6F, kRouteScale = 1.5F;
+
+std::uint16_t f16_scale(std::mt19937& r) {
+    // finite FP16 in [2^-14, 2^-13), positive
+    return std::uint16_t(0x0400U | (r() & 0x03FFU));
+}
+
+std::uint16_t bf16(float v) {
+    std::uint32_t u;
+    std::memcpy(&u, &v, 4);
+    u += 0x7FFFU + ((u >> 16) & 1U);
+    return std::uint16_t(u >> 16);
+}
+
+struct Device {
+    std::vector<void*> blocks;
+    ~Device() {
+        for (auto* p : blocks) { (void)cudaFree(p); }
+    }
+    void* get(std::size_t bytes) {
+        void* p = nullptr;
+        check(cudaMalloc(&p, (bytes + 255) & ~std::size_t(255)), "cudaMalloc");
+        check(cudaMemset(p, 0, (bytes + 255) & ~std::size_t(255)), "cudaMemset");
+        blocks.push_back(p);
+        return p;
+    }
+};
+
+Weight gguf_weight(Device& d, QType q, int rows, int cols, unsigned seed) {
+    int elements = 0, bytes = 0;
+    if (q == QType::GGUF_Q8_0) {
+        elements = 32, bytes = 34;
+    } else if (q == QType::GGUF_Q5_K) {
+        elements = 256, bytes = 176;
+    } else {
+        throw std::invalid_argument("bench: format");
+    }
+    const std::size_t count = std::size_t(rows) * (cols / elements);
+    std::vector<std::uint8_t> host(count * bytes);
+    std::mt19937 r(seed);
+    for (auto& b : host) { b = std::uint8_t(r()); }
+    for (std::size_t i = 0; i < count; ++i) {
+        auto* p = host.data() + i * bytes;
+        const std::uint16_t s = f16_scale(r);
+        std::memcpy(p, &s, 2);
+        if (q == QType::GGUF_Q5_K) {
+            const std::uint16_t m = f16_scale(r);
+            std::memcpy(p + 2, &m, 2);
+        }
+    }
+    void* base = d.get(host.size());
+    check(cudaMemcpy(base, host.data(), host.size(), cudaMemcpyHostToDevice), "upload");
+    Weight w;
+    w.payload       = base;
+    w.payload_bytes = host.size();
+    w.qdata         = base;
+    w.qtype         = q;
+    w.layout        = QuantLayout::GgufBlocks;
+    w.n             = rows;
+    w.k             = cols;
+    w.ndim          = 2;
+    w.shape[0] = w.padded_shape[0] = rows;
+    w.shape[1] = w.padded_shape[1] = cols;
+    return w;
+}
+
+std::vector<float> random_floats(std::size_t n, float scale, float offset, unsigned seed) {
+    std::mt19937 r(seed);
+    std::normal_distribution<float> g(0.0F, 1.0F);
+    std::vector<float> v(n);
+    for (auto& x : v) { x = offset + scale * g(r); }
+    return v;
+}
+
+void* upload(Device& d, const void* data, std::size_t bytes) {
+    void* p = d.get(bytes);
+    check(cudaMemcpy(p, data, bytes, cudaMemcpyHostToDevice), "upload");
+    return p;
+}
+
+Weight fp32_weight(Device& d, int rows, int cols, float scale, unsigned seed) {
+    const auto host = random_floats(std::size_t(rows) * cols, scale, 0, seed);
+    void* p = upload(d, host.data(), host.size() * 4);
+    Weight w;
+    w.payload       = p;
+    w.payload_bytes = host.size() * 4;
+    w.qdata         = p;
+    w.qtype         = QType::FP32;
+    w.layout        = QuantLayout::Contiguous;
+    w.n             = rows;
+    w.k             = cols;
+    w.ndim          = 2;
+    w.shape[0] = w.padded_shape[0] = rows;
+    w.shape[1] = w.padded_shape[1] = cols;
+    return w;
+}
+
+Tensor vec(Device& d, int n, float scale, float offset, unsigned seed) {
+    const auto host = random_floats(n, scale, offset, seed);
+    return Tensor(upload(d, host.data(), host.size() * 4), DType::FP32, {n, 1});
+}
+
+Tensor col(void* p, DType t, int n) { return Tensor(p, t, {n, 1}); }
+
+// Holds the GPU for `nanoseconds` so that the host can enqueue a whole layer behind it: the
+// measured ops then run back to back, without host-enqueue gaps (pure GPU time).
+__global__ void hold_kernel(unsigned long long nanoseconds) {
+    unsigned long long start, now;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+    do {
+        __nanosleep(1000);
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+    } while (now - start < nanoseconds);
+}
+
+void hold(cudaStream_t stream, unsigned long long nanoseconds) {
+    hold_kernel<<<1, 1, 0, stream>>>(nanoseconds);
+    check(cudaGetLastError(), "hold");
+    (void)cudaStreamQuery(stream); // flush (WDDM batching)
+}
+
+// ---- op profile -----------------------------------------------------------------------------
+struct Profile {
+    bool enabled = false;
+    cudaStream_t stream{};
+    struct Sample {
+        std::string label;
+        cudaEvent_t begin, end;
+    };
+    std::vector<Sample> pending;
+    std::vector<cudaEvent_t> pool;
+    std::map<std::string, std::pair<double, std::uint64_t>> totals;
+    std::vector<std::string> order;
+    cudaEvent_t event() {
+        if (pool.empty()) {
+            cudaEvent_t e;
+            check(cudaEventCreate(&e), "event");
+            return e;
+        }
+        auto e = pool.back();
+        pool.pop_back();
+        return e;
+    }
+    // Per-op GPU time: the op is captured `repeat` times into one CUDA graph that is replayed
+    // `replays` times (no host-enqueue gaps, no event commands between kernels), then run once
+    // normally so that the layer's data flow continues. Nested measures inside a capture run
+    // plainly (they are measured by their own pass).
+    int repeat = 10, replays = 10;
+    bool capturing = false;
+    int* set_index = nullptr;
+    int set_count  = 1;
+    void next_set() {
+        if (set_index) { *set_index = (*set_index + 1) % set_count; }
+    }
+    template <class F>
+    void measure(const std::string& label, F&& f) {
+        if (!enabled || capturing) {
+            f();
+            return;
+        }
+        capturing = true;
+        cudaGraph_t graph{};
+        cudaGraphExec_t exec{};
+        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "op capture");
+        for (int r = 0; r < repeat; ++r) {
+            next_set();
+            f();
+        }
+        check(cudaStreamEndCapture(stream, &graph), "op capture end");
+        capturing = false;
+        check(cudaGraphInstantiate(&exec, graph, 0), "op instantiate");
+        check(cudaGraphLaunch(exec, stream), "op launch");
+        Sample s{label, event(), event()};
+        check(cudaEventRecord(s.begin, stream), "record");
+        for (int r = 0; r < replays; ++r) { check(cudaGraphLaunch(exec, stream), "op launch"); }
+        check(cudaEventRecord(s.end, stream), "record");
+        check(cudaEventSynchronize(s.end), "op sync");
+        float ms = 0;
+        check(cudaEventElapsedTime(&ms, s.begin, s.end), "elapsed");
+        auto [it, inserted] = totals.try_emplace(label, 0.0, 0);
+        if (inserted) { order.push_back(label); }
+        it->second.first += ms / (repeat * replays);
+        it->second.second += 1;
+        pool.push_back(s.begin);
+        pool.push_back(s.end);
+        (void)cudaGraphExecDestroy(exec);
+        (void)cudaGraphDestroy(graph);
+        f();
+    }
+    void collect() {
+        check(cudaStreamSynchronize(stream), "sync");
+        for (auto& s : pending) {
+            float ms = 0;
+            check(cudaEventElapsedTime(&ms, s.begin, s.end), "elapsed");
+            auto [it, inserted] = totals.try_emplace(s.label, 0.0, 0);
+            if (inserted) { order.push_back(s.label); }
+            it->second.first += ms;
+            it->second.second += 1;
+            pool.push_back(s.begin);
+            pool.push_back(s.end);
+        }
+        pending.clear();
+    }
+};
+
+// ---- one decode layer (Program::run_layer_range for one token) --------------------------------
+struct LayerKind {
+    const char* name;
+    int compress_ratio;   // 0, 1, 2
+    bool kv_source;       // compressor runs
+    bool index_source;    // indexer runs
+    bool candidate_source;
+    bool candidate_mask;  // layer > candidate_source
+    bool engram;
+};
+
+struct Bench {
+    cudaStream_t stream{};
+    Device d;
+    int device = 0, position = 1630, capacity = 4096, weight_sets = 4;
+    int fused = 0;    // rounding-changing fusions (FUSED_ATTENTION)
+    int fast = 0;     // exact fast kernels (FAST_LAYER, decode_layer_fast.h)
+    Profile profile;
+
+    // weights
+    // Several weight sets, rotated per op replay / per layer, so that the timed GEMVs stream
+    // from DRAM as in a 40-layer step instead of hitting a warm L2 (sets[0] for exactness runs).
+    struct WeightSet {
+        Weight q_a, kv, q_b, o_a, o_b, hc_attn_fn, hc_ffn_fn, router, idx_query, idx_weights,
+            comp_kv, comp_gate, idx_key, engram_kv;
+    };
+    std::vector<WeightSet> sets;
+    int current = 0;
+    WeightSet& W() { return sets[current]; }
+    Tensor attn_norm, ffn_norm, q_norm, kv_norm, sinks, hc_attn_scale, hc_attn_base, hc_ffn_scale,
+        hc_ffn_base, router_bias, comp_norm, key_norm, freq, engram_gate;
+    // state
+    Tensor residual, previous, window, latents, keys, tail_values, tail_logits, topk, candidates;
+    Tensor position_t, sequence_t, count_t, group_position_t, compressed_position_t, source_row_t,
+        one_t;
+    std::vector<float> residual0, previous0;
+    std::vector<std::uint16_t> window0, latents0, keys0;
+    std::vector<std::int32_t> topk0;
+    // scratch (fixed, so the graph capture sees stable pointers)
+    std::map<std::string, void*> scratch;
+
+    void* buffer(const std::string& name, std::size_t bytes) {
+        auto it = scratch.find(name);
+        if (it != scratch.end()) { return it->second; }
+        auto* p = d.get(bytes);
+        scratch[name] = p;
+        return p;
+    }
+    Tensor f32(const std::string& n, int w) { return col(buffer(n, std::size_t(w) * 4), DType::FP32, w); }
+    Tensor b16(const std::string& n, int w) { return col(buffer(n, std::size_t(w) * 2), DType::BF16, w); }
+    Tensor i32(const std::string& n, int w) { return col(buffer(n, std::size_t(w) * 4), DType::I32, w); }
+
+    void init() {
+        check(cudaSetDevice(device), "set device");
+        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+        profile.stream = stream;
+        unsigned seed = 1;
+        sets.resize(weight_sets);
+        for (auto& w : sets) {
+            w.q_a = gguf_weight(d, QType::GGUF_Q8_0, kQLora, kHidden, seed++);
+            w.kv = gguf_weight(d, QType::GGUF_Q8_0, kHeadDim, kHidden, seed++);
+            w.q_b = gguf_weight(d, QType::GGUF_Q5_K, kHeads * kHeadDim, kQLora, seed++);
+            w.o_a = gguf_weight(d, QType::GGUF_Q5_K, kOGroups * kOLora, kHeads * kHeadDim / kOGroups, seed++);
+            w.o_b = gguf_weight(d, QType::GGUF_Q5_K, kHidden, kOGroups * kOLora, seed++);
+            w.engram_kv = gguf_weight(d, QType::GGUF_Q5_K, (kHc + 1) * kHidden, kEngramColumns * kEngramDim, seed++);
+            w.hc_attn_fn = fp32_weight(d, kMixes, kHc * kHidden, 0.01F, seed++);
+            w.hc_ffn_fn = fp32_weight(d, kMixes, kHc * kHidden, 0.01F, seed++);
+            w.router = fp32_weight(d, kExperts, kHidden, 0.02F, seed++);
+            w.idx_query = fp32_weight(d, kIndexHeads * kIndexDim, kQLora, 0.03F, seed++);
+            w.idx_weights = fp32_weight(d, kIndexHeads, kHidden, 0.02F, seed++);
+            w.comp_kv = fp32_weight(d, kHeadDim, kHidden, 0.02F, seed++);
+            w.comp_gate = fp32_weight(d, kHeadDim, kHidden, 0.02F, seed++);
+            w.idx_key = fp32_weight(d, kIndexDim, kHeadDim, 0.05F, seed++);
+        }
+        attn_norm = vec(d, kHidden, 0.1F, 1.0F, seed++);
+        ffn_norm  = vec(d, kHidden, 0.1F, 1.0F, seed++);
+        q_norm    = vec(d, kQLora, 0.1F, 1.0F, seed++);
+        kv_norm   = vec(d, kHeadDim, 0.1F, 1.0F, seed++);
+        sinks     = vec(d, kHeads, 0.5F, 0.0F, seed++);
+        hc_attn_scale = vec(d, 3, 0.1F, 1.0F, seed++);
+        hc_attn_base  = vec(d, kMixes, 0.5F, 0.0F, seed++);
+        hc_ffn_scale  = vec(d, 3, 0.1F, 1.0F, seed++);
+        hc_ffn_base   = vec(d, kMixes, 0.5F, 0.0F, seed++);
+        router_bias   = vec(d, kExperts, 0.1F, 0.0F, seed++);
+        comp_norm     = vec(d, kHeadDim, 0.1F, 1.0F, seed++);
+        key_norm      = vec(d, kIndexDim, 0.1F, 1.0F, seed++);
+        engram_gate   = vec(d, kHc * kHidden, 0.1F, 1.0F, seed++);
+        {
+            std::vector<float> f(kRope / 2);
+            for (int i = 0; i < kRope / 2; ++i) { f[i] = std::pow(10000.0F, -2.0F * i / kRope); }
+            freq = Tensor(upload(d, f.data(), f.size() * 4), DType::FP32, {kRope / 2});
+        }
+        residual0 = random_floats(std::size_t(kHc) * kHidden, 1.0F, 0, seed++);
+        previous0 = {0.3F, 0.2F, 0.25F, 0.25F};
+        residual  = Tensor(d.get(residual0.size() * 4), DType::FP32, {kHc * kHidden, 1});
+        previous  = Tensor(d.get(16), DType::FP32, {kHc, 1});
+        auto bf = [&](std::size_t n, float s, unsigned sd) {
+            const auto f = random_floats(n, s, 0, sd);
+            std::vector<std::uint16_t> out(n);
+            for (std::size_t i = 0; i < n; ++i) { out[i] = bf16(f[i]); }
+            return out;
+        };
+        window0  = bf(std::size_t(kHeadDim) * kWindow, 0.5F, seed++);
+        latents0 = bf(std::size_t(kHeadDim) * capacity, 0.5F, seed++);
+        keys0    = bf(std::size_t(kIndexDim) * capacity, 0.5F, seed++);
+        window  = Tensor(d.get(window0.size() * 2), DType::BF16, {kHeadDim, kWindow, 1});
+        latents = Tensor(d.get(latents0.size() * 2), DType::BF16, {kHeadDim, capacity, 1});
+        keys    = Tensor(d.get(keys0.size() * 2), DType::BF16, {kIndexDim, capacity, 1});
+        tail_values = Tensor(d.get(kHeadDim * 2 * 4), DType::FP32, {kHeadDim, 2, 1});
+        tail_logits = Tensor(d.get(kHeadDim * 2 * 4), DType::FP32, {kHeadDim, 2, 1});
+        topk0.resize(kTopK);
+        {
+            std::mt19937 r(seed++);
+            const int rows = std::min(capacity, position + 1);
+            for (auto& t : topk0) { t = int(r() % rows); }
+        }
+        topk = Tensor(d.get(kTopK * 4), DType::I32, {kTopK, 1});
+        const int blocks = (capacity + kBlock - 1) / kBlock;
+        candidates = Tensor(d.get(((blocks + 31) / 32) * 4), DType::I32, {(blocks + 31) / 32, 1});
+        check(cudaMemset(candidates.data, 0xFF, candidates.bytes()), "candidates");
+        auto* words = static_cast<std::int32_t*>(d.get(64));
+        position_t            = Tensor(words + 1, DType::I32, {1});
+        sequence_t            = Tensor(words + 2, DType::I32, {1});
+        count_t               = Tensor(words + 3, DType::I32, {1});
+        group_position_t      = Tensor(words + 4, DType::I32, {1});
+        compressed_position_t = Tensor(words + 5, DType::I32, {1});
+        source_row_t          = Tensor(words + 6, DType::I32, {1});
+        one_t                 = Tensor(words + 7, DType::FP32, {1, 1});
+        std::array<std::int32_t, 16> initial{};
+        initial[1] = position;
+        const float unit = 1;
+        std::memcpy(&initial[7], &unit, 4);
+        check(cudaMemcpy(words, initial.data(), sizeof(initial), cudaMemcpyHostToDevice), "meta");
+        {
+            // synthetic expert outputs, shared expert output and Engram rows
+            const auto routed_h = random_floats(std::size_t(kHidden) * kRouteK, 0.05F, 0, seed++);
+            const auto shared_h = random_floats(kHidden, 0.05F, 0, seed++);
+            check(cudaMemcpy(f32("routed", kHidden * kRouteK).data, routed_h.data(), routed_h.size() * 4,
+                             cudaMemcpyHostToDevice), "routed");
+            check(cudaMemcpy(f32("shared", kHidden).data, shared_h.data(), shared_h.size() * 4,
+                             cudaMemcpyHostToDevice), "shared");
+            const auto rows_h = random_floats(std::size_t(kEngramColumns) * kEngramDim, 0.5F, 0, seed++);
+            std::vector<std::uint16_t> rows_b(rows_h.size());
+            for (std::size_t i = 0; i < rows_h.size(); ++i) { rows_b[i] = bf16(rows_h[i]); }
+            check(cudaMemcpy(b16("e_rows", kEngramColumns * kEngramDim).data, rows_b.data(), rows_b.size() * 2,
+                             cudaMemcpyHostToDevice), "rows");
+        }
+        reset_state();
+    }
+
+    void reset_state() {
+        check(cudaMemcpy(residual.data, residual0.data(), residual0.size() * 4, cudaMemcpyHostToDevice), "r");
+        check(cudaMemcpy(previous.data, previous0.data(), 16, cudaMemcpyHostToDevice), "p");
+        check(cudaMemcpy(window.data, window0.data(), window0.size() * 2, cudaMemcpyHostToDevice), "w");
+        check(cudaMemcpy(latents.data, latents0.data(), latents0.size() * 2, cudaMemcpyHostToDevice), "l");
+        check(cudaMemcpy(keys.data, keys0.data(), keys0.size() * 2, cudaMemcpyHostToDevice), "k");
+        check(cudaMemcpy(topk.data, topk0.data(), topk0.size() * 4, cudaMemcpyHostToDevice), "t");
+        check(cudaMemset(tail_values.data, 0, tail_values.bytes()), "tv");
+        check(cudaMemset(tail_logits.data, 0, tail_logits.bytes()), "tl");
+        check(cudaDeviceSynchronize(), "reset");
+    }
+
+    // Program::project
+    void project(const Tensor& input, const Weight& w, Tensor& out, bool v2) {
+        if (v2 && ops::detail::try_gguf_gemv_v2(input, w, out, stream, ops::detail::GemvV2Mode::Fused)) {
+            return;
+        }
+        if (input.dtype == DType::BF16 && is_gguf(w.qtype) &&
+            ops::detail::try_gguf_projection_fp32(input, w, out, stream, false)) {
+            return;
+        }
+        ops::projection_fp32(input, w, out, stream);
+    }
+    Tensor normalize(const Tensor& input, const Tensor& weight, const std::string& name,
+                     Tensor* wide, const Tensor* mix, int streams) {
+        auto result = b16(name, weight.ne[0]);
+        ops::manifold_hc_pre_norm(input, mix, weight, streams, kEps, result, wide, stream);
+        return result;
+    }
+    struct Coefficients {
+        Tensor pre, post, comb;
+    };
+    // HC coefficients; with fast, also the sublayer norm (norm_* non-null) in the same launch.
+    Coefficients coefficients(const Weight& fn, const Tensor& scale, const Tensor& base,
+                              const std::string& site, const Tensor* norm_mix = nullptr,
+                              const Tensor* norm_weight = nullptr, Tensor* norm_out = nullptr,
+                              Tensor* norm_out_f32 = nullptr) {
+        Coefficients c{f32(site + "pre", kHc), f32(site + "post", kHc), f32(site + "comb", kHc * kHc)};
+        auto mixes = f32(site + "mixes", kMixes);
+        if (fast) {
+            if (!fast::hc_pre(residual, fn, scale, base, kHc, kEps, kHcEps, kSinkhorn, mixes, c.pre,
+                              c.post, c.comb, norm_mix, norm_weight, kEps, norm_out, norm_out_f32,
+                              buffer(site + "scratch", fast::kHcScratchBytes), stream)) {
+                throw std::runtime_error("bench: hc_pre not served");
+            }
+            return c;
+        }
+        ops::projection_fp32(residual, fn, mixes, stream);
+        ops::manifold_hc_coefficients(residual, mixes, scale, base, kHc, kEps, kHcEps, kSinkhorn,
+                                      c.pre, c.post, c.comb, stream);
+        return c;
+    }
+    void rotate(Tensor& values, int heads, bool inverse = false) {
+        Tensor shaped(values.data, values.dtype, {values.ne[0] / heads, heads, 1});
+        ops::rotary_tail(shaped, position_t, freq, kRope, inverse, shaped, stream);
+    }
+    // cast_fp32_to_bf16 + rotate; fast: rotary_tail reads the FP32 input directly (same bits).
+    void cast_rotate(const Tensor& raw, Tensor& out, int heads) {
+        if (fast) {
+            Tensor in(raw.data, raw.dtype, {raw.ne[0] / heads, heads, 1});
+            Tensor shaped(out.data, out.dtype, {out.ne[0] / heads, heads, 1});
+            ops::rotary_tail(in, position_t, freq, kRope, false, shaped, stream);
+            return;
+        }
+        ops::cast_fp32_to_bf16(raw, out, stream);
+        rotate(out, heads);
+    }
+    void dense_f32(const Tensor& input, const Weight& w, Tensor& out) {
+        if (fast && fast::projection_f32(input, w, out, stream)) { return; }
+        ops::projection_fp32(input, w, out, stream);
+    }
+    void round(Tensor& values, ops::BlockFloatRounding type) {
+        ops::block_float_round(values, type, values, stream);
+    }
+
+    void compress(const LayerKind& kind, const Tensor& input) {
+        const int ratio = kind.compress_ratio;
+        auto values = f32("c_values", kHeadDim), logits = f32("c_logits", kHeadDim),
+             latent = b16("c_latent", kHeadDim);
+        if (fast) {
+            dense_f32(input, W().comp_kv, values);
+            if (ratio == 2) { dense_f32(input, W().comp_gate, logits); }
+            ops::latent_compress(values, ratio == 2 ? &logits : nullptr, comp_norm, position_t,
+                                 sequence_t, ratio, ratio == 2 ? &tail_values : nullptr,
+                                 ratio == 2 ? &tail_logits : nullptr, kEps, latent, stream);
+        } else {
+            const CompressorBlock compressor(W().comp_kv, ratio == 2 ? &W().comp_gate : nullptr, comp_norm,
+                                             ratio, kEps);
+            compressor.execute(input, position_t, sequence_t, ratio == 2 ? &tail_values : nullptr,
+                               ratio == 2 ? &tail_logits : nullptr, values,
+                               ratio == 2 ? &logits : nullptr, latent, stream);
+        }
+        if (ratio == 2) {
+            ops::paired_ring_write(values, logits, position_t, sequence_t, source_row_t, tail_values,
+                                   tail_logits, stream);
+        }
+        if ((position + 1) % ratio != 0) { return; }
+        auto key_raw = f32("c_key_raw", kIndexDim);
+        dense_f32(latent, W().idx_key, key_raw);
+        auto key = normalize(key_raw, key_norm, "c_key", nullptr, nullptr, 1);
+        const int row = (position + 1) / ratio - 1;
+        ops::set_i32_scalar(group_position_t, row * ratio, stream);
+        ops::set_i32_scalar(compressed_position_t, row, stream);
+        Tensor shaped_key(key.data, key.dtype, {kIndexDim, 1, 1});
+        ops::rotary_tail(shaped_key, group_position_t, freq, kRope, false, shaped_key, stream);
+        round(key, ops::BlockFloatRounding::E2M1_E8M0);
+        Tensor shaped_latent(latent.data, latent.dtype, {kHeadDim, 1, 1});
+        ops::rotary_tail(shaped_latent, group_position_t, freq, kRope, false, shaped_latent, stream);
+        round(latent, ops::BlockFloatRounding::E2M1_E4M3);
+        ops::mqa_ring_write(key, compressed_position_t, sequence_t, keys, stream);
+        ops::mqa_ring_write(latent, compressed_position_t, sequence_t, latents, stream);
+    }
+
+    void index(const LayerKind& kind, const Tensor& qr32, const Tensor& input32) {
+        auto query_raw = f32("i_query_raw", kIndexHeads * kIndexDim),
+             weights = f32("i_weights", kIndexHeads), scores = f32("i_scores", capacity);
+        auto query = b16("i_query", kIndexHeads * kIndexDim);
+        profile.measure("indexer_query", [&] { dense_f32(qr32, W().idx_query, query_raw); });
+        cast_rotate(query_raw, query, kIndexHeads);
+        round(query, ops::BlockFloatRounding::E2M1_E8M0);
+        profile.measure("indexer_weights", [&] { dense_f32(input32, W().idx_weights, weights); });
+        const int ratio = kind.compress_ratio;
+        const int count = (position + 1) / ratio;
+        ops::set_i32_scalar(count_t, count, stream);
+        const auto shaped = query.reshape({kIndexDim, kIndexHeads, 1});
+        profile.measure("weighted_relu_scores", [&] {
+            ops::weighted_relu_scores(shaped, weights, keys, count_t, sequence_t,
+                                      1 / std::sqrt(float(kIndexDim)) / std::sqrt(float(kIndexHeads)),
+                                      kind.candidate_mask ? &candidates : nullptr, kBlock, scores,
+                                      stream, count);
+        });
+        if (kind.candidate_source) {
+            auto scratch_t = f32("i_scratch", (capacity + kBlock - 1) / kBlock);
+            profile.measure("prefix_block_candidates", [&] {
+                ops::prefix_block_candidates(scores, count_t, kBlock, kCandidateBlocks, candidates,
+                                             scratch_t, stream);
+            });
+        }
+        profile.measure("prefix_topk", [&] { ops::prefix_topk(scores, count_t, topk, stream); });
+    }
+
+    void engram() {
+        // Engram (layers 1, 14): rows gather (skipped: host staged), projection, key gate.
+        auto rows = b16("e_rows", kEngramColumns * kEngramDim);
+        auto keys_values = f32("e_kv", (kHc + 1) * kHidden);
+        profile.measure("engram_projection", [&] {
+            if (fast && ops::detail::try_gguf_gemv_v2(rows, W().engram_kv, keys_values, stream,
+                                                      ops::detail::GemvV2Mode::Fused)) {
+                return;
+            }
+            ops::projection_fp32(rows, W().engram_kv, keys_values, stream);
+        });
+        profile.measure("engram_gate", [&] {
+            ops::normalized_key_gate(keys_values, engram_gate, kHc, kEps, residual, stream);
+        });
+    }
+
+    void layer(const LayerKind& kind) {
+        // pre: Engram + HC attention coefficients (fast: + attention input norm)
+        if (kind.engram) { engram(); }
+        Coefficients attention_c;
+        auto input32 = f32("input32", kHidden);
+        Tensor input = b16("input", kHidden);
+        profile.measure(fast ? "pre_hc_attention+input_norm" : "pre_hc_attention", [&] {
+            attention_c = fast ? coefficients(W().hc_attn_fn, hc_attn_scale, hc_attn_base, "ca_",
+                                              &previous, &attn_norm, &input, &input32)
+                               : coefficients(W().hc_attn_fn, hc_attn_scale, hc_attn_base, "ca_");
+        });
+        // ---- attention_input
+        if (!fast) {
+            profile.measure("input_norm", [&] {
+                input = normalize(residual, attn_norm, "input", &input32, &previous, kHc);
+            });
+        }
+        auto query_a = f32("query_a", kQLora), kv_raw = f32("kv_raw", kHeadDim);
+        auto qr32 = f32("qr32", kQLora);
+        Tensor qr = b16("qr", kQLora), kvn = b16("kvn", kHeadDim), query;
+        if (fast) {
+            profile.measure("query_a+kv", [&] {
+                const ops::detail::GgufGemvProblem problems[2] = {{&W().q_a, &input, &query_a},
+                                                                  {&W().kv, &input, &kv_raw}};
+                if (!ops::detail::try_gguf_gemv_v2_grouped(problems, stream,
+                                                           ops::detail::GemvV2Mode::Fused)) {
+                    throw std::runtime_error("bench: grouped q_a+kv not served");
+                }
+            });
+            profile.measure("qkv_norm+rope+round+window", [&] {
+                if (!fast::query_kv_norm(query_a, q_norm, kv_raw, kv_norm, kEps, position_t,
+                                         sequence_t, freq, kRope, qr, qr32, kvn, window, stream)) {
+                    throw std::runtime_error("bench: query_kv_norm not served");
+                }
+            });
+        } else {
+            profile.measure("query_a", [&] { project(input, W().q_a, query_a, true); });
+            profile.measure("kv_projection", [&] { project(input, W().kv, kv_raw, true); });
+            profile.measure("query_kv_norm", [&] {
+                qr  = normalize(query_a, q_norm, "qr", &qr32, nullptr, 1);
+                kvn = normalize(kv_raw, kv_norm, "kvn", nullptr, nullptr, 1);
+            });
+            profile.measure("kv_rope_round", [&] {
+                rotate(kvn, 1);
+                round(kvn, ops::BlockFloatRounding::E4M3_E8M0);
+            });
+            profile.measure("window_write", [&] { ops::mqa_ring_write(kvn, position_t, sequence_t, window, stream); });
+        }
+        auto query_raw = f32("query_raw", kHeads * kHeadDim);
+        query = b16("query", kHeads * kHeadDim);
+        profile.measure("query_b", [&] { project(qr, W().q_b, query_raw, true); });
+        profile.measure("query_rope_cast", [&] { cast_rotate(query_raw, query, kHeads); });
+        if (kind.kv_source) { profile.measure("compressor", [&] { compress(kind, input); }); }
+        if (kind.index_source) { profile.measure("indexer_total", [&] { index(kind, qr32, input32); }); }
+        // ---- sparse attention
+        const int selected_count = kind.compress_ratio
+                                       ? std::min(kTopK, (position + 1) / kind.compress_ratio)
+                                       : 0;
+        Tensor selected_rows;
+        if (selected_count) { selected_rows = Tensor(topk.data, DType::I32, {selected_count, 1}); }
+        auto output = b16("attn_output", kHeads * kHeadDim);
+        const auto shaped_query = query.reshape({kHeadDim, kHeads, 1});
+        auto shaped_output      = output.reshape({kHeadDim, kHeads, 1});
+        profile.measure(fast ? "sparse_mqa+out_rope_round" : "sparse_mqa", [&] {
+            if (fast &&
+                fast::sparse_mqa_fp32(shaped_query, window, position_t, sequence_t, sinks, kWindow,
+                                      selected_count ? &latents : nullptr,
+                                      selected_count ? &selected_rows : nullptr,
+                                      1 / std::sqrt(float(kHeadDim)), shaped_output, &freq, kRope,
+                                      stream)) {
+                return;
+            }
+            if (fast) { throw std::runtime_error("bench: fast sparse_mqa not served"); }
+            ops::sparse_mqa(shaped_query, window, position_t, sequence_t, sinks, kWindow,
+                            selected_count ? &latents : nullptr,
+                            selected_count ? &selected_rows : nullptr,
+                            1 / std::sqrt(float(kHeadDim)), shaped_output, stream,
+                            ops::SparseMqaPrecision::fp32);
+        });
+        // ---- attention_output
+        if (!fast) {
+            profile.measure("output_rope_round", [&] {
+                rotate(output, kHeads, true);
+                round(output, ops::BlockFloatRounding::E4M3_E8M0);
+            });
+        }
+        auto latent = f32("latent", kOGroups * kOLora);
+        const int group_width = kHeads * kHeadDim / kOGroups;
+        profile.measure("output_a", [&] {
+            std::array<Weight, 8> weights;
+            std::array<Tensor, 8> inputs, outputs;
+            std::array<ops::detail::GgufGemvProblem, 8> problems;
+            const auto row_bytes = W().o_a.payload_bytes / W().o_a.n;
+            for (int group = 0; group < kOGroups; ++group) {
+                auto& part = weights[group];
+                part       = W().o_a;
+                part.qdata = static_cast<const std::byte*>(W().o_a.qdata) + group * kOLora * row_bytes;
+                part.n = part.shape[0] = part.padded_shape[0] = kOLora;
+                inputs[group]  = Tensor(static_cast<std::uint16_t*>(output.data) + group * group_width,
+                                        DType::BF16, {group_width, 1});
+                outputs[group] = col(static_cast<float*>(latent.data) + group * kOLora, DType::FP32, kOLora);
+                problems[group] = {&part, &inputs[group], &outputs[group]};
+            }
+            if (!ops::detail::try_gguf_gemv_v2_grouped(std::span(problems).first(kOGroups), stream,
+                                                       ops::detail::GemvV2Mode::Fused)) {
+                throw std::runtime_error("bench: grouped output_a not served");
+            }
+        });
+        auto latent16 = b16("latent16", kOGroups * kOLora);
+        auto result   = f32("attn_result", kHidden);
+        profile.measure("output_b", [&] {
+            ops::cast_fp32_to_bf16(latent, latent16, stream);
+            project(latent16, W().o_b, result, true);
+        });
+        profile.measure("hc_post", [&] {
+            ops::manifold_hc_post(result, attention_c.post, attention_c.comb, kHc, residual, stream);
+        });
+        // ---- HC ffn coefficients (fast: + ffn norm, mixed with this layer's attention pre)
+        Coefficients ffn_c;
+        auto ffn32 = f32("ffn32", kHidden);
+        Tensor normalized = b16("ffn_in", kHidden);
+        profile.measure(fast ? "pre_hc_ffn+route_norm" : "pre_hc_ffn", [&] {
+            ffn_c = fast ? coefficients(W().hc_ffn_fn, hc_ffn_scale, hc_ffn_base, "cf_", &attention_c.pre,
+                                        &ffn_norm, &normalized, &ffn32)
+                         : coefficients(W().hc_ffn_fn, hc_ffn_scale, hc_ffn_base, "cf_");
+        });
+        // ---- route (ffn_pipelined gpu_route scope)
+        auto logits = f32("logits", kExperts);
+        auto ids = i32("ids", kRouteK);
+        auto weights = f32("route_w", kRouteK);
+        if (!fast) {
+            profile.measure("route_norm", [&] {
+                normalized = normalize(residual, ffn_norm, "ffn_in", &ffn32, &attention_c.pre, kHc);
+            });
+        }
+        profile.measure("route_router", [&] { dense_f32(ffn32, W().router, logits); });
+        profile.measure("route_topk", [&] {
+            ops::sqrt_softplus_topk(logits, router_bias, kRouteK, kRouteScale, ids, weights, stream);
+        });
+        // ---- combine (6 routed contributions + hc_post); expert outputs are synthetic columns,
+        // `ffn_result` holds the shared expert output (here: a fixed synthetic column)
+        auto routed = f32("routed", kHidden * kRouteK);
+        auto ffn_result = f32("ffn_result", kHidden);
+        auto shared = f32("shared", kHidden);
+        check(cudaMemcpyAsync(ffn_result.data, shared.data, ffn_result.bytes(), cudaMemcpyDeviceToDevice,
+                              stream), "shared");
+        profile.measure("combine", [&] {
+            if (fast) {
+                const float* columns[kRouteK];
+                for (int route = 0; route < kRouteK; ++route) {
+                    columns[route] = static_cast<const float*>(routed.data) + route * kHidden;
+                }
+                if (!fast::routed_combine(columns, kRouteK, weights, one_t, ffn_result, ffn_c.post,
+                                          ffn_c.comb, kHc, residual, stream)) {
+                    throw std::runtime_error("bench: routed_combine not served");
+                }
+                return;
+            }
+            for (int route = 0; route < kRouteK; ++route) {
+                const auto scale = col(static_cast<float*>(weights.data) + route, DType::FP32, 1);
+                auto contribution = col(static_cast<float*>(routed.data) + route * kHidden, DType::FP32, kHidden);
+                ops::manifold_hc_post(contribution, scale, one_t, 1, ffn_result, stream);
+            }
+            ops::manifold_hc_post(ffn_result, ffn_c.post, ffn_c.comb, kHc, residual, stream);
+        });
+        profile.measure("previous_copy", [&] {
+            check(cudaMemcpyAsync(previous.data, ffn_c.pre.data, previous.bytes(),
+                                  cudaMemcpyDeviceToDevice, stream), "copy");
+        });
+    }
+
+    // Tensors compared by --dump/--compare after one deterministic pass of each kind.
+    std::vector<std::pair<std::string, Tensor>> outputs() {
+        return {{"residual", residual},
+                {"previous", previous},
+                {"window", window},
+                {"query", b16("query", kHeads * kHeadDim)},
+                {"attn_output", b16("attn_output", kHeads * kHeadDim)},
+                {"attn_result", f32("attn_result", kHidden)},
+                {"ca_pre", f32("ca_pre", kHc)},
+                {"ca_post", f32("ca_post", kHc)},
+                {"ca_comb", f32("ca_comb", kHc * kHc)},
+                {"cf_comb", f32("cf_comb", kHc * kHc)},
+                {"input32", f32("input32", kHidden)},
+                {"qr32", f32("qr32", kQLora)},
+                {"logits", f32("logits", kExperts)},
+                {"input", b16("input", kHidden)},
+                {"qr", b16("qr", kQLora)},
+                {"kvn", b16("kvn", kHeadDim)},
+                {"latent", f32("latent", kOGroups * kOLora)},
+                {"ffn_in", b16("ffn_in", kHidden)},
+                {"ffn32", f32("ffn32", kHidden)},
+                {"ffn_result", f32("ffn_result", kHidden)},
+                {"route_w", f32("route_w", kRouteK)},
+                {"ids", i32("ids", kRouteK)},
+                {"i_query", b16("i_query", kIndexHeads * kIndexDim)},
+                {"i_weights", f32("i_weights", kIndexHeads)},
+                {"c_latent", b16("c_latent", kHeadDim)},
+                {"e_kv", f32("e_kv", (kHc + 1) * kHidden)},
+                {"latents", latents},
+                {"keys", keys},
+                {"topk", topk}};
+    }
+};
+
+std::vector<float> to_float(const Tensor& t) {
+    std::vector<float> out(t.numel());
+    if (t.dtype == DType::BF16) {
+        std::vector<std::uint16_t> h(t.numel());
+        check(cudaMemcpy(h.data(), t.data, h.size() * 2, cudaMemcpyDeviceToHost), "dl");
+        for (std::size_t i = 0; i < h.size(); ++i) {
+            const std::uint32_t u = std::uint32_t(h[i]) << 16;
+            std::memcpy(&out[i], &u, 4);
+        }
+    } else if (t.dtype == DType::I32) {
+        std::vector<std::int32_t> h(t.numel());
+        check(cudaMemcpy(h.data(), t.data, h.size() * 4, cudaMemcpyDeviceToHost), "dl");
+        for (std::size_t i = 0; i < h.size(); ++i) { out[i] = float(h[i]); }
+    } else {
+        check(cudaMemcpy(out.data(), t.data, out.size() * 4, cudaMemcpyDeviceToHost), "dl");
+    }
+    return out;
+}
+
+const LayerKind kKinds[] = {
+    // name                ratio source index cand_src cand_mask engram
+    {"plain(L0)", 0, false, false, false, false, false},
+    {"plain+engram(L1)", 0, false, false, false, false, true},
+    {"r2_src_idx(L2,8)", 2, true, true, false, false, false},
+    {"r2_src_idx_engram(L14)", 2, true, true, false, false, true},
+    {"r2(L3-19)", 2, false, false, false, false, false},
+    {"r1_src_idx_cand(L20)", 1, true, true, true, false, false},
+    {"r1(L21-39)", 1, false, false, false, false, false},
+    {"r1_idx_mask(L24,28,32,36)", 1, false, true, false, true, false},
+};
+
+// layer -> kind index
+int kind_of(int layer) {
+    if (layer == 0) { return 0; }
+    if (layer == 1) { return 1; }
+    if (layer == 2 || layer == 8) { return 2; }
+    if (layer == 14) { return 3; }
+    if (layer < 20) { return 4; }
+    if (layer == 20) { return 5; }
+    if (layer == 24 || layer == 28 || layer == 32 || layer == 36) { return 7; }
+    return 6;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        // Same CUDA ordinals as the engine (PCI bus order: 0 = RTX PRO 4000, 1 = RTX 5080).
+        if (!std::getenv("CUDA_DEVICE_ORDER")) { _putenv("CUDA_DEVICE_ORDER=PCI_BUS_ID"); }
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
+            std::printf("SKIP: no CUDA device\n");
+            return 77;
+        }
+        Bench bench;
+        int iterations = 100;
+        unsigned long long hold_ns = 3000000;
+        std::string dump, compare;
+        for (int i = 1; i < argc; ++i) {
+            const std::string a = argv[i];
+            auto next = [&]() -> std::string {
+                if (i + 1 >= argc) { throw std::invalid_argument("missing value for " + a); }
+                return argv[++i];
+            };
+            if (a == "--device") {
+                bench.device = std::stoi(next());
+            } else if (a == "--iterations") {
+                iterations = std::stoi(next());
+            } else if (a == "--position") {
+                bench.position = std::stoi(next());
+            } else if (a == "--dump") {
+                dump = next();
+            } else if (a == "--compare") {
+                compare = next();
+            } else if (a == "--fused") {
+                bench.fused = std::stoi(next());
+            } else if (a == "--fast") {
+                bench.fast = std::stoi(next());
+            } else {
+                throw std::invalid_argument("unknown argument " + a);
+            }
+        }
+        bench.init();
+        cudaDeviceProp prop{};
+        check(cudaGetDeviceProperties(&prop, bench.device), "props");
+        std::printf("device %d: %s, %d SMs; position %d; fast=%d fused=%d\n", bench.device,
+                    prop.name, prop.multiProcessorCount, bench.position, bench.fast, bench.fused);
+
+        // ---- exactness: one deterministic pass per kind, dump or compare ----
+        if (!dump.empty() || !compare.empty()) {
+            int bitwise_total = 0, tensors = 0;
+            for (int k = 0; k < int(std::size(kKinds)); ++k) {
+                bench.reset_state();
+                bench.current = 0;
+                bench.layer(kKinds[k]);
+                check(cudaStreamSynchronize(bench.stream), "sync");
+                for (auto& [name, t] : bench.outputs()) {
+                    const auto values = to_float(t);
+                    const auto path = (dump.empty() ? compare : dump) + "/k" + std::to_string(k) + "_" + name + ".bin";
+                    if (!dump.empty()) {
+                        std::ofstream f(path, std::ios::binary);
+                        f.write(reinterpret_cast<const char*>(values.data()), std::streamsize(values.size() * 4));
+                        continue;
+                    }
+                    std::ifstream f(path, std::ios::binary);
+                    std::vector<float> ref(values.size());
+                    if (!f.read(reinterpret_cast<char*>(ref.data()), std::streamsize(ref.size() * 4))) {
+                        throw std::runtime_error("compare: cannot read " + path);
+                    }
+                    double max_abs = 0, max_rel = 0, dot = 0, na = 0, nb = 0;
+                    std::size_t differ = 0;
+                    for (std::size_t i = 0; i < ref.size(); ++i) {
+                        if (std::memcmp(&ref[i], &values[i], 4) != 0) { ++differ; }
+                        const double a = ref[i], b = values[i], e = std::fabs(a - b);
+                        max_abs = std::max(max_abs, e);
+                        if (std::fabs(a) > 1e-3) { max_rel = std::max(max_rel, e / std::fabs(a)); }
+                        dot += a * b, na += a * a, nb += b * b;
+                    }
+                    const double cosine = na > 0 && nb > 0 ? dot / std::sqrt(na * nb) : 1.0;
+                    ++tensors;
+                    if (!differ) { ++bitwise_total; }
+                    if (differ) {
+                        std::printf("compare kind=%s tensor=%s differ=%zu/%zu max_abs=%.3e max_rel=%.3e cos=%.9f\n",
+                                    kKinds[k].name, name.c_str(), differ, ref.size(), max_abs, max_rel, cosine);
+                    }
+                }
+            }
+            if (!compare.empty()) {
+                std::printf("compare: %d/%d tensors bitwise identical\n", bitwise_total, tensors);
+            } else {
+                std::printf("dumped %zu kinds to %s\n", std::size(kKinds), dump.c_str());
+            }
+            return 0;
+        }
+
+        // ---- per-op profile per kind ----
+        std::vector<std::map<std::string, double>> per_kind(std::size(kKinds));
+        std::vector<double> layer_ms(std::size(kKinds)), host_us(std::size(kKinds)), graph_ms(std::size(kKinds));
+        std::vector<std::string> order;
+        for (int k = 0; k < int(std::size(kKinds)); ++k) {
+            const auto& kind = kKinds[k];
+            bench.reset_state();
+            // warm-up
+            for (int i = 0; i < 5; ++i) { bench.layer(kind); }
+            check(cudaStreamSynchronize(bench.stream), "sync");
+            // per-op events
+            bench.profile = Profile{};
+            bench.profile.stream = bench.stream;
+            bench.profile.enabled = true;
+            bench.profile.set_index = &bench.current;
+            bench.profile.set_count = bench.weight_sets;
+            for (int i = 0; i < 3; ++i) {
+                bench.layer(kind);
+                bench.profile.collect();
+            }
+            for (auto& [label, v] : bench.profile.totals) {
+                per_kind[k][label] = v.first / double(v.second);
+            }
+            for (auto& label : bench.profile.order) {
+                if (std::find(order.begin(), order.end(), label) == order.end()) { order.push_back(label); }
+            }
+            bench.profile.enabled = false;
+            // whole layer without per-op events
+            cudaEvent_t b, e;
+            check(cudaEventCreate(&b), "ev");
+            check(cudaEventCreate(&e), "ev");
+            // host enqueue time (GPU free-running) and whole-layer GPU time behind a hold
+            double host = 0;
+            for (int i = 0; i < iterations; ++i) {
+                const auto t0 = std::chrono::steady_clock::now();
+                bench.current = i % bench.weight_sets;
+                bench.layer(kind);
+                host += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            }
+            check(cudaStreamSynchronize(bench.stream), "sync");
+            host_us[k] = host / iterations;
+            const int batch = 8; // layers per hold
+            float total = 0;
+            for (int i = 0; i < iterations; i += batch) {
+                hold(bench.stream, hold_ns * batch);
+                check(cudaEventRecord(b, bench.stream), "rec");
+                for (int j = 0; j < batch; ++j) {
+                    bench.current = j % bench.weight_sets;
+                    bench.layer(kind);
+                }
+                check(cudaEventRecord(e, bench.stream), "rec");
+                (void)cudaStreamQuery(bench.stream);
+                check(cudaEventSynchronize(e), "sync");
+                float ms = 0;
+                check(cudaEventElapsedTime(&ms, b, e), "el");
+                total += ms;
+            }
+            layer_ms[k] = total / (((iterations + batch - 1) / batch) * batch);
+            float ms = 0;
+            // CUDA graph replay of the whole layer
+            cudaGraph_t graph{};
+            cudaGraphExec_t exec{};
+            check(cudaStreamBeginCapture(bench.stream, cudaStreamCaptureModeThreadLocal), "capture");
+            for (int j = 0; j < bench.weight_sets; ++j) {
+                bench.current = j;
+                bench.layer(kind);
+            }
+            check(cudaStreamEndCapture(bench.stream, &graph), "end capture");
+            check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+            check(cudaGraphLaunch(exec, bench.stream), "launch");
+            check(cudaEventRecord(b, bench.stream), "rec");
+            for (int i = 0; i < iterations; ++i) { check(cudaGraphLaunch(exec, bench.stream), "launch"); }
+            check(cudaEventRecord(e, bench.stream), "rec");
+            check(cudaEventSynchronize(e), "sync");
+            check(cudaEventElapsedTime(&ms, b, e), "el");
+            graph_ms[k] = ms / (iterations * bench.weight_sets);
+            (void)cudaGraphExecDestroy(exec);
+            (void)cudaGraphDestroy(graph);
+            (void)cudaEventDestroy(b);
+            (void)cudaEventDestroy(e);
+        }
+        // table: ops x kinds (us)
+        std::printf("\nper-op GPU time, us (each op replayed in a CUDA graph; LAYER rows: whole layer)\n%-26s", "op");
+        for (auto& kind : kKinds) { std::printf(" %13.13s", kind.name); }
+        std::printf(" %9s %9s\n", "seg0/L", "seg1/L");
+        auto segment_avg = [&](const std::function<double(int)>& value, int begin, int end) {
+            double s = 0;
+            for (int layer = begin; layer < end; ++layer) { s += value(kind_of(layer)); }
+            return s / (end - begin);
+        };
+        for (auto& label : order) {
+            std::printf("%-26s", label.c_str());
+            for (int k = 0; k < int(std::size(kKinds)); ++k) {
+                auto it = per_kind[k].find(label);
+                if (it == per_kind[k].end()) {
+                    std::printf(" %13s", "-");
+                } else {
+                    std::printf(" %13.1f", it->second * 1000);
+                }
+            }
+            auto value = [&](int k) {
+                auto it = per_kind[k].find(label);
+                return it == per_kind[k].end() ? 0.0 : it->second * 1000;
+            };
+            std::printf(" %9.1f %9.1f\n", segment_avg(value, 0, 24), segment_avg(value, 24, 40));
+        }
+        auto row = [&](const char* name, const std::vector<double>& v, double scale) {
+            std::printf("%-26s", name);
+            for (auto x : v) { std::printf(" %13.1f", x * scale); }
+            std::printf(" %9.1f %9.1f\n", segment_avg([&](int k) { return v[k] * scale; }, 0, 24),
+                        segment_avg([&](int k) { return v[k] * scale; }, 24, 40));
+        };
+        std::vector<double> sum_ops(std::size(kKinds), 0.0);
+        for (int k = 0; k < int(std::size(kKinds)); ++k) {
+            for (auto& [label, v] : per_kind[k]) {
+                // nested scopes: indexer_* are inside indexer_total
+                if (label == "indexer_query" || label == "indexer_weights" || label == "weighted_relu_scores" ||
+                    label == "prefix_block_candidates" || label == "prefix_topk") {
+                    continue;
+                }
+                sum_ops[k] += v;
+            }
+        }
+        row("SUM(top-level ops)", sum_ops, 1000);
+        row("LAYER (no op events)", layer_ms, 1000);
+        row("LAYER (CUDA graph)", graph_ms, 1000);
+        row("host enqueue", host_us, 1);
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "error: %s\n", e.what());
+        return 1;
+    }
+}

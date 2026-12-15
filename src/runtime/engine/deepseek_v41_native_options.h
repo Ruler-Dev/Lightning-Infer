@@ -47,6 +47,13 @@ struct DeepSeekDSparkOptions {
     // round (DSpark or lookup) below the construction-time --draft-tokens, so one process can
     // compare verification rounds of 2..6 columns.
     std::uint32_t max_drafts = 0;
+    // INFERNIX_DEEPSEEK_DSPARK_EXPERT_CACHE_MIB (construction-only, 0 = off, up to 16384): a
+    // device cache on the head device of routed drafter experts behind the upload pipeline
+    // (least recently used out); allocated before the target, so that device's automatic expert
+    // VRAM tier shrinks by the same amount. 7,219,445,760 bytes (6885 MiB) hold all 384 experts.
+    std::uint32_t expert_cache_mib = 0;
+    // INFERNIX_DEEPSEEK_DSPARK_PROFILE (construction-only, 0/1): per-phase draft timing on stderr.
+    bool profile = false;
     std::filesystem::path path;
 };
 
@@ -65,6 +72,11 @@ inline DeepSeekDSparkOptions deepseek_v41_dspark_options(
     const auto lookup_max = environment("INFERNIX_DEEPSEEK_LOOKUP_MAX");
     const auto verify_lean = environment("INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN");
     const auto max_drafts = environment("INFERNIX_DEEPSEEK_DSPARK_MAX_DRAFTS");
+    const auto expert_cache = environment("INFERNIX_DEEPSEEK_DSPARK_EXPERT_CACHE_MIB");
+    const auto profile = environment("INFERNIX_DEEPSEEK_DSPARK_PROFILE");
+    if (profile && *profile != "0" && *profile != "1") {
+        throw std::invalid_argument("INFERNIX_DEEPSEEK_DSPARK_PROFILE must be 0 or 1");
+    }
     if (verify_lean && *verify_lean != "0" && *verify_lean != "1") {
         throw std::invalid_argument("INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN must be 0 or 1");
     }
@@ -128,6 +140,9 @@ inline DeepSeekDSparkOptions deepseek_v41_dspark_options(
         bounded(max_drafts, "INFERNIX_DEEPSEEK_DSPARK_MAX_DRAFTS", 0, 5, 0));
     result.experts_device = static_cast<int>(
         bounded(experts_device, "INFERNIX_DEEPSEEK_DSPARK_EXPERTS_DEVICE", -1, 15, -1));
+    result.expert_cache_mib = static_cast<std::uint32_t>(
+        bounded(expert_cache, "INFERNIX_DEEPSEEK_DSPARK_EXPERT_CACHE_MIB", 0, 16384, 0));
+    result.profile = profile && *profile == "1";
     if (min_confidence && !min_confidence->empty()) {
         std::size_t used = 0;
         float value = -1;
@@ -159,6 +174,10 @@ inline DeepSeekDSparkOptions deepseek_v41_dspark_options(
     }
     if (result.expert_upload_pipeline && !result.enabled) {
         throw std::invalid_argument("DeepSeek DSpark upload pipeline requires a loaded drafter");
+    }
+    if (result.expert_cache_mib && !result.expert_upload_pipeline) {
+        throw std::invalid_argument(
+            "DeepSeek DSpark expert cache requires a loaded drafter and its upload pipeline");
     }
     if (result.enabled && engine && engine->purpose != EnginePurpose::Generation) {
         throw std::invalid_argument("DeepSeek DSpark is a generation backend, not causal scoring");
@@ -392,6 +411,8 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         toggles.sync_lean         = flag("INFERNIX_DEEPSEEK_SYNC_LEAN", false);
         // Lane prefetch (ProgramToggles::lane_prefetch): predicted host experts read ahead.
         toggles.lane_prefetch     = flag("INFERNIX_DEEPSEEK_LANE_PREFETCH", false);
+        // Exact fast decode-layer attention/HC kernels (ProgramToggles::fast_layer).
+        toggles.fast_layer        = flag("INFERNIX_DEEPSEEK_FAST_LAYER", false);
         // Decode-shaped batched verification (ProgramToggles::verify_lean).
         toggles.verify_lean       = flag("INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN", false);
         toggles.verify_lean_column_attention =
@@ -507,12 +528,12 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "CPU_BYTES_PER_SECOND", "CPU_HOST_UPLOAD_ADVANTAGE", "HOST_SPLIT_UPLOAD"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 17> schedule{
+    static constexpr std::array<std::string_view, 18> schedule{
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
         "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
         "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64", "LEAN_DECODE",
         "DSPARK_VERIFY_OVERLAP", "SYNC_LEAN", "DSPARK_VERIFY_LEAN",
-        "DSPARK_VERIFY_LEAN_COLUMN_ATTENTION", "LANE_PREFETCH"};
+        "DSPARK_VERIFY_LEAN_COLUMN_ATTENTION", "LANE_PREFETCH", "FAST_LAYER"};
     if (std::find(schedule.begin(), schedule.end(), key) != schedule.end()) { return true; }
     for (const auto name : per_segment) {
         if (key == name) { return true; }

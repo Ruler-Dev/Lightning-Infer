@@ -16,7 +16,8 @@ public:
     [[nodiscard]] std::int32_t rows_per_token() const noexcept { return projection_.k / 256; }
 
     void execute(const Weight& packed_rows, const Tensor& row_ids, Tensor& residual,
-                 Tensor& row_vectors, Tensor& keys_values, cudaStream_t stream) const;
+                 Tensor& row_vectors, Tensor& keys_values, cudaStream_t stream,
+                 int gemv_v2_mode = 0) const; // nonzero: GEMV v2 projection (bitwise) at T=1
 
 private:
     Weight projection_;

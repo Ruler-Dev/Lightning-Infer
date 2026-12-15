@@ -557,6 +557,30 @@ std::vector<float> run_case(QType format, Shape shape, const std::vector<std::by
     worst = std::max(worst, oracle::verify_fp64(public_actual, expected, shape.columns, underflow));
     oracle::verify_bits(actual, old_actual);
     oracle::verify_bits(actual, public_actual);
+    if (groups == 1) {
+        // FP32-input entry: the exactly widened activations reproduce the BF16 results bitwise,
+        // and equal linear_dispatch's FP32-input path (the DSpark drafter's projections).
+        std::vector<float> widened(represented.size());
+        for (std::size_t index = 0; index < widened.size(); ++index) {
+            widened[index] = std::bit_cast<float>(std::uint32_t(represented[index]) << 16);
+        }
+        auto device_widened = to_device(widened);
+        auto device_float = to_device(initial_output);
+        auto device_float_baseline = to_device(initial_output);
+        Tensor float_input(static_cast<float*>(device_widened.p), DType::FP32,
+                           {shape.columns, shape.tokens});
+        Tensor float_fast(static_cast<float*>(device_float.p) + kOutputGuard, DType::FP32,
+                          {shape.rows, shape.tokens});
+        Tensor float_baseline(static_cast<float*>(device_float_baseline.p) + kOutputGuard,
+                              DType::FP32, {shape.rows, shape.tokens});
+        oracle::require(ops::detail::try_gguf_projection_fp32_float_input(
+                            float_input, weight, float_fast, stream.value),
+                        "FP32-input projection was declined");
+        ops::gguf::linear_dispatch(float_input, weight, float_baseline, stream.value);
+        cuda_synchronize(stream.value);
+        oracle::verify_bits(read_output(device_float, count), actual);
+        oracle::verify_bits(read_output(device_float_baseline, count), actual);
+    }
     if (shape.tokens > 1 && groups == 1) {
         const std::vector<float> single_initial(shape.rows + 2 * kOutputGuard,
                                                 std::bit_cast<float>(kSentinel));

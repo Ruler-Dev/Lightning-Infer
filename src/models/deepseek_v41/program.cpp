@@ -9,6 +9,7 @@
 #include "core/device_guard.h"
 #include "core/host_memory.h"
 #include "models/deepseek_v41/compressor.h"
+#include "models/deepseek_v41/decode_layer_fast.h"
 #include "models/deepseek_v41/attention_op_profile.h"
 #include "models/deepseek_v41/engram.h"
 #include "models/deepseek_v41/engram_rows.h"
@@ -421,6 +422,9 @@ struct SegmentExecution {
     std::vector<LayerState> layers;
     DeviceArena workspace;
     DeviceBuffer metadata{64}, frequency_window, frequency_compressed, expert_device, engram_device;
+    // Fast decode layer (ProgramToggles::fast_layer): zero-initialized scratch of the fused HC
+    // kernel (tickets + collapsed norm values).
+    DeviceBuffer fast_hc_scratch;
     EngramRows engram_rows;
     EngramRows::Workspace engram_workspace;
     EngramHasher::History history;
@@ -1304,8 +1308,23 @@ struct SegmentExecution {
         dspark_count = 0;
     }
 
+    bool fast_layer() const noexcept { return options.toggles.fast_layer; }
+
+    void* fast_scratch(DeviceBuffer& buffer, std::size_t bytes) {
+        if (buffer.bytes < bytes) {
+            buffer = DeviceBuffer(bytes);
+            CUDA_CHECK(cudaMemsetAsync(buffer.p, 0, bytes, stream()));
+        }
+        return buffer.p;
+    }
+
     void project(const Tensor& input, const std::string& name, Tensor& out) {
         const auto& weight = model.weight(name);
+        // Fast layer: native FP32 weights (HC, router, indexer) at T=1, bitwise the direct kernel.
+        if (fast_layer() && weight.qtype == QType::FP32 &&
+            fast::projection_f32(input, weight, out, stream())) {
+            return;
+        }
         if (options.gemv_v2_mode &&
             (name.ends_with("/attention/query_a") || name.ends_with("/attention/query_b") ||
              name.ends_with("/attention/kv") || name.ends_with("/attention/output_b")) &&
@@ -1380,6 +1399,29 @@ struct SegmentExecution {
         return result;
     }
 
+    // Fast layer: the HC coefficients of a site and that sublayer's input norm
+    // (normalize(residual, norm, &wide, norm_mix, hc_mult)) in one launch, bitwise identical to
+    // coefficients() followed by normalize(). nullopt when not served.
+    std::optional<Coefficients> fused_coefficients(const Tensor& residual,
+                                                   const std::string& prefix,
+                                                   const Tensor* norm_mix,
+                                                   const std::string& norm, Tensor& out,
+                                                   Tensor& wide) {
+        if (!fast_layer() || residual.ne[1] != 1) { return std::nullopt; }
+        Coefficients result{alloc(DType::FP32, c.hc_mult), alloc(DType::FP32, c.hc_mult),
+                            alloc(DType::FP32, c.hc_mult * c.hc_mult)};
+        auto mixes        = alloc(DType::FP32, c.hc_mixes());
+        const auto weight = vector(norm);
+        if (!fast::hc_pre(residual, model.weight(prefix + "fn"), vector(prefix + "scale"),
+                          vector(prefix + "base"), c.hc_mult, c.rms_norm_eps, c.hc_eps,
+                          c.hc_sinkhorn_iters, mixes, result.pre, result.post, result.comb,
+                          norm_mix, &weight, c.rms_norm_eps, &out, &wide,
+                          fast_scratch(fast_hc_scratch, fast::kHcScratchBytes), stream())) {
+            return std::nullopt;
+        }
+        return result;
+    }
+
     Coefficients coefficients(const Tensor& residual, const std::string& prefix) {
         Coefficients result{alloc(DType::FP32, c.hc_mult), alloc(DType::FP32, c.hc_mult),
                             alloc(DType::FP32, c.hc_mult * c.hc_mult)};
@@ -1396,6 +1438,20 @@ struct SegmentExecution {
                 bool inverse = false) {
         Tensor shaped(values.data, values.dtype, {values.ne[0] / heads, heads, 1});
         ops::rotary_tail(shaped, positions, freq, c.rope_dim, inverse, shaped, stream());
+    }
+
+    // cast_fp32_to_bf16(raw, out) then rotate(out): fast layer reads the FP32 input in the
+    // rotary kernel itself (rotary_tail rounds FP32 input to BF16 first: the same bits).
+    void cast_rotate(const Tensor& raw, Tensor& out, const Tensor& positions, const Tensor& freq,
+                     int heads) {
+        if (fast_layer()) {
+            const Tensor shaped_in(raw.data, raw.dtype, {raw.ne[0] / heads, heads, 1});
+            Tensor shaped_out(out.data, out.dtype, {out.ne[0] / heads, heads, 1});
+            ops::rotary_tail(shaped_in, positions, freq, c.rope_dim, false, shaped_out, stream());
+            return;
+        }
+        ops::cast_fp32_to_bf16(raw, out, stream());
+        rotate(out, positions, freq, heads);
     }
 
     void round(Tensor& values, ops::BlockFloatRounding type) {
@@ -1474,7 +1530,8 @@ struct SegmentExecution {
             auto keys_values = alloc(DType::FP32, (c.hc_mult + 1) * c.hidden_size);
             const EngramBlock block(model.weight(prefix + "projection"), vector(prefix + "gate"),
                                     c.hc_mult, c.rms_norm_eps);
-            block.execute(packed, row_ids, residual, row_vectors, keys_values, stream());
+            block.execute(packed, row_ids, residual, row_vectors, keys_values, stream(),
+                          engram_gemv_mode());
             return;
         }
         const auto rows = std::span<const std::uint64_t>(hashes).subspan(
@@ -1489,7 +1546,13 @@ struct SegmentExecution {
         auto keys_values  = alloc(DType::FP32, (c.hc_mult + 1) * c.hidden_size);
         const EngramBlock block(model.weight(prefix + "projection"), vector(prefix + "gate"),
                                 c.hc_mult, c.rms_norm_eps);
-        block.execute(packed, row_ids, residual, row_vectors, keys_values, stream());
+        block.execute(packed, row_ids, residual, row_vectors, keys_values, stream(),
+                      engram_gemv_mode());
+    }
+
+    // Fast layer: the Engram projection runs on GEMV v2 (bitwise projection_fp32 at T=1).
+    int engram_gemv_mode() const noexcept {
+        return fast_layer() ? int(options.gemv_v2_mode ? options.gemv_v2_mode : 1) : 0;
     }
 
     // ---- batched DSpark verification undo (Program::verify_columns / retain_verified) --------
@@ -1625,7 +1688,7 @@ struct SegmentExecution {
                                          vector(prefix + "compressor/norm"), ratio, c.rms_norm_eps);
         compressor.execute(input, position, sequence, ratio == 2 ? &tail_values : nullptr,
                            ratio == 2 ? &tail_logits : nullptr, values,
-                           ratio == 2 ? &logits : nullptr, latent, stream());
+                           ratio == 2 ? &logits : nullptr, latent, stream(), fast_layer());
         if (ratio == 2) {
             ops::paired_ring_write(values, logits, position, sequence, source_row, tail_values,
                                    tail_logits, stream());
@@ -1658,8 +1721,7 @@ struct SegmentExecution {
         attention_ops.measure("indexer_query", stream(), [&] {
             project(qr, prefix + "indexer/query", query_raw);
         });
-        ops::cast_fp32_to_bf16(query_raw, query, stream());
-        rotate(query, position, freq, c.index_heads);
+        cast_rotate(query_raw, query, position, freq, c.index_heads);
         round(query, ops::BlockFloatRounding::E2M1_E8M0);
         attention_ops.measure("indexer_weights", stream(), [&] {
             project(input, prefix + "indexer/weights", weights);
@@ -1695,38 +1757,76 @@ struct SegmentExecution {
         Tensor input, query, kv;
     };
 
+    // fused_input/fused_input32: the attention input norm already computed with the HC
+    // coefficients (fast layer, fused_coefficients); otherwise it is normalized here.
     AttentionInput attention_input(std::uint32_t layer, Tensor& residual,
                                    const Tensor* previous, Tensor& topk, Tensor& candidates,
-                                   const std::string& prefix, bool write_window) {
+                                   const std::string& prefix, bool write_window,
+                                   const Tensor* fused_input = nullptr,
+                                   const Tensor* fused_input32 = nullptr) {
         const auto attention = prefix + "attention/";
         const auto freq      = frequencies_for(layer);
-        auto input32         = alloc(DType::FP32, c.hidden_size);
-        Tensor input;
-        attention_ops.measure("input_norm", stream(), [&] {
-            input = normalize(residual, prefix + "attention_norm", &input32, previous, c.hc_mult);
-        });
+        Tensor input, input32;
+        if (fused_input != nullptr && fused_input32 != nullptr) {
+            input   = *fused_input;
+            input32 = *fused_input32;
+        } else {
+            input32 = alloc(DType::FP32, c.hidden_size);
+            attention_ops.measure("input_norm", stream(), [&] {
+                input = normalize(residual, prefix + "attention_norm", &input32, previous,
+                                  c.hc_mult);
+            });
+        }
         auto query_a = alloc(DType::FP32, c.q_lora_rank), kv_raw = alloc(DType::FP32, c.head_dim);
-        attention_ops.measure("query_a", stream(), [&] {
-            project(input, attention + "query_a", query_a);
-        });
-        attention_ops.measure("kv_projection", stream(), [&] {
-            project(input, attention + "kv", kv_raw);
-        });
+        bool grouped = false;
+        if (fast_layer() && options.gemv_v2_mode && input.ne[1] == 1) {
+            // query_a and kv share format and K: one GEMV v2 launch (bitwise each projection)
+            attention_ops.measure("query_a_kv", stream(), [&] {
+                const auto& weight_a  = model.weight(attention + "query_a");
+                const auto& weight_kv = model.weight(attention + "kv");
+                const ops::detail::GgufGemvProblem problems[2] = {{&weight_a, &input, &query_a},
+                                                                  {&weight_kv, &input, &kv_raw}};
+                grouped = ops::detail::try_gguf_gemv_v2_grouped(
+                    problems, stream(), static_cast<ops::detail::GemvV2Mode>(options.gemv_v2_mode));
+            });
+        }
+        if (!grouped) {
+            attention_ops.measure("query_a", stream(), [&] {
+                project(input, attention + "query_a", query_a);
+            });
+            attention_ops.measure("kv_projection", stream(), [&] {
+                project(input, attention + "kv", kv_raw);
+            });
+        }
         auto qr32 = alloc(DType::FP32, c.q_lora_rank);
         Tensor qr, kv;
-        attention_ops.measure("query_kv_norm", stream(), [&] {
-            qr = normalize(query_a, attention + "query_a_norm", &qr32);
-            kv = normalize(kv_raw, attention + "kv_norm");
-        });
-        attention_ops.measure("kv_rope_round", stream(), [&] {
-            rotate(kv, position, freq, 1);
-            round(kv, ops::BlockFloatRounding::E4M3_E8M0);
-        });
         auto window = bank(layers[layer].window, c.head_dim, c.sliding_window);
-        if (write_window) {
-            attention_ops.measure("window_write", stream(), [&] {
-                ops::mqa_ring_write(kv, position, sequence, window, stream());
+        bool fused_kv = false;
+        if (fast_layer() && write_window && input.ne[1] == 1) {
+            // query_a/kv norms, kv rope + E4M3 round and the window write in one launch
+            qr = alloc(DType::BF16, c.q_lora_rank);
+            kv = alloc(DType::BF16, c.head_dim);
+            attention_ops.measure("query_kv_norm", stream(), [&] {
+                fused_kv = fast::query_kv_norm(
+                    query_a, vector(attention + "query_a_norm"), kv_raw,
+                    vector(attention + "kv_norm"), c.rms_norm_eps, position, sequence, freq,
+                    static_cast<int>(c.rope_dim), qr, qr32, kv, window, stream());
             });
+        }
+        if (!fused_kv) {
+            attention_ops.measure("query_kv_norm", stream(), [&] {
+                qr = normalize(query_a, attention + "query_a_norm", &qr32);
+                kv = normalize(kv_raw, attention + "kv_norm");
+            });
+            attention_ops.measure("kv_rope_round", stream(), [&] {
+                rotate(kv, position, freq, 1);
+                round(kv, ops::BlockFloatRounding::E4M3_E8M0);
+            });
+            if (write_window) {
+                attention_ops.measure("window_write", stream(), [&] {
+                    ops::mqa_ring_write(kv, position, sequence, window, stream());
+                });
+            }
         }
         auto query_raw = alloc(DType::FP32, c.num_attention_heads * c.head_dim),
              query     = alloc(DType::BF16, c.num_attention_heads * c.head_dim);
@@ -1734,8 +1834,7 @@ struct SegmentExecution {
             project(qr, attention + "query_b", query_raw);
         });
         attention_ops.measure("query_rope_cast", stream(), [&] {
-            ops::cast_fp32_to_bf16(query_raw, query, stream());
-            rotate(query, position, freq, c.num_attention_heads);
+            cast_rotate(query_raw, query, position, freq, c.num_attention_heads);
         });
         if (c.kv_source[layer]) {
             attention_ops.measure("compressor", stream(), [&] {
@@ -1750,15 +1849,19 @@ struct SegmentExecution {
         return {input, query, kv};
     }
 
+    // rotated: the attention kernel already applied the inverse rope and the E4M3 round.
     void attention_output(std::uint32_t layer, Tensor& residual,
                           const Coefficients& coefficients, const std::string& prefix,
-                          const Tensor& input, Tensor& output, std::span<const float> before) {
+                          const Tensor& input, Tensor& output, std::span<const float> before,
+                          bool rotated = false) {
         const auto attention = prefix + "attention/";
         const auto freq = frequencies_for(layer);
-        attention_ops.measure("output_rope_round", stream(), [&] {
-            rotate(output, position, freq, c.num_attention_heads, true);
-            round(output, ops::BlockFloatRounding::E4M3_E8M0);
-        });
+        if (!rotated) {
+            attention_ops.measure("output_rope_round", stream(), [&] {
+                rotate(output, position, freq, c.num_attention_heads, true);
+                round(output, ops::BlockFloatRounding::E4M3_E8M0);
+            });
+        }
         auto latent           = alloc(DType::FP32, c.o_groups * c.o_lora_rank);
         const auto& whole     = model.weight(attention + "output_a");
         const int group_width = c.num_attention_heads * c.head_dim / c.o_groups;
@@ -1826,10 +1929,12 @@ struct SegmentExecution {
 
     void attention(std::uint32_t layer, Tensor& residual, const Tensor* previous,
                    const Coefficients& coefficients, Tensor& topk, Tensor& candidates,
-                   const std::string& prefix) {
+                   const std::string& prefix, const Tensor* fused_input = nullptr,
+                   const Tensor* fused_input32 = nullptr) {
         auto scope = workspace.scope();
         const auto before = audit ? snapshot(residual) : std::vector<float>{};
-        const auto prepared = attention_input(layer, residual, previous, topk, candidates, prefix, true);
+        const auto prepared = attention_input(layer, residual, previous, topk, candidates, prefix,
+                                              true, fused_input, fused_input32);
         const auto attention = prefix + "attention/";
         const auto window = bank(layers[layer].window, c.head_dim, c.sliding_window);
         const auto& query = prepared.query;
@@ -1849,6 +1954,7 @@ struct SegmentExecution {
             {static_cast<int>(c.head_dim), static_cast<int>(c.num_attention_heads), 1});
         auto shaped_output = output.reshape(
             {static_cast<int>(c.head_dim), static_cast<int>(c.num_attention_heads), 1});
+        bool rotated = false;
         attention_ops.measure("sparse_mqa", stream(), [&] {
             if (options.attention_fp64_partitioned) {
                 ops::detail::sparse_mqa_candidate(
@@ -1858,6 +1964,16 @@ struct SegmentExecution {
                     shaped_output, stream(), false, false, false, true);
                 return;
             }
+            if (fast_layer() && options.attention_fp32) {
+                // FP32 partitioned kernel + output rope/round epilogue (bitwise identical)
+                const auto freq = frequencies_for(layer);
+                rotated         = fast::sparse_mqa_fp32(
+                    shaped_query, window, position, sequence, vector(attention + "sinks"),
+                    int(c.sliding_window), selected_count ? &latents : nullptr,
+                    selected_count ? &selected_rows : nullptr, 1 / std::sqrt(float(c.head_dim)),
+                    shaped_output, &freq, int(c.rope_dim), stream());
+                if (rotated) { return; }
+            }
             ops::sparse_mqa(shaped_query, window, position, sequence, vector(attention + "sinks"),
                             c.sliding_window, selected_count ? &latents : nullptr,
                             selected_count ? &selected_rows : nullptr,
@@ -1865,7 +1981,8 @@ struct SegmentExecution {
                             options.attention_fp32 ? ops::SparseMqaPrecision::fp32
                                                    : ops::SparseMqaPrecision::fp64);
         });
-        attention_output(layer, residual, coefficients, prefix, prepared.input, output, before);
+        attention_output(layer, residual, coefficients, prefix, prepared.input, output, before,
+                         rotated);
     }
 
     void read_matrix(const StoredMatrix& stored, std::span<std::byte> destination) {
@@ -2154,11 +2271,15 @@ struct SegmentExecution {
         return true;
     }
 
+    // fused_input/fused_input32: the FFN input norm computed with the HC coefficients (fast
+    // layer); used by the pipelined path, ignored by the reference path (which normalizes).
     void ffn(std::uint32_t layer, Tensor& residual, const Tensor& previous,
-             const Coefficients& coefficients, const std::string& prefix) {
+             const Coefficients& coefficients, const std::string& prefix,
+             const Tensor* fused_input = nullptr, const Tensor* fused_input32 = nullptr) {
         if (options.toggles.async_routing || options.toggles.cpu_lane_io ||
             options.toggles.cpu_lane_overlap || lean_step) {
-            ffn_pipelined(layer, residual, previous, coefficients, prefix);
+            ffn_pipelined(layer, residual, previous, coefficients, prefix, fused_input,
+                          fused_input32);
             return;
         }
         auto scope        = workspace.scope();
@@ -2240,7 +2361,9 @@ struct SegmentExecution {
     // to `result` afterwards in route order, exactly the sequence of manifold_hc_post calls of
     // ffn(). CPU outputs are produced by the same canonical code from the same input bytes.
     void ffn_pipelined(std::uint32_t layer, Tensor& residual, const Tensor& previous,
-                       const Coefficients& coefficients, const std::string& prefix) {
+                       const Coefficients& coefficients, const std::string& prefix,
+                       const Tensor* fused_input = nullptr,
+                       const Tensor* fused_input32 = nullptr) {
         const auto ffn_started = SyncClock::now();
         struct FfnClock {
             double& seconds;
@@ -2252,12 +2375,17 @@ struct SegmentExecution {
         auto scope        = workspace.scope();
         const auto before = audit ? snapshot(residual) : std::vector<float>{};
         const auto moe    = prefix + "moe/";
-        auto input32      = alloc(DType::FP32, c.hidden_size);
+        const bool fused_norm = fused_input != nullptr && fused_input32 != nullptr;
+        auto input32 = fused_norm ? *fused_input32 : alloc(DType::FP32, c.hidden_size);
         auto logits = alloc(DType::FP32, c.num_experts), ids = alloc(DType::I32, c.top_k_experts),
              weights = alloc(DType::FP32, c.top_k_experts);
         std::optional<Tensor> normalized;
+        if (fused_norm) { normalized = *fused_input; }
         gpu_scope(sync_profile.gpu_route_seconds, [&] {
-            normalized = normalize(residual, prefix + "ffn_norm", &input32, &previous, c.hc_mult);
+            if (!fused_norm) {
+                normalized =
+                    normalize(residual, prefix + "ffn_norm", &input32, &previous, c.hc_mult);
+            }
             project(input32, moe + "router", logits);
             ops::sqrt_softplus_topk(logits, vector(moe + "router_bias"), c.top_k_experts,
                                     c.routed_scaling_factor, ids, weights, stream());
@@ -2729,6 +2857,23 @@ struct SegmentExecution {
             counters.cpu_transfer_seconds +=
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         }
+        const float* columns[fast::kMaxCombineColumns]{};
+        bool combined = false;
+        if (fast_layer() && top_k <= std::uint32_t(fast::kMaxCombineColumns)) {
+            // the route-order accumulation and the HC post update in one launch (bitwise)
+            for (std::uint32_t route = 0; route < top_k; ++route) {
+                const auto contribution =
+                    kinds[route] == Kind::packed_remote
+                        ? routed_batch.slice(1, int(index[route]), 1)
+                    : kinds[route] == Kind::cpu ? cpu_columns.slice(1, int(index[route]), 1)
+                                                : column(route);
+                columns[route] = static_cast<const float*>(contribution.data);
+            }
+            combined = fast::routed_combine(columns, int(top_k), weights, one, result,
+                                            coefficients.post, coefficients.comb, c.hc_mult,
+                                            residual, stream());
+        }
+        if (!combined) {
         for (std::uint32_t route = 0; route < top_k; ++route) {
             const auto scale  = matrix(static_cast<float*>(weights.data) + route, DType::FP32, 1);
             auto contribution = kinds[route] == Kind::packed_remote
@@ -2739,6 +2884,7 @@ struct SegmentExecution {
         }
         ops::manifold_hc_post(result, coefficients.post, coefficients.comb, c.hc_mult, residual,
                               stream());
+        }
         });
         // Sync-lean: submit the gate, the upload and the combine now (WDDM batches launches), so
         // the device runs them as soon as the lane publishes.
@@ -3795,15 +3941,32 @@ struct SegmentExecution {
             }
             if (lean_step && !engram_staged && c.engram.index(layer) >= 0) { stage_engram(); }
             std::optional<Coefficients> pre_coefficients;
+            // Fast layer: the attention input norm is computed with the HC coefficients.
+            std::optional<Tensor> fused_input, fused_input32;
             gpu_scope(sync_profile.gpu_pre_seconds, [&] {
                 engram(layer, residual, prefix + "engram/");
-                pre_coefficients = coefficients(residual, prefix + "hc_attention/");
+                if (fast_layer()) {
+                    auto input = alloc(DType::BF16, c.hidden_size),
+                         wide  = alloc(DType::FP32, c.hidden_size);
+                    pre_coefficients = fused_coefficients(
+                        residual, prefix + "hc_attention/", has_previous ? &previous : nullptr,
+                        prefix + "attention_norm", input, wide);
+                    if (pre_coefficients) {
+                        fused_input   = input;
+                        fused_input32 = wide;
+                    }
+                }
+                if (!pre_coefficients) {
+                    pre_coefficients = coefficients(residual, prefix + "hc_attention/");
+                }
             });
             const auto& attention_coefficients = *pre_coefficients;
             const auto enqueue_started = SyncClock::now();
             timed(counters.attention_seconds, [&] {
                 attention(layer, residual, has_previous ? &previous : nullptr,
-                          attention_coefficients, topk, candidates, prefix);
+                          attention_coefficients, topk, candidates, prefix,
+                          fused_input ? &*fused_input : nullptr,
+                          fused_input32 ? &*fused_input32 : nullptr);
             });
             sync_profile.attention_enqueue_seconds +=
                 std::chrono::duration<double>(SyncClock::now() - enqueue_started).count();
@@ -3811,8 +3974,25 @@ struct SegmentExecution {
             if (deferred_lane.pending) { device.flush(); }
             if (!event_scopes()) { attention_ops.collect_after_sync(); }
             std::optional<Coefficients> post_coefficients;
-            gpu_scope(sync_profile.gpu_pre_seconds,
-                      [&] { post_coefficients = coefficients(residual, prefix + "hc_ffn/"); });
+            // Fast layer: the FFN input norm (mixed by this layer's attention pre) is computed
+            // with the FFN HC coefficients; ffn_pipelined then skips its normalize.
+            std::optional<Tensor> ffn_input, ffn_input32;
+            gpu_scope(sync_profile.gpu_pre_seconds, [&] {
+                if (fast_layer()) {
+                    auto input = alloc(DType::BF16, c.hidden_size),
+                         wide  = alloc(DType::FP32, c.hidden_size);
+                    post_coefficients = fused_coefficients(
+                        residual, prefix + "hc_ffn/", &attention_coefficients.pre,
+                        prefix + "ffn_norm", input, wide);
+                    if (post_coefficients) {
+                        ffn_input   = input;
+                        ffn_input32 = wide;
+                    }
+                }
+                if (!post_coefficients) {
+                    post_coefficients = coefficients(residual, prefix + "hc_ffn/");
+                }
+            });
             const auto& ffn_coefficients = *post_coefficients;
             if (lean_step && !engram_staged && layer + 1 < ownership.end &&
                 c.engram.index(layer + 1) >= 0) {
@@ -3820,7 +4000,8 @@ struct SegmentExecution {
                 // this layer's attention (before the routing wait of ffn()).
                 stage_engram();
             }
-            ffn(layer, residual, attention_coefficients.pre, ffn_coefficients, prefix);
+            ffn(layer, residual, attention_coefficients.pre, ffn_coefficients, prefix,
+                ffn_input ? &*ffn_input : nullptr, ffn_input32 ? &*ffn_input32 : nullptr);
             CUDA_CHECK(cudaMemcpyAsync(previous.data, ffn_coefficients.pre.data, previous.bytes(),
                                        cudaMemcpyDeviceToDevice, stream()));
             has_previous = true;

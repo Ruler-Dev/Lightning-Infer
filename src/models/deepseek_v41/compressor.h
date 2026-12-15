@@ -17,7 +17,8 @@ public:
 
     void execute(const Tensor& input, const Tensor& positions, const Tensor& sequences,
                  const Tensor* old_values, const Tensor* old_logits, Tensor& values, Tensor* logits,
-                 Tensor& latent, cudaStream_t stream) const;
+                 Tensor& latent, cudaStream_t stream,
+                 bool fast = false) const; // fast: decode_layer_fast projections (bitwise)
 
 private:
     Weight values_;

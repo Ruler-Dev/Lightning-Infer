@@ -267,3 +267,9 @@ infernix_add_test(infernix_deepseek_v41_ds4_experts_bench
   LIBRARIES infernix_model_runtime infernix_deepseek_ds4_experts infernix_ops)
 set_tests_properties(infernix_deepseek_v41_ds4_experts_bench PROPERTIES
   LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 600)
+# Decode-layer attention/HC microbenchmark (synthetic weights, real shapes) + exactness dump/compare.
+infernix_add_test(infernix_deepseek_v41_decode_layer_bench
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/bench_decode_layer.cu"
+  LIBRARIES infernix_model_runtime infernix_deepseek_ds4_experts infernix_ops)
+set_tests_properties(infernix_deepseek_v41_decode_layer_bench PROPERTIES
+  LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 600)

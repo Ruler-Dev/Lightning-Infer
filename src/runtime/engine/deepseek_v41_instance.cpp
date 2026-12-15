@@ -95,6 +95,8 @@ DeepSeekV41Program::DeepSeekV41Program(const models::deepseek_v41::Model& model,
         dspark_model_ = std::make_unique<native::DSparkModel>(parsed.dspark.path, load);
         native::DSparkProgramOptions draft_options;
         draft_options.expert_upload_pipeline = parsed.dspark.expert_upload_pipeline;
+        draft_options.expert_cache_bytes = std::uint64_t(parsed.dspark.expert_cache_mib) << 20;
+        draft_options.profile = parsed.dspark.profile;
         dspark_ = std::make_unique<native::DSparkProgram>(
             *dspark_model_, model, **found, capacity_, draft_options);
         std::fprintf(stderr,
