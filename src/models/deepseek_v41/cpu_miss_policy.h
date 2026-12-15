@@ -24,6 +24,16 @@ inline double fused_cpu_bytes_per_second_prior(std::uint32_t workers) {
     return measured[std::min(workers, cpu_miss_max_workers)];
 }
 
+// Prior for the ggml CPU expert kernel (INFERNIX_DEEPSEEK_CPU_GGML=1, Q8 activations and integer
+// dot products): cold-weight expert bandwidth on the Ryzen 9 5900X / DDR4-3200 with the model's
+// format triples, T=1, pinned team, 2026-12-15 (1 worker ~4.0, 10-11 workers ~30 GB/s mean,
+// memory-bound; others interpolated, rounded down). Online samples replace it (observe).
+inline double ggml_cpu_bytes_per_second_prior(std::uint32_t workers) {
+    constexpr double measured[cpu_miss_max_workers + 1] = {
+        0, 4.0e9, 7.5e9, 11.0e9, 14.5e9, 18.0e9, 21.0e9, 24.0e9, 26.5e9, 28.5e9, 30.0e9, 30.5e9};
+    return measured[std::min(workers, cpu_miss_max_workers)];
+}
+
 struct CpuMissOptions {
     CpuMissMode mode                   = CpuMissMode::disabled;
     double pcie_bytes_per_second       = 0;
@@ -39,6 +49,9 @@ struct CpuMissOptions {
     // 0 keeps the FLOP model. Set from fused_cpu_bytes_per_second_prior when fused_kernel is on.
     double cpu_bytes_per_second = 0;
     bool fused_kernel           = false; // INFERNIX_DEEPSEEK_CPU_FUSED: fused CPU expert kernel
+    // INFERNIX_DEEPSEEK_CPU_GGML: ggml (Q8 activation, integer dot) CPU expert kernel; not
+    // bitwise canonical; takes precedence over fused_kernel.
+    bool ggml_kernel = false;
 };
 
 class CpuMissPolicy {

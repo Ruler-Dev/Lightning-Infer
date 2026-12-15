@@ -23,6 +23,20 @@ else()
 endif()
 set_tests_properties(infernix_deepseek_v41_canonical_fused_cpu_test PROPERTIES
   LABELS "cpu" SKIP_RETURN_CODE 77 TIMEOUT 900)
+# ggml CPU expert path (INFERNIX_DEEPSEEK_CPU_GGML=1) vs the canonical path; --real, --bench.
+infernix_add_test(infernix_deepseek_v41_cpu_ggml_expert_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/cpu/test_cpu_ggml_expert.cpp"
+  LIBRARIES infernix_deepseek_canonical_cpu infernix_ggml_cpu_kernels)
+target_include_directories(infernix_deepseek_v41_cpu_ggml_expert_test PRIVATE
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
+if(MSVC)
+  target_compile_options(infernix_deepseek_v41_cpu_ggml_expert_test PRIVATE /fp:strict /GL-)
+else()
+  target_compile_options(infernix_deepseek_v41_cpu_ggml_expert_test PRIVATE
+    -fno-fast-math -ffp-contract=off -frounding-math)
+endif()
+set_tests_properties(infernix_deepseek_v41_cpu_ggml_expert_test PROPERTIES
+  LABELS "cpu" SKIP_RETURN_CODE 77 TIMEOUT 300)
 infernix_add_test(infernix_deepseek_v41_tokenizer_adapter_cpu_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tokenizer_adapter_cpu.cpp"
   LIBRARIES infernix_model_runtime)

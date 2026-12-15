@@ -195,3 +195,40 @@ probe (`--bandwidth`) gives 38-42 GB/s with 6-12 threads; the fused kernel reach
 +0.05 ms at 10 workers for the OS wake-up; `canonical_cpu_team_prepare` issued about 150 us before
 the call recovers half of it, `INFERNIX_DEEPSEEK_CPU_SPIN_US=3000` all of it (at the price of spinning
 helper cores between layers).
+
+# ggml CPU expert kernel (`INFERNIX_DEEPSEEK_CPU_GGML=1`, not canonical)
+
+Why the canonical fused path stops at ~20 GB/s (measured 2026-12-15, `test_cpu_ggml_expert
+--bench`, real shapes 5120 -> 2304 -> 5120 and the model's format triples): it is compute-bound,
+not memory-bound. One core decodes and multiplies only 1.9-2.9 GB/s of weights (every weight is
+expanded to FP32 and multiplied/added separately, in the canonical lane order), and a hot
+(cache-resident) expert at 10 workers is no faster than a cold one (IQ2_S/IQ2_S/IQ3_S: 16.2 vs
+15.9 GB/s; IQ2_XXS/IQ2_XXS/IQ3_XXS: 25.0 vs 22.7 GB/s). The IQ3/IQ2_S formats are the slowest
+(13-18 GB/s cold). Team synchronization and input widening are small in comparison.
+
+The ggml kernel (`ggml_expert.h`, `ggml_expert_avx2.cpp`, AVX2 dot kernels imported from llama.cpp
+in `third_party/ggml-cpu-kernels`, see its IMPORTS.md) quantizes each projection input once to
+Q8_K (and Q8_0 for MXFP4) and computes every row with integer `vec_dot_<type>_q8_K` kernels on
+the stored weights. One core reaches 4.0-6.3 GB/s, so 10 workers are DRAM-bound. One team round
+per call: input quantization (one item per 256 values), gate/up rows + BF16 rounding + canonical
+SwiGLU (the last item finishing a 256-row block quantizes that block of the activation, so no
+extra phase), down rows. Rows per item: `INFERNIX_DEEPSEEK_CPU_GGML_GATE_UP_ROWS` (16),
+`INFERNIX_DEEPSEEK_CPU_GGML_DOWN_ROWS` (32). No per-call allocation after the first call.
+Results are deterministic and independent of workers/rows/batching, but not bitwise equal to the
+canonical path or the GPU (Q8 activation rounding): cosine vs fused >= 0.9995 on original expert
+bytes of all 7 format triples (`--real`), relative L2 error ~3%; per projection cosine >= 0.9998.
+Experts with an IQ1_M tensor use the fused kernel. Needs AVX2, FMA, F16C (`ggml_cpu_available`).
+
+Cold-weight ms/expert (pool 1.1 GB, T = 1, back-to-back calls, median of 400; GB/s from the mean):
+
+| triple (MB) | fused 10 w | ggml 10 w | fused 11 w | ggml 11 w |
+|---|---|---|---|---|
+| IQ2_XXS/IQ2_XXS/IQ3_XXS (10.6) | 0.471 (22.7) | 0.335 (30.9) | 0.439 (24.2) | 0.333 (30.6) |
+| IQ2_XS/IQ2_XS/MXFP4 (13.1) | 0.546 (23.0) | 0.384 (32.5) | 0.491 (26.2) | 0.352 (36.5) |
+| IQ2_S/IQ2_S/IQ3_S (12.6) | 0.891 (13.9) | 0.411 (29.4) | 0.839 (13.5) | 0.378 (31.2) |
+| IQ3_XXS/IQ3_XXS/MXFP4 (15.3) | 0.759 (19.1) | 0.416 (35.8) | 0.698 (20.7) | 0.421 (32.3) |
+
+Switches: `INFERNIX_DEEPSEEK_CPU_GGML=1` (takes precedence over `INFERNIX_DEEPSEEK_CPU_FUSED`;
+runtime-switchable through `update_runtime_options`; sets the CPU cost-model prior
+`ggml_cpu_bytes_per_second_prior`), or `CanonicalCpuKernel::ggml` /
+`set_canonical_cpu_default_kernel`.

@@ -4341,9 +4341,10 @@ void Program::update_runtime_options(const ProgramOptions& requested) {
     // WP3 schedule switches through their own setter (collects pending event profiles first and
     // assigns options.toggles on the program and every segment); may throw before the copies below.
     impl.apply_toggles(requested.toggles);
-    // WP1 fused CPU expert kernel: a process-wide CPU-library default that is otherwise read from
-    // the environment once, on first use, so a reload has to set it explicitly.
-    cpu::set_canonical_cpu_default_kernel(requested.cpu_miss.fused_kernel
+    // WP1 fused / ggml CPU expert kernel: a process-wide CPU-library default that is otherwise
+    // read from the environment once, on first use, so a reload has to set it explicitly.
+    cpu::set_canonical_cpu_default_kernel(requested.cpu_miss.ggml_kernel ? cpu::CanonicalCpuKernel::ggml
+                                          : requested.cpu_miss.fused_kernel
                                               ? cpu::CanonicalCpuKernel::fused
                                               : cpu::CanonicalCpuKernel::tile);
     apply(impl.options);

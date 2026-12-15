@@ -144,6 +144,8 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         // Fused CPU expert kernel (process-wide, read again by the CPU library) and its
         // memory-bound cost model; CPU_BYTES_PER_SECOND overrides the measured prior.
         cpu.fused_kernel = flag("INFERNIX_DEEPSEEK_CPU_FUSED", cpu.fused_kernel);
+        // ggml CPU expert kernel (process-wide, Q8 activations; precedence over CPU_FUSED).
+        cpu.ggml_kernel = flag("INFERNIX_DEEPSEEK_CPU_GGML", cpu.ggml_kernel);
         cpu.cpu_bytes_per_second =
             real_value(key("CPU_BYTES_PER_SECOND"), cpu.cpu_bytes_per_second);
         if (cpu.pcie_bytes_per_second < 0 || cpu.cpu_gflops <= 0 || cpu.gpu_gflops <= 0 ||
@@ -154,9 +156,11 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         }
         cpu.workers              = static_cast<std::uint32_t>(workers);
         cpu.calibration_interval = static_cast<std::uint32_t>(calibration);
-        if (cpu.fused_kernel && !environment(key("CPU_BYTES_PER_SECOND")) &&
+        if ((cpu.fused_kernel || cpu.ggml_kernel) && !environment(key("CPU_BYTES_PER_SECOND")) &&
             !environment("INFERNIX_DEEPSEEK_CPU_BYTES_PER_SECOND")) {
-            cpu.cpu_bytes_per_second = native::fused_cpu_bytes_per_second_prior(cpu.workers);
+            cpu.cpu_bytes_per_second = cpu.ggml_kernel
+                                           ? native::ggml_cpu_bytes_per_second_prior(cpu.workers)
+                                           : native::fused_cpu_bytes_per_second_prior(cpu.workers);
         }
         return cpu;
     };
@@ -357,12 +361,13 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
     constexpr std::string_view prefix = "INFERNIX_DEEPSEEK_";
     if (!key.starts_with(prefix)) { return false; }
     key.remove_prefix(prefix.size());
-    // CPU_FUSED (WP1) is process-wide; update_runtime_options sets the CPU library default.
-    static constexpr std::array<std::string_view, 13> global{
+    // CPU_FUSED (WP1) and CPU_GGML are process-wide; update_runtime_options sets the CPU library
+    // default kernel.
+    static constexpr std::array<std::string_view, 14> global{
         "PROFILE",          "PROFILE_COUNTERS",          "FAST_EXPERTS",       "FAST_DENSE",
         "REUSE_PROMOTIONS", "BATCH_BORROWED_DECODE",     "CHECK_LAYER_FINITE", "CPU_FUSED",
         "GEMV_V2",          "ATTENTION_FP64_PARTITIONED", "DSPARK_ACTIVE", "DSPARK_FIXED_WINDOW",
-        "DSPARK_UPLOAD_PIPELINE"};
+        "DSPARK_UPLOAD_PIPELINE", "CPU_GGML"};
     static constexpr std::array<std::string_view, 10> per_segment{
         "CPU_MISS",   "CPU_WORKERS", "CPU_FAST_BLOCKS",          "CPU_GFLOPS",           "GPU_GFLOPS",
         "CPU_LOAD",   "CPU_MARGIN",  "CPU_CALIBRATION_INTERVAL", "PCIE_BYTES_PER_SECOND",

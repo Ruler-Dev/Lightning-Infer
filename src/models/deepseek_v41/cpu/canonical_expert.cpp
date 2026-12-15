@@ -17,6 +17,7 @@
 #include "models/deepseek_v41/cpu/canonical_expert.h"
 #include "models/deepseek_v41/cpu/canonical_fused.h"
 #include "models/deepseek_v41/cpu/canonical_team.h"
+#include "models/deepseek_v41/cpu/ggml_expert.h"
 #include "ops/moe_gates/portable_silu.h"
 
 #include <algorithm>
@@ -24,9 +25,15 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
+
+#if defined(_MSC_VER)
+#    include <intrin.h>
+#endif
 
 namespace infernix::models::deepseek_v41::cpu {
 namespace {
@@ -252,6 +259,204 @@ void fused_experts(std::span<const CanonicalExpertJob> jobs, ExpertShape shape,
     detail::team_run(static_cast<unsigned>(std::min<std::size_t>(workers, most_items)), phases);
 }
 
+// ---- ggml kernel (ggml_expert.h): Q8 activations, llama.cpp integer dot products. ----
+
+struct GgmlJob {
+    detail::FusedMatrixView gate, up, down;
+    const std::uint16_t* input; // BF16 [T,K]
+    std::byte* q_input;         // [T][q_input_stride], shared by consecutive jobs with one input
+    bool owns_input;            // this job quantizes q_input (first of its run)
+    float* activation;          // widened BF16 activation [T,M]
+    std::byte* q_activation;    // [T][q_activation_stride]
+    bool activation_q80;        // down is MXFP4
+    float* output;              // FP32 [T,K]
+    std::uint32_t* finished;    // per 256-row activation block: gate/up items completed
+};
+
+struct GgmlExpertRound {
+    const GgmlJob* jobs;
+    std::size_t columns, width, tokens;
+    std::size_t q_input_stride, q_activation_stride;
+    std::size_t input_blocks, activation_blocks;
+    std::size_t gate_up_rows, down_rows, gate_up_items, down_items;
+    bool input_q80;
+    float limit;
+};
+
+void ggml_input_item(const void* context, std::size_t item) noexcept {
+    const auto& round = *static_cast<const GgmlExpertRound*>(context);
+    const auto per_job = round.tokens * round.input_blocks;
+    const auto& job    = round.jobs[item / per_job];
+    if (!job.owns_input) { return; }
+    const auto token = item % per_job / round.input_blocks;
+    const auto block = item % round.input_blocks;
+    auto* q          = job.q_input + token * round.q_input_stride;
+    detail::ggml_quantize_block_bf16_avx2(
+        job.input + token * round.columns + block * 256, q + block * detail::ggml_q8_k_block_bytes,
+        round.input_q80 ? q + round.input_blocks * detail::ggml_q8_k_block_bytes +
+                              block * 8 * detail::ggml_q8_0_block_bytes
+                        : nullptr);
+}
+
+// Quantizes activation block `block` (rows 256 b .. 256 b + 255) of every token.
+void ggml_quantize_activation(const GgmlExpertRound& round, const GgmlJob& job,
+                              std::size_t block) noexcept {
+    for (std::size_t token = 0; token < round.tokens; ++token) {
+        auto* q = job.q_activation + token * round.q_activation_stride;
+        detail::ggml_quantize_block_avx2(
+            job.activation + token * round.width + block * 256,
+            q + block * detail::ggml_q8_k_block_bytes,
+            job.activation_q80 ? q + round.activation_blocks * detail::ggml_q8_k_block_bytes +
+                                     block * 8 * detail::ggml_q8_0_block_bytes
+                               : nullptr);
+    }
+}
+
+// Gate/up items that write rows of activation block `block`.
+std::uint32_t ggml_block_items(const GgmlExpertRound& round, std::size_t block) noexcept {
+    const auto first = block * 256 / round.gate_up_rows;
+    const auto last  = (std::min(round.width, block * 256 + 256) - 1) / round.gate_up_rows;
+    return static_cast<std::uint32_t>(last - first + 1);
+}
+
+void ggml_gate_up_item(const void* context, std::size_t item) noexcept {
+    const auto& round = *static_cast<const GgmlExpertRound*>(context);
+    const auto& job   = round.jobs[item / round.gate_up_items];
+    const auto first  = item % round.gate_up_items * round.gate_up_rows;
+    const auto last   = std::min(round.width, first + round.gate_up_rows);
+    detail::ggml_gate_up_rows_avx2(job.gate, job.up, job.q_input, round.q_input_stride,
+                                   round.tokens, first, last, round.limit, job.activation,
+                                   round.width);
+    // The last item to finish a 256-row block quantizes it for the down projection (acq_rel:
+    // every other item's activation stores happen before it), so no extra team phase is needed.
+    for (auto block = first / 256; block * 256 < last; ++block) {
+        const auto done =
+            std::atomic_ref(job.finished[block]).fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (done == ggml_block_items(round, block)) { ggml_quantize_activation(round, job, block); }
+    }
+}
+
+void ggml_down_item(const void* context, std::size_t item) noexcept {
+    const auto& round = *static_cast<const GgmlExpertRound*>(context);
+    const auto& job   = round.jobs[item / round.down_items];
+    const auto first  = item % round.down_items * round.down_rows;
+    const auto last   = std::min(round.columns, first + round.down_rows);
+    detail::ggml_projection_rows_avx2(job.down, job.q_activation, round.q_activation_stride,
+                                      round.tokens, first, last, job.output, round.columns);
+}
+
+// INFERNIX_DEEPSEEK_CPU_GGML_GATE_UP_ROWS / _DOWN_ROWS (rows per team item), read once;
+// set_ggml_cpu_rows overrides them (tests, benchmarks).
+std::atomic<std::uint64_t>& ggml_rows_state() {
+    static std::atomic<std::uint64_t> state{0};
+    return state;
+}
+
+GgmlCpuRows ggml_rows_from_environment() {
+    GgmlCpuRows result;
+    const auto read = [](const char* name, std::size_t fallback) {
+        const char* text = std::getenv(name);
+        if (!text || !*text) { return fallback; }
+        char* end        = nullptr;
+        const auto value = std::strtoull(text, &end, 10);
+        if (*end || value < 1 || value > 4096) {
+            throw std::invalid_argument(std::string(name) + " must be 1..4096");
+        }
+        return static_cast<std::size_t>(value);
+    };
+    result.gate_up = read("INFERNIX_DEEPSEEK_CPU_GGML_GATE_UP_ROWS", result.gate_up);
+    result.down    = read("INFERNIX_DEEPSEEK_CPU_GGML_DOWN_ROWS", result.down);
+    return result;
+}
+
+void ggml_experts(std::span<const CanonicalExpertJob> jobs, ExpertShape shape,
+                  std::size_t tokens_t, float swiglu_limit, unsigned workers) {
+    const auto rows                = ggml_cpu_rows();
+    const auto q_input_stride      = detail::ggml_quantized_row_bytes(shape.columns);
+    const auto q_activation_stride = detail::ggml_quantized_row_bytes(shape.width);
+    const auto input_bytes         = checked_product(q_input_stride, tokens_t);
+    const auto activation_count    = checked_product(shape.width, tokens_t);
+    const auto activation_bytes    = checked_product(q_activation_stride, tokens_t);
+    thread_local std::vector<std::byte> q_inputs;
+    thread_local std::vector<std::byte> q_activations;
+    thread_local std::vector<float> activations;
+    thread_local std::vector<GgmlJob> ggml;
+    thread_local std::vector<std::uint32_t> finished;
+    const auto activation_blocks = shape.width / 256;
+    finished.assign(checked_product(activation_blocks, jobs.size()), 0);
+    q_inputs.resize(checked_product(input_bytes, jobs.size()));
+    q_activations.resize(checked_product(activation_bytes, jobs.size()));
+    activations.resize(checked_product(activation_count, jobs.size()));
+    ggml.resize(jobs.size());
+    bool input_q80 = false;
+    for (std::size_t index = 0; index < jobs.size(); ++index) {
+        const auto& job    = jobs[index];
+        const bool shared  = index && job.input_tk.data() == jobs[index - 1].input_tk.data();
+        auto* q_input      = shared ? ggml[index - 1].q_input : q_inputs.data() + index * input_bytes;
+        input_q80         |= job.gate.qtype == QType::GGUF_MXFP4 || job.up.qtype == QType::GGUF_MXFP4;
+        ggml[index] = {fused_view(job.gate),
+                       fused_view(job.up),
+                       fused_view(job.down),
+                       job.input_tk.data(),
+                       q_input,
+                       !shared,
+                       activations.data() + index * activation_count,
+                       q_activations.data() + index * activation_bytes,
+                       job.down.qtype == QType::GGUF_MXFP4,
+                       job.output_tn.data(),
+                       finished.data() + index * activation_blocks};
+    }
+    const GgmlExpertRound round{ggml.data(),
+                                shape.columns,
+                                shape.width,
+                                tokens_t,
+                                q_input_stride,
+                                q_activation_stride,
+                                shape.columns / 256,
+                                shape.width / 256,
+                                rows.gate_up,
+                                rows.down,
+                                shape.width / rows.gate_up + (shape.width % rows.gate_up != 0),
+                                shape.columns / rows.down + (shape.columns % rows.down != 0),
+                                input_q80,
+                                swiglu_limit};
+    // Input quantization, gate/up + SwiGLU (+ activation quantization by the last item of each
+    // 256-row block), down.
+    const std::array phases{
+        detail::TeamPhase{jobs.size() * tokens_t * round.input_blocks, ggml_input_item, &round},
+        detail::TeamPhase{round.gate_up_items * jobs.size(), ggml_gate_up_item, &round},
+        detail::TeamPhase{round.down_items * jobs.size(), ggml_down_item, &round}};
+    const auto most_items = std::max(phases[1].items, phases[2].items);
+    const detail::CanonicalFloatEnvironment environment;
+    detail::team_run(static_cast<unsigned>(std::min<std::size_t>(workers, most_items)), phases);
+}
+
+bool ggml_jobs_supported(std::span<const CanonicalExpertJob> jobs) noexcept {
+    if (!ggml_cpu_available()) { return false; }
+    return std::all_of(jobs.begin(), jobs.end(), [](const CanonicalExpertJob& job) {
+        return ggml_cpu_format(job.gate.qtype) && ggml_cpu_format(job.up.qtype) &&
+               ggml_cpu_format(job.down.qtype);
+    });
+}
+
+bool detect_ggml_cpu() noexcept {
+#if defined(_MSC_VER)
+    int registers[4];
+    __cpuid(registers, 0);
+    if (registers[0] < 7) { return false; }
+    __cpuidex(registers, 1, 0);
+    // FMA (12), OSXSAVE (27), AVX (28), F16C (29); OS saves XMM and YMM state.
+    const int required = (1 << 12) | (1 << 27) | (1 << 28) | (1 << 29);
+    if ((registers[2] & required) != required || (_xgetbv(0) & 6) != 6) { return false; }
+    __cpuidex(registers, 7, 0);
+    return (registers[1] & (1 << 5)) != 0; // AVX2
+#else
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
+           __builtin_cpu_supports("f16c");
+#endif
+}
+
 std::atomic<int>& default_kernel_state() {
     static std::atomic<int> state{-1};
     return state;
@@ -268,18 +473,51 @@ CanonicalCpuKernel canonical_cpu_default_kernel() {
     auto& state = default_kernel_state();
     auto value  = state.load(std::memory_order_acquire);
     if (value < 0) {
-        value        = detail::environment_flag("INFERNIX_DEEPSEEK_CPU_FUSED", false) ? 1 : 0;
+        value = detail::environment_flag("INFERNIX_DEEPSEEK_CPU_GGML", false)    ? 2
+                : detail::environment_flag("INFERNIX_DEEPSEEK_CPU_FUSED", false) ? 1
+                                                                                 : 0;
         int expected = -1;
         if (!state.compare_exchange_strong(expected, value, std::memory_order_acq_rel)) {
             value = expected;
         }
     }
-    return value ? CanonicalCpuKernel::fused : CanonicalCpuKernel::tile;
+    return value == 2 ? CanonicalCpuKernel::ggml
+           : value    ? CanonicalCpuKernel::fused
+                      : CanonicalCpuKernel::tile;
 }
 
 void set_canonical_cpu_default_kernel(CanonicalCpuKernel kernel) {
-    default_kernel_state().store(kernel == CanonicalCpuKernel::fused ? 1 : 0,
+    default_kernel_state().store(kernel == CanonicalCpuKernel::ggml    ? 2
+                                 : kernel == CanonicalCpuKernel::fused ? 1
+                                                                       : 0,
                                  std::memory_order_release);
+}
+
+bool ggml_cpu_available() noexcept {
+    static const bool available = detect_ggml_cpu();
+    return available;
+}
+
+GgmlCpuRows ggml_cpu_rows() {
+    auto packed = ggml_rows_state().load(std::memory_order_acquire);
+    if (!packed) {
+        const auto rows = ggml_rows_from_environment();
+        auto expected   = std::uint64_t{0};
+        packed          = (std::uint64_t{rows.gate_up} << 32) | rows.down;
+        if (!ggml_rows_state().compare_exchange_strong(expected, packed,
+                                                       std::memory_order_acq_rel)) {
+            packed = expected;
+        }
+    }
+    return {static_cast<std::size_t>(packed >> 32), static_cast<std::size_t>(packed & 0xFFFFFFFFU)};
+}
+
+void set_ggml_cpu_rows(GgmlCpuRows rows) {
+    if (rows.gate_up < 1 || rows.gate_up > 4096 || rows.down < 1 || rows.down > 4096) {
+        throw std::invalid_argument("ggml CPU rows per item must be 1..4096");
+    }
+    ggml_rows_state().store((std::uint64_t{rows.gate_up} << 32) | rows.down,
+                            std::memory_order_release);
 }
 
 bool canonical_cpu_default_batch_reuse() {
@@ -302,7 +540,8 @@ void set_canonical_cpu_default_batch_reuse(bool enabled) {
 void canonical_experts_avx2(std::span<const CanonicalExpertJob> jobs, std::size_t tokens_t,
                             float swiglu_limit, const CanonicalExpertOptions& options) {
     if (jobs.empty()) { return; }
-    if (options.kernel != CanonicalCpuKernel::tile && options.kernel != CanonicalCpuKernel::fused) {
+    if (options.kernel != CanonicalCpuKernel::tile && options.kernel != CanonicalCpuKernel::fused &&
+        options.kernel != CanonicalCpuKernel::ggml) {
         throw std::invalid_argument("canonical expert: unknown CPU kernel");
     }
     ExpertShape shape{};
@@ -335,6 +574,15 @@ void canonical_experts_avx2(std::span<const CanonicalExpertJob> jobs, std::size_
     }
     if (!canonical_projection_avx2_available()) {
         throw std::runtime_error("canonical expert requires AVX2 and OS YMM state support");
+    }
+    if (options.kernel == CanonicalCpuKernel::ggml) {
+        if (ggml_jobs_supported(jobs)) {
+            ggml_experts(jobs, shape, tokens_t, swiglu_limit, options.workers);
+            return;
+        }
+        // A format without an imported ggml kernel (IQ1_M): the canonical fused kernel.
+        fused_experts(jobs, shape, tokens_t, swiglu_limit, options.workers, options.batch_reuse);
+        return;
     }
     if (options.kernel == CanonicalCpuKernel::fused) {
         fused_experts(jobs, shape, tokens_t, swiglu_limit, options.workers, options.batch_reuse);

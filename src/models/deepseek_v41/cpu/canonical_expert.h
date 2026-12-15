@@ -12,7 +12,11 @@ namespace infernix::models::deepseek_v41::cpu {
 //         projection, serial scalar SwiGLU (the original path).
 //  fused: register-resident row kernel, gate and up of the same rows in one item, exact vector
 //         SwiGLU per item, one persistent-team round per call (gate/up phase, then down phase).
-enum class CanonicalCpuKernel : std::uint8_t { tile, fused };
+//  ggml:  NOT canonical (INFERNIX_DEEPSEEK_CPU_GGML=1, ggml_expert.h): activations quantized to
+//         Q8_K/Q8_0 and llama.cpp AVX2 integer dot kernels on the stored weights, same persistent
+//         team (input quantization, gate/up+SwiGLU, activation quantization, down). Close to but
+//         not bitwise equal to tile/fused/GPU. Experts with a format it lacks (IQ1_M) use fused.
+enum class CanonicalCpuKernel : std::uint8_t { tile, fused, ggml };
 
 struct CanonicalExpertOptions {
     unsigned workers          = 1;     // 1..canonical_projection_max_workers, caller included
@@ -29,7 +33,8 @@ struct CanonicalExpertJob {
     std::span<float> output_tn;
 };
 
-// Defaults used by canonical_expert_avx2: INFERNIX_DEEPSEEK_CPU_FUSED (0 = tile, 1 = fused) and
+// Defaults used by canonical_expert_avx2: INFERNIX_DEEPSEEK_CPU_GGML=1 (ggml, takes precedence),
+// else INFERNIX_DEEPSEEK_CPU_FUSED (0 = tile, 1 = fused), and
 // INFERNIX_DEEPSEEK_CPU_BATCH_REUSE (0 = off, 1 = on), both default 0 and read on first use.
 // The corresponding setters override the process defaults (runtime options, tests, benchmarks).
 [[nodiscard]] CanonicalCpuKernel canonical_cpu_default_kernel();

@@ -77,6 +77,7 @@ public:
             auto& sample = samples_[index];
             if (!sample.complete) { continue; }
             float milliseconds = 0;
+            CUDA_CHECK(cudaEventSynchronize(sample.end));  // the measured stream may still run
             CUDA_CHECK(cudaEventElapsedTime(&milliseconds, sample.begin, sample.end));
             sample.seconds = static_cast<double>(milliseconds) * 0.001;
         }
