@@ -21,6 +21,10 @@ using infernix::artifact::Json;
 
 namespace {
 
+// Stored Engram row format under test: GGML type and bytes of one 256-value row.
+int g_type          = 20; // IQ4_NL
+std::size_t g_row   = 144;
+
 void require(bool condition, const char* message) {
     if (!condition) { throw std::runtime_error(message); }
 }
@@ -51,8 +55,8 @@ struct Fixture {
         config.engram.layers                              = {0, 1};
         config.engram.layer_rows                          = {317, 53};
         constexpr std::uint64_t table_offset              = 31 * 4096 + 4064;
-        const auto second_offset = table_offset + 317 * EngramRows::row_bytes;
-        bytes.resize(second_offset + 53 * EngramRows::row_bytes);
+        const auto second_offset = table_offset + 317 * g_row;
+        bytes.resize(second_offset + 53 * g_row);
         for (std::size_t index = 0; index < bytes.size(); ++index) {
             bytes[index] = std::byte((index * 131 + index / 37 + seed) % 256);
         }
@@ -70,8 +74,8 @@ struct Fixture {
                         {"ggml_type", format},
                         {"shape", shape}};
         };
-        auto first      = matrix(table_offset, 317 * EngramRows::row_bytes, 20, {317, 256});
-        auto second     = matrix(second_offset, 53 * EngramRows::row_bytes, 20, {53, 256});
+        auto first      = matrix(table_offset, 317 * g_row, g_type, {317, 256});
+        auto second     = matrix(second_offset, 53 * g_row, g_type, {53, 256});
         first["layer"]  = 0;
         second["layer"] = 1;
         Json experts    = Json::array();
@@ -104,15 +108,15 @@ struct Fixture {
 void check(const EngramRows& service, const GgufStorage& storage, std::uint32_t layer,
            const std::vector<std::uint64_t>& rows, EngramRows::Workspace& workspace) {
     constexpr std::size_t guard = 17;
-    std::vector<std::byte> actual(rows.size() * EngramRows::row_bytes + guard * 2, std::byte{0xa5});
-    auto payload = std::span<std::byte>(actual).subspan(guard, rows.size() * EngramRows::row_bytes);
+    std::vector<std::byte> actual(rows.size() * g_row + guard * 2, std::byte{0xa5});
+    auto payload = std::span<std::byte>(actual).subspan(guard, rows.size() * g_row);
     const auto before = workspace.counters();
     service.read(layer, rows, payload, workspace);
     std::set<std::uint64_t> blocks;
     std::ifstream source(storage.file_path(storage.engram_row(layer, 0).file), std::ios::binary);
     for (std::size_t index = 0; index < rows.size(); ++index) {
         const auto extent = storage.engram_row(layer, rows[index]);
-        std::array<std::byte, EngramRows::row_bytes> expected{};
+        std::vector<std::byte> expected(g_row);
         source.seekg(static_cast<std::streamoff>(extent.offset));
         source.read(reinterpret_cast<char*>(expected.data()), expected.size());
         require(source.gcount() == static_cast<std::streamsize>(expected.size()),
@@ -133,7 +137,7 @@ void check(const EngramRows& service, const GgufStorage& storage, std::uint32_t 
     const auto hits    = after.cache_hits - before.cache_hits;
     const auto touched = after.blocks - before.blocks;
     require(after.rows - before.rows == rows.size() && hits + misses == rows.size() &&
-                after.bytes - before.bytes == misses * EngramRows::row_bytes &&
+                after.bytes - before.bytes == misses * g_row &&
                 touched <= blocks.size() && (misses != 0 || touched == 0),
             "Engram mapped/hot accounting differs from requested rows");
     if (misses == rows.size()) {
@@ -236,7 +240,7 @@ void synthetic() {
     check(service, storage, 0, {0, 28, 316, 0, 28}, workspace);
     concurrent.get();
     std::vector<std::uint64_t> invalid{0, 317};
-    std::vector<std::byte> out(invalid.size() * EngramRows::row_bytes, std::byte{0xab});
+    std::vector<std::byte> out(invalid.size() * g_row, std::byte{0xab});
     const auto unchanged = out;
     rejects([&] { service.read(0, invalid, out, workspace); });
     require(out == unchanged, "invalid late row partly changed output");
@@ -298,6 +302,7 @@ void actual(const std::filesystem::path& artifact) {
     const GgufStorage storage(resource, config);
     storage.validate_files();
     EngramRows service(storage, config.engram);
+    g_row = service.row_bytes();
     const auto packed = reader.read_object(text.resources.at("engram_token_map"));
     std::vector<std::int32_t> map(config.vocab_size);
     require(packed.size() == map.size() * 4, "actual token map size differs");
@@ -323,7 +328,7 @@ void actual(const std::filesystem::path& artifact) {
         check(service, storage, config.engram.layers[layer], rows, workspace);
     }
     std::cout << "Actual Engram layers 1/14: " << workspace.counters().rows
-              << " original IQ4_NL rows, " << workspace.counters().blocks
+              << " original rows of " << g_row << " bytes, " << workspace.counters().blocks
               << " distinct mapped 4KiB blocks per request, " << workspace.counters().bytes
               << " mapped row bytes (not physical SSD bytes), " << workspace.counters().cache_hits
               << " RAM hot hits: PASS\n";
@@ -333,7 +338,16 @@ void actual(const std::filesystem::path& artifact) {
 
 int main(int argc, char** argv) {
     try {
-        synthetic();
+        // IQ4_NL (1017 tables), Q5_K (1214 built-in table), Q6_K and Q8_0 (standalone tables).
+        for (const auto [type, row] : {std::pair{20, std::size_t{144}}, std::pair{13, std::size_t{176}},
+                                       std::pair{14, std::size_t{210}}, std::pair{8, std::size_t{272}}}) {
+            g_type = type;
+            g_row  = row;
+            std::cout << "Engram row format GGML " << type << " (" << row << " bytes/row)\n";
+            synthetic();
+        }
+        g_type = 20;
+        g_row  = 144;
         if (argc == 2) { actual(argv[1]); }
         return 0;
     } catch (const std::exception& error) {

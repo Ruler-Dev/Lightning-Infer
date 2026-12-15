@@ -28,9 +28,12 @@ EngramRows::Workspace::Workspace(std::size_t max_rows, std::size_t hot_cache_byt
 }
 
 EngramRows::EngramRows(const GgufStorage& storage, const EngramHash& config) {
-    if (config.head_dim != 256 || config.layers.size() != config.layer_rows.size()) {
-        throw std::invalid_argument("Engram rows: expected 256-value IQ4_NL rows");
+    format_    = storage.engram_format();
+    row_bytes_ = EngramRowFormat::row_bytes(format_);
+    if (config.head_dim != 256 || config.layers.size() != config.layer_rows.size() || !row_bytes_) {
+        throw std::invalid_argument("Engram rows: expected 256-value rows of a supported format");
     }
+    const auto row_bytes = row_bytes_;
     for (std::size_t index = 0; index < config.layers.size(); ++index) {
         const auto layer = config.layers[index];
         if (config.layer_rows[index] == 0 ||
@@ -40,7 +43,7 @@ EngramRows::EngramRows(const GgufStorage& storage, const EngramHash& config) {
         }
         const auto first = storage.engram_row(layer, 0);
         const auto last  = storage.engram_row(layer, config.layer_rows[index] - 1);
-        if (first.format != QType::GGUF_IQ4_NL || first.bytes != row_bytes ||
+        if (first.format != format_ || first.bytes != row_bytes ||
             last.format != first.format || last.file != first.file || last.bytes != row_bytes ||
             last.offset < first.offset || (last.offset - first.offset) % row_bytes != 0 ||
             (last.offset - first.offset) / row_bytes != config.layer_rows[index] - 1) {
@@ -68,8 +71,9 @@ EngramRows::EngramRows(const GgufStorage& storage, const EngramHash& config) {
 
 void EngramRows::read(std::uint32_t layer, std::span<const std::uint64_t> rows,
                       std::span<std::byte> output, Workspace& workspace) const {
-    const auto table = std::find_if(tables_.begin(), tables_.end(),
-                                    [&](const Table& value) { return value.layer == layer; });
+    const auto row_bytes = row_bytes_;
+    const auto table     = std::find_if(tables_.begin(), tables_.end(),
+                                        [&](const Table& value) { return value.layer == layer; });
     if (table == tables_.end() || rows.size() > workspace.max_rows_ ||
         rows.size() > std::numeric_limits<std::size_t>::max() / row_bytes ||
         output.size() != rows.size() * row_bytes) {

@@ -50,20 +50,39 @@ struct Reader::Impl {
         if (expected != file->bytes()) {
             throw ArtifactError(entry.string() + ": entry length differs from directory");
         }
-        file_bytes = checked_add(entry_payload_start, directory.payload_bytes, "file bytes");
+        std::uint64_t internal_payload = 0, continuations = 0;
+        for (std::size_t index = 0; index < directory.files.size(); ++index) {
+            if (directory.files[index].external) { continue; }
+            internal_payload = checked_add(internal_payload, directory.files[index].payload_bytes,
+                                           "internal payload");
+            continuations += index != 0;
+        }
+        file_bytes = checked_add(entry_payload_start, internal_payload, "file bytes");
         file_bytes = checked_add(
-            file_bytes,
-            checked_mul(directory.files.size() - 1, kPayloadAlignment, "continuation headers"),
+            file_bytes, checked_mul(continuations, kPayloadAlignment, "continuation headers"),
             "file bytes");
         files.resize(directory.files.size());
         files[0] = std::move(file);
         geometries.resize(directory.objects.size());
     }
 
+    std::filesystem::path external_path(const FileRecord& record) const {
+        const auto path = std::filesystem::u8path(*record.path);
+        return path.is_absolute() ? path : entry.parent_path() / path;
+    }
+
     InputFile& file(std::size_t index) const {
         if (index >= files.size()) { throw ArtifactError("invalid continuation index"); }
         if (!files[index]) {
             const auto& record = directory.files[index];
+            if (record.external) {
+                auto input = std::make_unique<InputFile>(external_path(record));
+                if (input->bytes() != record.external->file_bytes) {
+                    throw ArtifactError(*record.path + ": external file size differs from directory");
+                }
+                files[index] = std::move(input);
+                return *files[index];
+            }
             auto input         = std::make_unique<InputFile>(entry.parent_path() / *record.path);
             std::array<std::byte, kHeaderBytes> header{};
             input->read_exact(0, header);
@@ -106,7 +125,23 @@ ObjectHandle Reader::find(std::string_view id) const {
 const WeightGeometry& Reader::geometry(ObjectHandle handle) const {
     const auto& tensor = directory().tensor(handle);
     auto& result       = impl_->geometries[handle.index];
-    if (!result) { result = describe_tensor(tensor); }
+    if (!result) {
+        // Objects inside an external foreign file keep that file's own source alignment (GGUF:
+        // 32 bytes); the layout's alignment still governs every materialized destination.
+        // Readers copy through bounce buffers, so no consumer depends on source alignment.
+        const auto& files = directory().files;
+        const auto owner  = std::upper_bound(files.begin(), files.end(), tensor.offset,
+                                             [](std::uint64_t position, const FileRecord& file) {
+                                                return position < file.logical_begin;
+                                            });
+        if (owner != files.begin() && std::prev(owner)->external) {
+            auto relocated   = tensor;
+            relocated.offset = 0;
+            result           = describe_tensor(relocated);
+        } else {
+            result = describe_tensor(tensor);
+        }
+    }
     return *result;
 }
 
@@ -122,6 +157,8 @@ void Reader::validate_object(ObjectHandle handle) const {
 std::filesystem::path Reader::file_path(std::size_t file_index) const {
     (void)impl_->file(file_index); // opens and validates a part's header once
     if (file_index == 0) { return impl_->entry; }
+    const auto& record = impl_->directory.files[file_index];
+    if (record.external) { return impl_->external_path(record); }
     return impl_->entry.parent_path() / *impl_->directory.files[file_index].path;
 }
 
@@ -142,7 +179,9 @@ std::vector<ReadSegment> Reader::segments(std::uint64_t offset, std::uint64_t by
         const auto& file = data.files[index];
         const auto local = offset + copied - file.logical_begin;
         const auto count = std::min(bytes - copied, file.payload_bytes - local);
-        const auto start = index == 0 ? impl_->entry_payload_start : kPayloadAlignment;
+        const auto start = file.external ? file.external->offset
+                           : index == 0  ? impl_->entry_payload_start
+                                         : kPayloadAlignment;
         result.push_back({index, checked_add(start, local, "file offset"), copied, count});
         copied += count;
         ++index;

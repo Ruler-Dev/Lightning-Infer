@@ -109,6 +109,15 @@ ArtifactObject: TypeAlias = TensorObject | ResourceObject
 class FileRecord:
     path: str | None
     payload_bytes: int
+    # Unchanged foreign file (e.g. a GGUF shard): {"offset": int, "file_bytes": int}. Its
+    # bytes [offset, offset + payload_bytes) are this record's logical payload.
+    external: dict | None = None
+
+    def to_json(self) -> dict:
+        value = {"path": self.path, "payload_bytes": self.payload_bytes}
+        if self.external is not None:
+            value["external"] = dict(self.external)
+        return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,13 +140,13 @@ class Directory:
             "objects": [obj.to_json() for obj in self.objects],
             "bindings": self.bindings,
             "uses": list(self.uses),
-            "files": [asdict(file) for file in self.files],
+            "files": [file.to_json() for file in self.files],
             "metadata": self.metadata,
             "provenance": self.provenance,
         }
 
 
-def validate_encoding(obj: ArtifactObject) -> None:
+def validate_encoding(obj: ArtifactObject, *, external: bool = False) -> None:
     """Interpret an object only when a consumer requests its encoding."""
     if isinstance(obj, ResourceObject):
         if obj.encoding != RAW_BYTES_V1:
@@ -151,6 +160,8 @@ def validate_encoding(obj: ArtifactObject) -> None:
     except (TypeError, ValueError) as error:
         raise ArtifactError(f"{obj.id}: {error}") from error
     integer(size, f"{obj.id} encoded size", positive=True)
+    if external:
+        alignment = 1  # an unchanged foreign file keeps its own source alignment
     if obj.bytes != size or obj.offset % alignment:
         raise ArtifactError(
             f"{obj.id}: expected {size} encoded bytes and {alignment}-byte alignment, "
@@ -265,11 +276,22 @@ def _files(values: object, entry_name: str | None) -> tuple[FileRecord, ...]:
     seen = {entry_name} if entry_name is not None else set()
     total = 0
     for index, value in enumerate(values):
-        members(value, {"path", "payload_bytes"}, set(), f"files[{index}]")
+        members(value, {"path", "payload_bytes"}, {"external"}, f"files[{index}]")
         name = value["path"]
+        external = value.get("external")
         if index == 0:
-            if name is not None:
-                raise ArtifactError("files[0].path must be null")
+            if name is not None or external is not None:
+                raise ArtifactError("files[0] must be the entry: null path, not external")
+        elif external is not None:
+            if not isinstance(name, str) or not name:
+                raise ArtifactError(f"files[{index}]: external path must be a nonempty string")
+            members(external, {"offset", "file_bytes"}, set(), f"files[{index}].external")
+            offset = integer(external["offset"], f"files[{index}] external offset")
+            file_bytes = integer(external["file_bytes"], f"files[{index}] file bytes", positive=True)
+            size = integer(value["payload_bytes"], f"files[{index}] payload bytes", positive=True)
+            if offset + size > file_bytes:
+                raise ArtifactError(f"files[{index}]: external payload exceeds the file")
+            external = {"offset": offset, "file_bytes": file_bytes}
         else:
             name = identifier(name, f"files[{index}].path")
             if name in (".", "..") or "/" in name or "\\" in name or name in seen:
@@ -281,7 +303,7 @@ def _files(values: object, entry_name: str | None) -> tuple[FileRecord, ...]:
             value["payload_bytes"], f"files[{index}] payload bytes", positive=True
         )
         total = integer(total + size, "total payload bytes", positive=True)
-        result.append(FileRecord(name, size))
+        result.append(FileRecord(name, size, external))
     return tuple(result)
 
 

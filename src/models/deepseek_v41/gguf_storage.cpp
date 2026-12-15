@@ -132,8 +132,10 @@ GgufStorage::GgufStorage(const artifact::Json& resource, const TextConfig& confi
             throw std::invalid_argument("DeepSeek Engram layers differ from config");
         }
         auto matrix = bank(tables[index], {table_rows[index], table_width});
-        if (matrix.format != QType::GGUF_IQ4_NL) {
-            throw std::invalid_argument("DeepSeek Engram requires IQ4_NL rows");
+        if (!EngramRowFormat::supported(matrix.format) ||
+            (!tables_.empty() && tables_.front().matrix.format != matrix.format)) {
+            throw std::invalid_argument(
+                "DeepSeek Engram rows must share one of IQ4_NL, Q5_K, Q6_K or Q8_0");
         }
         tables_.push_back({static_cast<std::uint32_t>(layer), matrix});
     }

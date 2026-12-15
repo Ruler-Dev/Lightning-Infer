@@ -435,7 +435,7 @@ struct SegmentExecution {
           engram_workspace(c.engram.columns(),
                            static_cast<std::size_t>(options.engram_hot_bytes.value_or(0))),
           hashes(source.hasher().rows_per_token()),
-          engram_host(c.engram.columns() * EngramRows::row_bytes), read_ring(65 * 4096) {
+          engram_host(c.engram.columns() * engram_rows.row_bytes()), read_ring(65 * 4096) {
         options.profile = options.profile || options.profile_attention_ops;
         device.bind_to_current_thread();
         auto* words         = static_cast<std::int32_t*>(metadata.p);
@@ -920,7 +920,7 @@ struct SegmentExecution {
         device.synchronize();
         engram_device.copy_from_host(engram_host.data(), engram_host.size());
         const StoredMatrix stored{
-            0, 0, engram_host.size(), QType::GGUF_IQ4_NL, {c.engram.columns(), c.engram.head_dim}};
+            0, 0, engram_host.size(), engram_rows.format(), {c.engram.columns(), c.engram.head_dim}};
         const auto packed = record_weight(stored, engram_device.p);
         auto row_vectors  = alloc(DType::BF16, c.engram.columns() * c.engram.head_dim);
         auto keys_values  = alloc(DType::FP32, (c.hc_mult + 1) * c.hidden_size);
@@ -2639,7 +2639,7 @@ struct Program::Impl {
         }
         const auto host_usable = host_available > host_reserve ? host_available - host_reserve : 0;
         const auto expected_hot_bytes = std::uint64_t(context) * c.engram.columns() *
-                                        (EngramRows::row_bytes + 32) * engram_owners;
+                                        (EngramRows::max_row_bytes + 32) * engram_owners;
         const auto hot_total =
             options.engram_hot_bytes.value_or(std::min(host_usable / 64, expected_hot_bytes));
         if (hot_total > host_usable || options.host_runtime_bytes > host_usable - hot_total ||

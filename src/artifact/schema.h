@@ -84,10 +84,19 @@ struct Component {
     std::optional<Proposal> proposal;
 };
 
+// An external file is an unchanged foreign file (for example a GGUF shard) whose bytes
+// [offset, offset + payload_bytes) form this record's logical payload. It has no artifact
+// header; its total size is recorded and checked when it is opened. Its path may be absolute.
+struct ExternalFile {
+    std::uint64_t offset     = 0;
+    std::uint64_t file_bytes = 0;
+};
+
 struct FileRecord {
     std::optional<std::string> path;
     std::uint64_t payload_bytes = 0;
     std::uint64_t logical_begin = 0;
+    std::optional<ExternalFile> external;
 };
 
 struct Directory {

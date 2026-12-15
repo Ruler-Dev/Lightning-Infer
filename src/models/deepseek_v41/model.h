@@ -5,6 +5,9 @@
 #include "models/deepseek_v41/engram_hash.h"
 #include "models/deepseek_v41/gguf_storage.h"
 
+#include "core/arena.h"
+
+#include <deque>
 #include <map>
 #include <memory>
 #include <span>
@@ -47,6 +50,9 @@ private:
     artifact::MaterializedArtifact backing_;
     std::map<std::string, Weight, std::less<>> weights_;
     std::map<std::string, Tensor, std::less<>> tensors_;
+    // FP32 widenings of BF16-stored floating parameters, owned for the model's lifetime.
+    std::deque<DeviceBuffer> widened_buffers_;
+    std::deque<WeightParent> widened_parents_;
     std::unique_ptr<GgufStorage> storage_;
     std::unique_ptr<EngramHasher> hasher_;
     std::string tokenizer_;

@@ -16,6 +16,8 @@ using namespace infernix::test;
 
 namespace {
 
+constexpr std::size_t kIq4NlRowBytes = 144;
+
 double projection_ratio = 0, gate_ratio = 0;
 
 void require(bool condition, const char* message) {
@@ -36,14 +38,14 @@ void qualify(const std::vector<std::byte>& projection_bytes, const WeightGeometr
     const int hidden  = outputs / (streams + 1);
     const int columns = inputs / 256;
     require(ids.size() == static_cast<std::size_t>(columns) * tokens &&
-                codes.size() % EngramRows::row_bytes == 0,
+                codes.size() % kIq4NlRowBytes == 0,
             "invalid qualification fixture");
     auto device_projection = to_device(projection_bytes), device_gate = to_device(gate);
     auto device_codes = to_device(codes), device_ids = to_device(ids);
     const auto projection = weight_view(geometry, device_projection.p);
     const auto row_geometry =
         weight_geometry(QType::GGUF_IQ4_NL, QuantLayout::GgufBlocks,
-                        std::array<std::uint64_t, 2>{codes.size() / EngramRows::row_bytes, 256});
+                        std::array<std::uint64_t, 2>{codes.size() / kIq4NlRowBytes, 256});
     const auto rows = weight_view(row_geometry, device_codes.p);
     std::vector<float> initial(static_cast<std::size_t>(streams) * hidden * tokens);
     fill_uniform(initial, 933 + inputs + tokens, -2, 2);
@@ -74,8 +76,8 @@ void qualify(const std::vector<std::byte>& projection_bytes, const WeightGeometr
     for (std::size_t index = 0; index < ids.size(); ++index) {
         ops::gguf::decode_blocks(QType::GGUF_IQ4_NL,
                                  std::span<const std::byte>(codes).subspan(
-                                     static_cast<std::size_t>(ids[index]) * EngramRows::row_bytes,
-                                     EngramRows::row_bytes),
+                                     static_cast<std::size_t>(ids[index]) * kIq4NlRowBytes,
+                                     kIq4NlRowBytes),
                                  row);
         for (std::size_t feature = 0; feature < row.size(); ++feature) {
             const auto output_index = index * 256 + feature;
@@ -214,7 +216,7 @@ void synthetic(int streams, int hidden, int tokens, int columns) {
             projection[offset + value] = std::byte((offset * 7 + value * 13) % 256);
         }
     }
-    std::vector<std::byte> rows(static_cast<std::size_t>(columns) * tokens * EngramRows::row_bytes);
+    std::vector<std::byte> rows(static_cast<std::size_t>(columns) * tokens * kIq4NlRowBytes);
     for (std::size_t offset = 0; offset < rows.size(); offset += 18) {
         const std::uint16_t scale = 0x3000;
         std::memcpy(rows.data() + offset, &scale, 2);
@@ -277,7 +279,7 @@ void actual(const std::filesystem::path& artifact) {
                     hashed[(token * config.engram.layers.size() + layer) * columns + column];
             }
         }
-        std::vector<std::byte> codes(rows.size() * EngramRows::row_bytes);
+        std::vector<std::byte> codes(rows.size() * kIq4NlRowBytes);
         service.read(config.engram.layers[layer], rows, codes, workspace);
         std::vector<std::int32_t> ids(rows.size());
         std::iota(ids.begin(), ids.end(), 0);

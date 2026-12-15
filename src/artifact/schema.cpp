@@ -186,10 +186,27 @@ void parse_files(Directory& out, const Json& files, std::string_view entry_name)
     }
     std::set<std::string, std::less<>> names{std::string(entry_name)};
     for (const auto& value : files) {
-        require_members(value, {"path", "payload_bytes"}, {}, "file");
+        require_members(value, {"path", "payload_bytes"}, {"external"}, "file");
         FileRecord file;
         if (out.files.empty()) {
-            if (!value.at("path").is_null()) { throw ArtifactError("files[0].path must be null"); }
+            if (!value.at("path").is_null() || value.contains("external")) {
+                throw ArtifactError("files[0] must be the entry: null path, not external");
+            }
+        } else if (value.contains("external")) {
+            const auto& external = value.at("external");
+            require_members(external, {"offset", "file_bytes"}, {}, "external file");
+            if (!value.at("path").is_string() || value.at("path").get<std::string>().empty()) {
+                throw ArtifactError("external file path must be a nonempty string");
+            }
+            file.path = value.at("path").get<std::string>();
+            ExternalFile record;
+            record.offset     = require_u64(external.at("offset"), "external offset");
+            record.file_bytes = require_u64(external.at("file_bytes"), "external file bytes", true);
+            const auto payload = require_u64(value.at("payload_bytes"), "file payload bytes", true);
+            if (record.offset > record.file_bytes || payload > record.file_bytes - record.offset) {
+                throw ArtifactError(*file.path + ": external payload exceeds the file");
+            }
+            file.external = record;
         } else {
             file.path        = require_id(value.at("path"), "file path");
             const auto& path = *file.path;

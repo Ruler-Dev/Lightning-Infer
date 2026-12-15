@@ -1,5 +1,7 @@
 #include "models/deepseek_v41/model.h"
 
+#include "core/device_guard.h"
+
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -34,8 +36,23 @@ Model::Model(const std::filesystem::path& path, std::span<DeviceContext* const> 
     artifact::Binder binder(reader);
     binder.set_segment_count(static_cast<std::uint8_t>(devices.size()));
     std::vector<artifact::ParameterReference> parameters;
+    struct Widened {
+        std::string name;
+        artifact::Shape shape;
+        std::uint8_t segment;
+    };
+    std::vector<Widened> widened;
     auto bind = [&](const std::string& name, artifact::Shape shape, std::uint8_t segment,
                     bool floating = false, const std::string& input = "") {
+        // A floating parameter stored as BF16 (llama.cpp GGUF keeps the compressor and indexer
+        // in BF16) is widened exactly to FP32 below instead of being copied into the artifact.
+        const auto found = reader.directory().bindings.find(name);
+        if (floating && found != reader.directory().bindings.end() &&
+            !found->second.parts.empty() &&
+            reader.geometry(found->second.parts.front().object).format == QType::BF16) {
+            widened.push_back({name, std::move(shape), segment});
+            return;
+        }
         parameters.push_back(binder.parameter(name, std::move(shape), artifact::Residency::Device,
                                               floating ? std::optional(QType::FP32) : std::nullopt,
                                               segment));
@@ -121,6 +138,14 @@ Model::Model(const std::filesystem::path& path, std::span<DeviceContext* const> 
     std::memcpy(token_map.data(), map_bytes.data(), map_bytes.size());
     hasher_    = std::make_unique<EngramHasher>(c.engram, std::move(token_map));
     tokenizer_ = resource("tokenizer.json");
+    std::vector<artifact::HostValues> widened_values;
+    for (const auto& item : widened) {
+        auto values = binder.values(reader.directory().bindings.at(item.name), QType::BF16);
+        if (values.elements != weight_element_count(item.shape)) {
+            throw artifact::ArtifactError(item.name + ": BF16 element count differs");
+        }
+        widened_values.push_back(std::move(values));
+    }
     backing_   = artifact::materialize(reader, std::move(binder).finish(), devices);
     for (const auto& parameter : parameters) {
         WeightView view{parameter.shape, {}};
@@ -134,6 +159,27 @@ Model::Model(const std::filesystem::path& path, std::span<DeviceContext* const> 
                 weight_tensor(view, {static_cast<std::int32_t>(parameter.binding.elements)}));
         }
         if (parameter.shape.size() == 2) { weights_.emplace(parameter.name, native_weight(view)); }
+    }
+    for (std::size_t index = 0; index < widened.size(); ++index) {
+        const auto& item  = widened[index];
+        const auto& words = widened_values[index];
+        std::vector<float> values(static_cast<std::size_t>(words.elements));
+        for (std::size_t element = 0; element < values.size(); ++element) {
+            std::uint16_t word;
+            std::memcpy(&word, words.data.data() + element * 2, 2);
+            const std::uint32_t bits = std::uint32_t(word) << 16; // exact BF16 -> FP32
+            std::memcpy(&values[element], &bits, 4);
+        }
+        const DeviceGuard guard(devices[item.segment]->device);
+        auto& buffer = widened_buffers_.emplace_back(values.size() * sizeof(float));
+        buffer.copy_from_host(values.data(), values.size() * sizeof(float));
+        auto& parent = widened_parents_.emplace_back();
+        parent.geometry = weight_geometry(QType::FP32, QuantLayout::Contiguous, item.shape);
+        parent.data     = static_cast<const std::byte*>(buffer.p);
+        WeightView view{item.shape, {{&parent, 0, words.elements}}};
+        tensors_.emplace(item.name,
+                         weight_tensor(view, {static_cast<std::int32_t>(words.elements)}));
+        if (item.shape.size() == 2) { weights_.emplace(item.name, native_weight(view)); }
     }
 }
 

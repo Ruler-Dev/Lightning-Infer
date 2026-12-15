@@ -1,7 +1,10 @@
 #include "models/deepseek_v41/frontend/chat_template.h"
 
+#include <algorithm>
 #include <array>
 #include <stdexcept>
+#include <string>
+#include <vector>
 #include <utility>
 
 namespace infernix::models::deepseek_v41::frontend {
@@ -147,17 +150,94 @@ Json make_chat_context(std::span<const ChatMessage> messages,
     return context;
 }
 
+namespace {
+
+// encoding.py (DeepSeek-V4.1-Flash-1214) _GROUNDING_TOKENS: control tokens inside assistant
+// content, reasoning and tool-call arguments; every other input string stays ordinary text.
+constexpr std::array<std::string_view, 8> kGroundingMarkers{
+    "<｜/polygon｜>", "<｜polygon｜>", "<｜/point｜>", "<｜point｜>",
+    "<｜/box｜>",     "<｜box｜>",     "<｜/ref｜>",   "<｜ref｜>"};
+constexpr std::uint32_t kAssistantTag = 1;
+
+std::string pointer_component(std::string value) {
+    for (std::size_t at = 0; (at = value.find('~', at)) != std::string::npos; at += 2) {
+        value.replace(at, 1, "~0");
+    }
+    for (std::size_t at = 0; (at = value.find('/', at)) != std::string::npos; at += 2) {
+        value.replace(at, 1, "~1");
+    }
+    return value;
+}
+
+// Removes grounding markers rendered from assistant-authored regions from the literal spans,
+// so the tokenizer maps them to their control ids exactly as encoding.py tokenize_prompt.
+void release_grounding_markers(text::TemplateOutput& output) {
+    std::vector<text::ByteSpan> markers;
+    for (const auto& region : output.regions) {
+        if (region.tag != kAssistantTag) { continue; }
+        for (auto at = region.begin; at < region.end;) {
+            bool matched = false;
+            for (const auto marker : kGroundingMarkers) {
+                if (marker.size() <= region.end - at &&
+                    std::string_view(output.text).substr(at, marker.size()) == marker) {
+                    markers.push_back({at, at + marker.size()});
+                    at += marker.size();
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) { ++at; }
+        }
+    }
+    if (markers.empty()) { return; }
+    std::sort(markers.begin(), markers.end(),
+              [](text::ByteSpan a, text::ByteSpan b) { return a.begin < b.begin; });
+    std::vector<text::ByteSpan> spans;
+    std::size_t next = 0;
+    for (auto span : output.literal_spans) {
+        while (next < markers.size() && markers[next].end <= span.begin) { ++next; }
+        auto cursor = span.begin;
+        for (auto index = next; index < markers.size() && markers[index].begin < span.end;
+             ++index) {
+            if (markers[index].begin > cursor) { spans.push_back({cursor, markers[index].begin}); }
+            cursor = std::max(cursor, markers[index].end);
+        }
+        if (cursor < span.end) { spans.push_back({cursor, span.end}); }
+    }
+    output.literal_spans = std::move(spans);
+}
+
+} // namespace
+
 RenderedChat render_chat(const text::JinjaTemplate& chat_template,
                          std::span<const ChatMessage> messages,
                          std::string_view tokenizer_config_json, const ChatRenderOptions& options) {
     const Json context = make_chat_context(messages, tokenizer_config_json, options);
     const std::array<std::string, 2> controls{"bos_token", "eos_token"};
+    std::vector<text::TemplateInputRegion> regions;
+    const auto& encoded = context.at("messages");
+    for (std::size_t index = 0; index < encoded.size(); ++index) {
+        if (encoded[index].at("role") != "assistant") { continue; }
+        const auto base = "/messages/" + std::to_string(index) + "/";
+        regions.push_back({base + "content", kAssistantTag});
+        regions.push_back({base + "reasoning_content", kAssistantTag});
+        const auto& calls = encoded[index].at("tool_calls");
+        for (std::size_t call = 0; call < calls.size(); ++call) {
+            for (const auto& item : calls[call].at("function").at("arguments").items()) {
+                regions.push_back({base + "tool_calls/" + std::to_string(call) +
+                                       "/function/arguments/" + pointer_component(item.key()),
+                                   kAssistantTag});
+            }
+        }
+    }
     text::TemplateRenderOptions render_options;
     render_options.timestamp               = 0;
     render_options.control_variables       = controls;
     render_options.enable_dict_constructor = true;
+    render_options.regions                 = regions;
     RenderedChat rendered;
     rendered.output = chat_template.render(context, render_options);
+    release_grounding_markers(rendered.output);
     if (options.add_generation_prompt && !messages.empty()) {
         const auto role = messages.back().role;
         const bool opens =

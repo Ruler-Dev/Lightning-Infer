@@ -14,7 +14,8 @@ namespace infernix::models::deepseek_v41 {
 
 class EngramRows {
 public:
-    static constexpr std::size_t row_bytes               = 144;
+    // Largest supported stored row (Q8_0); IQ4_NL 144, Q5_K 176, Q6_K 210 bytes.
+    static constexpr std::size_t max_row_bytes           = EngramRowFormat::max_row_bytes;
     static constexpr std::size_t default_hot_cache_bytes = 64 * 1024 * 1024;
 
     class Workspace {
@@ -43,7 +44,7 @@ public:
             std::uint32_t layer = 0;
             std::uint8_t age    = 0;
             bool valid          = false;
-            std::array<std::byte, row_bytes> bytes{};
+            std::array<std::byte, max_row_bytes> bytes{};
         };
 
         std::size_t max_rows_;
@@ -55,6 +56,10 @@ public:
     };
 
     EngramRows(const GgufStorage& storage, const EngramHash& config);
+
+    // Bytes of one stored row and its original block format, the same for every table.
+    [[nodiscard]] std::size_t row_bytes() const noexcept { return row_bytes_; }
+    [[nodiscard]] QType format() const noexcept { return format_; }
 
     void read(std::uint32_t layer, std::span<const std::uint64_t> rows, std::span<std::byte> output,
               Workspace& workspace) const;
@@ -72,6 +77,8 @@ private:
         std::uint64_t offset, rows;
     };
 
+    std::size_t row_bytes_ = 0;
+    QType format_          = QType::GGUF_IQ4_NL;
     std::vector<Source> sources_;
     std::vector<Table> tables_;
     std::shared_ptr<const std::byte> owner_ = std::make_shared<const std::byte>();

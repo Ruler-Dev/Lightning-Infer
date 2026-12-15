@@ -692,6 +692,21 @@ struct spread_expression : public expression {
     }
 };
 
+// Infernix: **mapping in a call's argument list; each entry becomes a keyword argument.
+struct keyword_spread_expression : public expression {
+    statement_ptr argument;
+
+    explicit keyword_spread_expression(statement_ptr&& argument) : argument(std::move(argument)) {
+        chk_type<expression>(this->argument);
+    }
+
+    std::string type() const override { return "KeywordSpreadExpression"; }
+
+    void visit(context& ctx) override {
+        ctx.visitor(false, this, {{"argument", {argument.get()}}});
+    }
+};
+
 struct call_statement : public statement {
     statement_ptr call;
     statements caller_args;

@@ -1,5 +1,7 @@
 #include "models/deepseek_v41/engram.h"
 
+#include "models/deepseek_v41/gguf_storage.h"
+
 #include "infernix/ops/embedding.h"
 #include "infernix/ops/normalized_key_gate.h"
 #include "infernix/ops/projection_fp32.h"
@@ -36,7 +38,8 @@ void EngramBlock::execute(const Weight& packed_rows, const Tensor& row_ids, Tens
     const int tokens = residual.ne[1];
     const auto count = std::int64_t(tokens) * rows_per_token();
     if (tokens <= 0 || count > std::numeric_limits<std::int32_t>::max() ||
-        packed_rows.qtype != QType::GGUF_IQ4_NL || packed_rows.k != 256 || packed_rows.n <= 0 ||
+        !EngramRowFormat::supported(packed_rows.qtype) || packed_rows.k != 256 ||
+        packed_rows.n <= 0 ||
         packed_rows.layout != QuantLayout::GgufBlocks) {
         throw std::invalid_argument("DeepSeek Engram: invalid packed row table or token extent");
     }
