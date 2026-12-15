@@ -2344,3 +2344,41 @@ prefill on an 8192-token prompt, and their prefill rates are not comparable.
 
 
 
+
+## DeepSeek-V4.1-Flash-1214 UD-Q2_K_XL port (branch deepseek-1214), 2026-12-15
+
+### Reference locations (notes only, nothing imported yet)
+
+- Project Maya `C:/AI/refs/project-maya` at 58ad9406 (MIT): DeepSeek engine `src/ds4/`,
+  server `serve/server.py`, metadata pack writer `tools/ds4/pack_gguf.py`. Known mixed-format
+  `mv_any` bug site `src/ds4/ds4_gguf.cu:2031`. Working fork `C:/AI/infernix/maya-fork`,
+  branch `infernix-ds41` (local only).
+- Strata `C:/AI/refs/Strata-latest` at a88dd186 (MIT). It no longer ships a DeepSeek engine
+  (`docs/DEEPSEEK41.md`). `.strata` pack reader: `engine/src/artifact/strata_reader.cpp`,
+  `engine/include/strata/artifact/strata_reader.hpp`, `strata_layout.hpp` (format v1.0,
+  magic `STRATA\x00\x01`); writer `tools/squant/strata_format.py`. Hy4 pack loaders
+  `engine/src/hy4flash/run/hy4_manifest.h`, `hy4_main.hip.cpp`, `hy4_strata_verify.cpp`;
+  GGUF Hy4 `engine/src/hy4flash_gguf/`; PLE reader `engine/src/ngram/ple_reader.cpp`.
+  These are the starting points for the later `.strata` support phase.
+- Unsloth llama.cpp `C:/AI/refs/llama.cpp-unsloth` at f2b957af: GPU SLRU expert cache
+  `src/llama-moe-cache.cpp`, DSpark drafter `--spec-type draft-dspark`.
+
+### Chat template
+
+The vendored jinja now supports `**mapping` call arguments and Python chained comparisons
+(`1 <= x <= 100`), both used by the official 1214 `chat_template.jinja`. The official
+template renders the 10 goldens from the official `encoding.py` byte for byte
+(`tests/fixtures/deepseek_v41/chat-1214-goldens.json`). `encoding.py` renders tools only on a
+system message, so the tool goldens carry one.
+
+### Baselines on this PC (same GGUF, warm, short prompts unless stated)
+
+| Engine | Setup | Decode tok/s |
+|---|---|---:|
+| Unsloth llama.cpp f2b957af | experts L37-38 on CUDA1, rest CPU via mmap, ctx 32K | 3.18 |
+| same + DSpark 1214 BF16 drafter (n-max 3, 76% accepted, ~3.3 tokens/round) | | 4.04 |
+| Maya 58ad9406 | 27 GB VRAM / 96 GB RAM experts, conv-code turns 10-14 | 5.85 |
+
+Raw SSD (unbuffered, IOCP, random offsets in the shards): 13 MB reads 1.69 GB/s at QD1,
+2.26 GB/s at QD4; 4.5 MB reads 1.30 GB/s at QD1, 2.12 GB/s at QD4. The drive is not the
+6-8 tok/s cap; serial and page-fault access patterns are.
