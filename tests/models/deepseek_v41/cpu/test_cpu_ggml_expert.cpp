@@ -4,7 +4,7 @@
 // similarity and relative L2 error (default suite, synthetic weights with realistic scales, the
 // model's shapes gate/up 5120 -> 2304 and down 2304 -> 5120, all six formats). Bitwise checks:
 // the vectorized Q8_K quantizer equals ggml's quantize_row_q8_K_ref, results do not depend on the
-// worker count or on batching, IQ1_M experts fall back to the fused kernel.
+// worker count or on batching. Formats: IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, MXFP4.
 //   --real <shards...>  original expert bytes from the GGUF shards (one expert per format triple)
 //   --bench [--workers 10,11] [--pool-mb 1100] [--classes name,...] [--kernels fused,ggml]
 //           cold-weight ms/expert and GB/s for real-shaped experts (pool larger than the L3)
@@ -122,8 +122,9 @@ const char* format_name(QType format) {
     }
 }
 
-constexpr std::array ggml_formats{QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS, QType::GGUF_IQ2_S,
-                                  QType::GGUF_IQ3_XXS, QType::GGUF_IQ3_S, QType::GGUF_MXFP4};
+constexpr std::array ggml_formats{QType::GGUF_IQ1_M,   QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS,
+                                  QType::GGUF_IQ2_S,   QType::GGUF_IQ3_XXS, QType::GGUF_IQ3_S,
+                                  QType::GGUF_MXFP4};
 
 std::vector<float> run_expert(const PackedMatrix& gate, const PackedMatrix& up,
                               const PackedMatrix& down, std::span<const std::uint16_t> input,
@@ -260,6 +261,12 @@ const std::vector<ExpertClass>& expert_classes() {
         {"xs_xs_mxfp4", {QType::GGUF_IQ2_XS, QType::GGUF_IQ2_XS, QType::GGUF_MXFP4}},
         {"s_s_iq3s", {QType::GGUF_IQ2_S, QType::GGUF_IQ2_S, QType::GGUF_IQ3_S}},
         {"iq3xxs_iq3xxs_mxfp4", {QType::GGUF_IQ3_XXS, QType::GGUF_IQ3_XXS, QType::GGUF_MXFP4}},
+        // AtomicChat GSQ-RCO IQ2_XXS triples (IQ1_M down / IQ1_M gate-up).
+        {"iq1m", {QType::GGUF_IQ1_M, QType::GGUF_IQ1_M, QType::GGUF_IQ1_M}},
+        {"xxs_xxs_iq1m", {QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XXS, QType::GGUF_IQ1_M}},
+        {"xs_xs_iq1m", {QType::GGUF_IQ2_XS, QType::GGUF_IQ2_XS, QType::GGUF_IQ1_M}},
+        {"iq1m_iq1m_xxs", {QType::GGUF_IQ1_M, QType::GGUF_IQ1_M, QType::GGUF_IQ2_XXS}},
+        {"xxs_xxs_xs", {QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS}},
     };
     return classes;
 }
@@ -330,13 +337,16 @@ void batch_and_default_cases() {
         canonical_experts_avx2(jobs, tokens, 10.0F, {7, false, CanonicalCpuKernel::ggml});
         for (std::size_t job = 0; job < 3; ++job) { exact(outputs[job], single[job]); }
     }
-    // IQ1_M has no imported kernel: the whole call runs the canonical fused kernel.
+    // IQ1_M runs the ggml kernel too (no fallback): close to fused, not bitwise.
     const auto gate  = realistic_matrix(QType::GGUF_IQ1_M, 256, 512, 5);
     const auto up    = realistic_matrix(QType::GGUF_IQ2_XXS, 256, 512, 6);
-    const auto down  = realistic_matrix(QType::GGUF_IQ2_XS, 512, 256, 7);
+    const auto down  = realistic_matrix(QType::GGUF_IQ1_M, 512, 256, 7);
     const auto input = realistic_input(512, 2, 3);
-    exact(run_expert(gate, up, down, input, 2, CanonicalCpuKernel::ggml, 4),
-          run_expert(gate, up, down, input, 2, CanonicalCpuKernel::fused, 4));
+    const auto iq1m_ggml  = run_expert(gate, up, down, input, 2, CanonicalCpuKernel::ggml, 4);
+    const auto iq1m_fused = run_expert(gate, up, down, input, 2, CanonicalCpuKernel::fused, 4);
+    require(std::memcmp(iq1m_ggml.data(), iq1m_fused.data(), iq1m_ggml.size() * sizeof(float)) != 0,
+            "IQ1_M expert did not take the ggml kernel");
+    require(compare(iq1m_ggml, iq1m_fused).cosine > expert_cosine_threshold, "IQ1_M small expert");
     // Default-kernel switch (process-wide, used by program.cpp through canonical_expert_avx2).
     const auto saved   = canonical_cpu_default_kernel();
     const auto g2      = realistic_matrix(QType::GGUF_IQ2_S, 256, 512, 8);
@@ -350,7 +360,7 @@ void batch_and_default_cases() {
     canonical_expert_avx2(g2.view(), g2.view(), d2.view(), input, output, 2, 10.0F, 4);
     exact(output, run_expert(g2, g2, d2, input, 2, CanonicalCpuKernel::fused, 2));
     set_canonical_cpu_default_kernel(saved);
-    std::cout << "batches, IQ1_M fallback and default-kernel switch exact\n";
+    std::cout << "batches, IQ1_M small expert and default-kernel switch checked\n";
 }
 
 // ---- Original expert bytes from the GGUF shards. ----
@@ -617,7 +627,8 @@ void benchmark(int argc, char** argv) {
     std::size_t pool_mb     = 1100;
     std::size_t iterations  = 0;
     std::size_t tokens      = 1;
-    std::string classes_arg = "xxs_xxs_iq3xxs,xs_xs_mxfp4,s_s_iq3s,iq3xxs_iq3xxs_mxfp4";
+    std::string classes_arg = "xxs_xxs_iq3xxs,xs_xs_mxfp4,s_s_iq3s,iq3xxs_iq3xxs_mxfp4,iq1m,"
+                              "xxs_xxs_iq1m,xs_xs_iq1m,iq1m_iq1m_xxs";
     std::string kernels_arg = "fused,ggml";
     for (int index = 2; index + 1 < argc; index += 2) {
         const std::string_view key(argv[index]);

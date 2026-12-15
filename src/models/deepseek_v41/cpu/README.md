@@ -217,7 +217,8 @@ extra phase), down rows. Rows per item: `INFERNIX_DEEPSEEK_CPU_GGML_GATE_UP_ROWS
 Results are deterministic and independent of workers/rows/batching, but not bitwise equal to the
 canonical path or the GPU (Q8 activation rounding): cosine vs fused >= 0.9995 on original expert
 bytes of all 7 format triples (`--real`), relative L2 error ~3%; per projection cosine >= 0.9998.
-Experts with an IQ1_M tensor use the fused kernel. Needs AVX2, FMA, F16C (`ggml_cpu_available`).
+IQ1_M is covered too (llama.cpp `vec_dot_iq1_m_q8_K`, BMI2 `pdep` branch). Needs AVX2, FMA, F16C,
+BMI2 (`ggml_cpu_available`); otherwise the call falls back to the fused kernel.
 
 Cold-weight ms/expert (pool 1.1 GB, T = 1, back-to-back calls, median of 400; GB/s from the mean):
 
@@ -232,3 +233,10 @@ Switches: `INFERNIX_DEEPSEEK_CPU_GGML=1` (takes precedence over `INFERNIX_DEEPSE
 runtime-switchable through `update_runtime_options`; sets the CPU cost-model prior
 `ggml_cpu_bytes_per_second_prior`), or `CanonicalCpuKernel::ggml` /
 `set_canonical_cpu_default_kernel`.
+
+GSQ-RCO IQ2_XXS triples (2026-12-15 17:57, machine ~20% busy, so slower than the table above;
+median ms/expert, 10 / 11 workers): IQ1_M x3 (7.7 MB) fused 0.401 / 0.402, ggml 0.363 / 0.334;
+IQ2_XXS/IQ2_XXS/IQ1_M (8.7 MB) fused 0.404 / 0.414, ggml 0.402 / 0.340; IQ2_XS/IQ2_XS/IQ1_M
+(9.4 MB) fused 0.478 / 0.470, ggml 0.421 / 0.384; IQ1_M/IQ1_M/IQ2_XXS (8.2 MB) fused 0.468 / 0.436,
+ggml 0.389 / 0.347. The upstream IQ1_M kernel is compute-bound: one core 2.9 GB/s hot (fused 2.5),
+so IQ1_M gains only ~10-20%. Original GSQ-RCO expert bytes, all 8 triples: cosine >= 0.99937.

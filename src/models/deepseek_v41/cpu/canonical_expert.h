@@ -15,7 +15,7 @@ namespace infernix::models::deepseek_v41::cpu {
 //  ggml:  NOT canonical (INFERNIX_DEEPSEEK_CPU_GGML=1, ggml_expert.h): activations quantized to
 //         Q8_K/Q8_0 and llama.cpp AVX2 integer dot kernels on the stored weights, same persistent
 //         team (input quantization, gate/up+SwiGLU, activation quantization, down). Close to but
-//         not bitwise equal to tile/fused/GPU. Experts with a format it lacks (IQ1_M) use fused.
+//         not bitwise equal to tile/fused/GPU. Without AVX2/FMA/F16C/BMI2 it falls back to fused.
 enum class CanonicalCpuKernel : std::uint8_t { tile, fused, ggml };
 
 struct CanonicalExpertOptions {

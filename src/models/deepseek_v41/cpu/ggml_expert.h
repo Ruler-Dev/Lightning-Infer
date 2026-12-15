@@ -2,7 +2,7 @@
 
 // llama.cpp/ggml-style CPU expert kernels (INFERNIX_DEEPSEEK_CPU_GGML=1, CanonicalCpuKernel::ggml).
 // Weights are read exactly as stored (original GGUF blocks, no repacking); activations are
-// quantized once per projection input to Q8_K (IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S) or Q8_0
+// quantized once per projection input to Q8_K (IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S) or Q8_0
 // (MXFP4) and every row is an integer dot product (AVX2 vec_dot kernels imported from llama.cpp,
 // third_party/ggml-cpu-kernels). Gate/up are rounded to BF16 and finished with the canonical
 // SwiGLU (fused_swiglu_avx2), so only the Q8 activation rounding and the integer/FP32 reduction
@@ -19,9 +19,10 @@
 
 namespace infernix::models::deepseek_v41::cpu {
 
-// Formats of the ggml path (IQ1_M is not imported; such experts use the fused kernel).
+// Formats of the ggml path (every canonical CPU format).
 [[nodiscard]] constexpr bool ggml_cpu_format(QType format) noexcept {
     switch (format) {
+    case QType::GGUF_IQ1_M:
     case QType::GGUF_IQ2_XXS:
     case QType::GGUF_IQ2_XS:
     case QType::GGUF_IQ2_S:

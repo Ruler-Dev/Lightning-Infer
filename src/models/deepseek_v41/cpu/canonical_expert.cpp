@@ -449,11 +449,12 @@ bool detect_ggml_cpu() noexcept {
     const int required = (1 << 12) | (1 << 27) | (1 << 28) | (1 << 29);
     if ((registers[2] & required) != required || (_xgetbv(0) & 6) != 6) { return false; }
     __cpuidex(registers, 7, 0);
-    return (registers[1] & (1 << 5)) != 0; // AVX2
+    const int extended = (1 << 5) | (1 << 8); // AVX2, BMI2 (pdep in the IQ1_M kernel)
+    return (registers[1] & extended) == extended;
 #else
     __builtin_cpu_init();
     return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
-           __builtin_cpu_supports("f16c");
+           __builtin_cpu_supports("f16c") && __builtin_cpu_supports("bmi2");
 #endif
 }
 
@@ -580,7 +581,7 @@ void canonical_experts_avx2(std::span<const CanonicalExpertJob> jobs, std::size_
             ggml_experts(jobs, shape, tokens_t, swiglu_limit, options.workers);
             return;
         }
-        // A format without an imported ggml kernel (IQ1_M): the canonical fused kernel.
+        // Unavailable ISA or a format without a ggml kernel: the canonical fused kernel.
         fused_experts(jobs, shape, tokens_t, swiglu_limit, options.workers, options.batch_reuse);
         return;
     }

@@ -11,7 +11,7 @@ set_property(TARGET infernix_ggml_cpu_kernels PROPERTY INTERPROCEDURAL_OPTIMIZAT
 if(MSVC)
   target_compile_options(infernix_ggml_cpu_kernels PRIVATE /arch:AVX2 /GL- /wd4244 /wd4267)
 else()
-  target_compile_options(infernix_ggml_cpu_kernels PRIVATE -mavx2 -mfma -mf16c -mno-avx512f)
+  target_compile_options(infernix_ggml_cpu_kernels PRIVATE -mavx2 -mfma -mf16c -mbmi2 -mno-avx512f)
 endif()
 
 add_library(infernix_deepseek_canonical_cpu STATIC

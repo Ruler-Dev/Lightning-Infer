@@ -27,18 +27,22 @@ Assembled from verbatim excerpts (function bodies unchanged; each excerpt is del
 | ggml/src/ggml-cpu/arch/x86/quants.c | 3139-3322 | `ggml_vec_dot_iq2_s_q8_K` |
 | ggml/src/ggml-cpu/arch/x86/quants.c | 3324-3446 | `ggml_vec_dot_iq3_xxs_q8_K` |
 | ggml/src/ggml-cpu/arch/x86/quants.c | 3448-3656 | `ggml_vec_dot_iq3_s_q8_K` |
+| ggml/src/ggml-cpu/arch/x86/quants.c | 3777-3982 | `ggml_vec_dot_iq1_m_q8_K` (uses `iq1s_grid`, `IQ1M_DELTA`) |
 
 What changed:
 - The upstream include block (ggml-quants.h, ggml-impl.h, simd-mappings.h, quants.h,
   ggml-cpu-impl.h) is replaced by a small shim: `GGML_RESTRICT`, `UNUSED`, `MIN`,
   `GGML_CPU_FP16_TO_FP32` / `GGML_CPU_FP32_TO_FP16` through F16C instructions,
-  `GGML_CPU_E8M0_TO_FP32_HALF` through the imported `ggml_e8m0_to_fp32_half`.
+  `GGML_CPU_E8M0_TO_FP32_HALF` through the imported `ggml_e8m0_to_fp32_half`, and on MSVC
+  `__BMI2__` (MSVC /arch:AVX2 does not define it) so the IQ1_M kernel takes its upstream `pdep`
+  branch; the Infernix caller checks BMI2 at run time (`ggml_cpu_available`).
 - Exported functions are renamed by `#define` to an `infernix_ggml_` prefix (no clash with a
   linked ggml).
 - An Infernix wrapper `infernix_ggml_quantize_row_q8_K(const float*, void*, int64_t)` is
   appended (calls `quantize_row_q8_K_ref`).
-- Only the functions above are kept. The file must be compiled with AVX2 (it `#error`s
-  otherwise); the inactive `__AVX__`/scalar `#elif` branches are left as upstream.
+- Only the functions above are kept. The file must be compiled with AVX2 (GCC/Clang:
+  `-mavx2 -mfma -mf16c -mbmi2`; it `#error`s without AVX2
+  ); the inactive `__AVX__`/scalar `#elif` branches are left as upstream.
 - Generated reproducibly from the upstream file by line ranges (the table above).
 
 ### src/ggml_x86_iq_kernels.h (new, Infernix)
@@ -51,8 +55,8 @@ Block layouts and grid tables (`block_q8_K`, `block_iq2_xxs`, `iq2xxs_grid`, `kv
 ...) come from the existing `third_party/ggml-quants/src/ggml-common.h`. It is byte-identical
 (after newline normalization) to ggml/src/ggml-common.h at f2b957af, so no second copy is kept.
 
-## Not imported
+## Formats
 
-IQ1_M (`ggml_vec_dot_iq1_m_q8_K`) is not used by the DeepSeek-V4.1-Flash-1214 UD-Q2_K_XL
-experts; experts with an IQ1_M tensor fall back to the canonical fused kernel. Weights are always
-read as stored (no repacking or requantization).
+IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S (Q8_K activations) and MXFP4 (Q8_0), i.e. every
+format of the canonical CPU path. Weights are always read as stored (no repacking or
+requantization).

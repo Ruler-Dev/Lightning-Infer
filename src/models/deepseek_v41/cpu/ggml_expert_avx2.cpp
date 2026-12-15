@@ -34,6 +34,7 @@ DotFunction dot_function(QType format) noexcept {
     case QType::GGUF_IQ2_S: return infernix_ggml_vec_dot_iq2_s_q8_K;
     case QType::GGUF_IQ3_XXS: return infernix_ggml_vec_dot_iq3_xxs_q8_K;
     case QType::GGUF_IQ3_S: return infernix_ggml_vec_dot_iq3_s_q8_K;
+    case QType::GGUF_IQ1_M: return infernix_ggml_vec_dot_iq1_m_q8_K;
     case QType::GGUF_MXFP4: return infernix_ggml_vec_dot_mxfp4_q8_0;
     default: return nullptr;
     }

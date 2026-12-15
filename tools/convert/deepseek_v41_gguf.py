@@ -153,6 +153,12 @@ def validate(kv: dict, config: dict) -> None:
             config["rope_scaling"]["original_max_position_embeddings"],
         "hash_layer_count": 0,
     }
+    token_map = kv.get(ARCH + "engram.token_map")
+    if ARCH + "engram.compressed_vocab_size" not in kv and token_map:
+        # Some GGUFs (AtomicChat GSQ-RCO) omit the key; the token map's range implies it.
+        if max(token_map) + 1 != config["engram_compressed_vocab_size"]:
+            raise ValueError("engram.token_map range differs from engram_compressed_vocab_size")
+        expected.pop("engram.compressed_vocab_size")
     for key, value in expected.items():
         if kv.get(ARCH + key) != value:
             raise ValueError(f"{ARCH + key} is {kv.get(ARCH + key)!r}, config says {value!r}")

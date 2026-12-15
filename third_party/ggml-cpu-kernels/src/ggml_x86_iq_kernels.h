@@ -29,6 +29,8 @@ void infernix_ggml_vec_dot_iq3_xxs_q8_K(int n, float* s, size_t bs, const void* 
                                         const void* vy, size_t by, int nrc);
 void infernix_ggml_vec_dot_iq3_s_q8_K(int n, float* s, size_t bs, const void* vx, size_t bx,
                                       const void* vy, size_t by, int nrc);
+void infernix_ggml_vec_dot_iq1_m_q8_K(int n, float* s, size_t bs, const void* vx, size_t bx,
+                                      const void* vy, size_t by, int nrc);
 
 // Sizes of the activation blocks above.
 #define INFERNIX_GGML_Q8_K_BLOCK_BYTES 292
