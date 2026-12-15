@@ -4467,11 +4467,12 @@ void Program::update_runtime_options(const ProgramOptions& requested) {
                                                     requested.attention_fp64_partitioned,
                                                     impl.options.attention_fp32);
     if (impl.next &&
-        requested.attention_fp64_partitioned != impl.options.attention_fp64_partitioned) {
+        (requested.attention_fp64_partitioned != impl.options.attention_fp64_partitioned ||
+         requested.attention_fp32 != impl.options.attention_fp32)) {
         throw std::logic_error("DeepSeek attention profile change requires reset");
     }
     if (requested.gemv_v2_mode > 2 ||
-        (impl.options.attention_fp32 && requested.attention_fp64_partitioned)) {
+        (requested.attention_fp32 && requested.attention_fp64_partitioned)) {
         throw std::invalid_argument(
             "DeepSeek runtime options: invalid experimental kernel options");
     }
@@ -4514,6 +4515,7 @@ void Program::update_runtime_options(const ProgramOptions& requested) {
         target.fast_dense            = requested.fast_dense;
         target.gemv_v2_mode               = requested.gemv_v2_mode;
         target.attention_fp64_partitioned = requested.attention_fp64_partitioned;
+        target.attention_fp32             = requested.attention_fp32;
         target.reuse_promotions      = requested.reuse_promotions;
         target.check_layer_finite    = requested.check_layer_finite;
         target.batch_borrowed_decode = requested.batch_borrowed_decode;

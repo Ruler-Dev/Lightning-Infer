@@ -379,10 +379,10 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
     key.remove_prefix(prefix.size());
     // CPU_FUSED (WP1) and CPU_GGML are process-wide; update_runtime_options sets the CPU library
     // default kernel.
-    static constexpr std::array<std::string_view, 14> global{
+    static constexpr std::array<std::string_view, 15> global{
         "PROFILE",          "PROFILE_COUNTERS",          "FAST_EXPERTS",       "FAST_DENSE",
         "REUSE_PROMOTIONS", "BATCH_BORROWED_DECODE",     "CHECK_LAYER_FINITE", "CPU_FUSED",
-        "GEMV_V2",          "ATTENTION_FP64_PARTITIONED", "DSPARK_ACTIVE", "DSPARK_FIXED_WINDOW",
+        "GEMV_V2",          "ATTENTION_FP64_PARTITIONED", "ATTENTION_FP32", "DSPARK_ACTIVE", "DSPARK_FIXED_WINDOW",
         "DSPARK_UPLOAD_PIPELINE", "CPU_GGML"};
     static constexpr std::array<std::string_view, 10> per_segment{
         "CPU_MISS",   "CPU_WORKERS", "CPU_FAST_BLOCKS",          "CPU_GFLOPS",           "GPU_GFLOPS",
