@@ -20,6 +20,8 @@
 #include "models/deepseek_v41/cpu/canonical_team.h"
 #include "models/deepseek_v41/prefill_plan.h"
 #include "models/deepseek_v41/prefill_memory.h"
+#include "models/deepseek_v41/prefill_expert_major.h"
+#include "models/deepseek_v41/prefill_experts.h"
 #include "ops/gguf_decode_fast/projection.h"
 #include "ops/gguf_decode_fast/gemv_v2.h"
 #include "ops/sparse_mqa/candidate.h"
@@ -425,6 +427,10 @@ struct SegmentExecution {
     // Fast decode layer (ProgramToggles::fast_layer): zero-initialized scratch of the fused HC
     // kernel (tickets + collapsed norm values).
     DeviceBuffer fast_hc_scratch;
+    // ProgramToggles::fast_layer_check state.
+    DeviceBuffer fast_check_words;
+    std::uint64_t fast_check_calls = 0;
+    bool fast_check_dumped = false;
     EngramRows engram_rows;
     EngramRows::Workspace engram_workspace;
     EngramHasher::History history;
@@ -2118,6 +2124,117 @@ struct SegmentExecution {
         audit_sublayer(layer, true, before, input, result, coefficients, residual);
     }
 
+    // ProgramToggles::fast_layer_check: the reference sparse_mqa (+ output rope/round) of the
+    // decode step into shadow buffers, compared bitwise with the fast kernel's output; also
+    // the bare attention (no epilogue) of both kernels. Synchronizes; logs mismatches and dumps
+    // the first mismatching call's inputs (INFERNIX_DEEPSEEK_FAST_LAYER_CHECK_DUMP).
+    void check_fast_attention(std::uint32_t layer, const Tensor& query, const Tensor& window,
+                              const Tensor* latents, const Tensor* selected,
+                              const std::string& sinks_name, const Tensor& output) {
+        const auto freq   = frequencies_for(layer);
+        const auto sinks  = vector(sinks_name);
+        const float scale = 1 / std::sqrt(float(c.head_dim));
+        const int heads   = static_cast<int>(c.num_attention_heads);
+        auto make = [&] {
+            return alloc(DType::BF16, heads * static_cast<int>(c.head_dim))
+                .reshape({static_cast<int>(c.head_dim), heads, 1});
+        };
+        auto reference = make(), bare_reference = make(), bare_fast = make();
+        ops::sparse_mqa(query, window, position, sequence, sinks, c.sliding_window, latents,
+                        selected, scale, reference, stream(), ops::SparseMqaPrecision::fp32);
+        CUDA_CHECK(cudaMemcpyAsync(bare_reference.data, reference.data, reference.bytes(),
+                                   cudaMemcpyDeviceToDevice, stream()));
+        rotate(reference, position, freq, heads, true);
+        round(reference, ops::BlockFloatRounding::E4M3_E8M0);
+        if (!fast::sparse_mqa_fp32(query, window, position, sequence, sinks,
+                                   int(c.sliding_window), latents, selected, scale, bare_fast,
+                                   nullptr, int(c.rope_dim), stream())) {
+            throw std::runtime_error("fast_layer_check: bare fast attention not served");
+        }
+        if (fast_check_words.bytes < 64) { fast_check_words = DeviceBuffer(64); }
+        auto* words             = static_cast<unsigned*>(fast_check_words.p);
+        const unsigned initial[4] = {0, 0xFFFFFFFFU, 0, 0xFFFFFFFFU};
+        CUDA_CHECK(cudaMemcpy(words, initial, sizeof(initial), cudaMemcpyHostToDevice));
+        if (!fast::compare_bf16(output, reference, words, stream()) ||
+            !fast::compare_bf16(bare_fast, bare_reference, words + 2, stream())) {
+            throw std::runtime_error("fast_layer_check: compare not served");
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream()));
+        unsigned result[4];
+        CUDA_CHECK(cudaMemcpy(result, words, sizeof(result), cudaMemcpyDeviceToHost));
+        ++fast_check_calls;
+        if (result[0] == 0 && result[2] == 0) { return; }
+        const int selected_count = selected ? selected->ne[0] : 0;
+        std::vector<std::int32_t> rows(static_cast<std::size_t>(selected_count), 0);
+        if (selected_count) {
+            CUDA_CHECK(cudaMemcpy(rows.data(), selected->data, rows.size() * 4,
+                                  cudaMemcpyDeviceToHost));
+        }
+        std::int32_t meta[2]{};
+        CUDA_CHECK(cudaMemcpy(&meta[0], position.data, 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&meta[1], sequence.data, 4, cudaMemcpyDeviceToHost));
+        const auto negative =
+            std::count_if(rows.begin(), rows.end(), [](std::int32_t r) { return r < 0; });
+        const auto pos          = std::int64_t(meta[0]);
+        const auto first        = std::max<std::int64_t>(0, pos - c.sliding_window + 1);
+        const auto window_count = pos - first + 1;
+        const auto count        = window_count + selected_count;
+        auto element = [&](const Tensor& t, unsigned index) {
+            std::uint16_t bits = 0;
+            CUDA_CHECK(cudaMemcpy(&bits, static_cast<const std::uint16_t*>(t.data) + index, 2,
+                                  cudaMemcpyDeviceToHost));
+            return unsigned(bits);
+        };
+        const unsigned index = result[0] ? result[1] : result[3];
+        std::fprintf(stderr,
+                     "fast_layer_check layer=%u position=%d sequence=%d mismatches=%u "
+                     "bare_mismatches=%u first=%u head=%u feature=%u fast=0x%04x ref=0x%04x "
+                     "bare_fast=0x%04x bare_ref=0x%04x window_count=%lld ring=%d wrapped=%d "
+                     "selected=%d negative=%lld count=%lld part_size=%lld calls=%llu\n",
+                     layer, meta[0], meta[1], result[0], result[2], index,
+                     index / unsigned(c.head_dim), index % unsigned(c.head_dim),
+                     element(output, index), element(reference, index),
+                     element(bare_fast, index), element(bare_reference, index),
+                     static_cast<long long>(window_count), window.ne[1],
+                     int(pos >= window.ne[1]), selected_count, static_cast<long long>(negative),
+                     static_cast<long long>(count), static_cast<long long>(count / 8),
+                     static_cast<unsigned long long>(fast_check_calls));
+        std::fflush(stderr);
+        const char* dump = std::getenv("INFERNIX_DEEPSEEK_FAST_LAYER_CHECK_DUMP");
+        if (dump == nullptr || fast_check_dumped) { return; }
+        fast_check_dumped = true;
+        const std::string root(dump);
+        auto write = [&](const char* name, const void* device_data, std::size_t bytes) {
+            std::vector<std::uint8_t> host(bytes);
+            CUDA_CHECK(cudaMemcpy(host.data(), device_data, bytes, cudaMemcpyDeviceToHost));
+            if (auto* f = std::fopen((root + "/" + name).c_str(), "wb")) {
+                std::fwrite(host.data(), 1, bytes, f);
+                std::fclose(f);
+            }
+        };
+        write("query.bin", query.data, query.bytes());
+        write("window.bin", window.data, window.bytes());
+        if (latents) { write("latents.bin", latents->data, latents->bytes()); }
+        if (selected_count) { write("selected.bin", selected->data, rows.size() * 4); }
+        write("sinks.bin", sinks.data, sinks.bytes());
+        write("freq.bin", freq.data, freq.bytes());
+        write("fast.bin", output.data, output.bytes());
+        write("reference.bin", reference.data, reference.bytes());
+        write("bare_fast.bin", bare_fast.data, bare_fast.bytes());
+        write("bare_reference.bin", bare_reference.data, bare_reference.bytes());
+        if (auto* f = std::fopen((root + "/meta.txt").c_str(), "w")) {
+            std::fprintf(f,
+                         "layer %u\nposition %d\nsequence %d\nwindow_size %d\nring %d\n"
+                         "selected %d\ncapacity %d\nheads %d\nwidth %d\nrotary_dim %d\n",
+                         layer, meta[0], meta[1], int(c.sliding_window), window.ne[1],
+                         selected_count, latents ? latents->ne[1] : 0, heads, int(c.head_dim),
+                         int(c.rope_dim));
+            std::fclose(f);
+        }
+        std::fprintf(stderr, "fast_layer_check dumped layer=%u to %s\n", layer, dump);
+        std::fflush(stderr);
+    }
+
     void attention(std::uint32_t layer, Tensor& residual, const Tensor* previous,
                    const Coefficients& coefficients, Tensor& topk, Tensor& candidates,
                    const std::string& prefix, const Tensor* fused_input = nullptr,
@@ -2172,6 +2289,11 @@ struct SegmentExecution {
                             options.attention_fp32 ? ops::SparseMqaPrecision::fp32
                                                    : ops::SparseMqaPrecision::fp64);
         });
+        if (rotated && options.toggles.fast_layer_check) {
+            check_fast_attention(layer, shaped_query, window, selected_count ? &latents : nullptr,
+                                 selected_count ? &selected_rows : nullptr, attention + "sinks",
+                                 shaped_output);
+        }
         attention_output(layer, residual, coefficients, prefix, prepared.input, output, before,
                          rotated);
     }
@@ -5540,6 +5662,841 @@ struct Program::Impl {
     }
     // ---- end WP3 residency-aware prefill MoE --------------------------------------------------
 
+    // ---- expert-major prefill MoE (ProgramToggles::prefill_expert_major) ----------------------
+    // One layer of a chunk: route groups over all columns, every routed expert of the union run
+    // once over its columns on the lane chosen by place_expert_major (prefill_expert_major.h):
+    // VRAM experts on the GPU holding them, the others uploaded once from a RAM frame into a
+    // staging ring (two halves, uploads of batch k+1 overlap batch k) or run on the CPU lane from
+    // the RAM frame. Leases only: no promotion, no demotion, no ranking change but touch(), and
+    // a source read only for an expert no tier holds. Rows land in the owner's routed buffer
+    // (remote rows through the bulk handoff, CPU rows in one upload) and one kernel combines
+    // them per column in rank order onto the shared expert's output.
+    struct ExpertMajorScratch {
+        int device = -1;
+        DeviceBuffer staging, xq, mid, input, rows, plan;
+        std::unique_ptr<PinnedHostBuffer> plan_host;
+        std::uint64_t row_capacity = 0, mid_rows = 0;
+        cudaStream_t copy = nullptr;
+        std::array<cudaEvent_t, 2> uploaded{}, consumed{};
+        std::array<cudaEvent_t, 4> timing{}; // compute begin/end, upload begin/end
+
+        ExpertMajorScratch() = default;
+        ExpertMajorScratch(const ExpertMajorScratch&)            = delete;
+        ExpertMajorScratch& operator=(const ExpertMajorScratch&) = delete;
+
+        void release() noexcept {
+            if (device < 0) { return; }
+            try {
+                const DeviceGuard guard(device);
+                if (copy) {
+                    cudaStreamSynchronize(copy);
+                    cudaStreamDestroy(copy);
+                    copy = nullptr;
+                }
+                for (auto* events : {&uploaded, &consumed}) {
+                    for (auto& event : *events) {
+                        if (event) { cudaEventDestroy(event); }
+                        event = nullptr;
+                    }
+                }
+                for (auto& event : timing) {
+                    if (event) { cudaEventDestroy(event); }
+                    event = nullptr;
+                }
+                staging = DeviceBuffer{};
+                xq      = DeviceBuffer{};
+                mid     = DeviceBuffer{};
+                input   = DeviceBuffer{};
+                rows    = DeviceBuffer{};
+                plan    = DeviceBuffer{};
+            } catch (...) {}
+            plan_host.reset();
+            device = -1;
+        }
+        ~ExpertMajorScratch() { release(); }
+    };
+
+    struct ExpertMajorStats {
+        static constexpr std::size_t max_devices = PrefillExpertMajorOptions::max_devices;
+        std::uint64_t layers = 0, experts = 0, vram = 0, remote_vram = 0, cpu = 0, source = 0;
+        std::uint64_t rows = 0, cpu_rows = 0, remote_rows = 0, source_bytes = 0;
+        std::array<std::uint64_t, max_devices> uploaded{}, upload_bytes{}, grouped{}, exact{};
+        std::array<double, max_devices> gpu_ms{}, upload_ms{};
+        double moe_seconds = 0, cpu_seconds = 0, cpu_wait_seconds = 0, sync_seconds = 0;
+        double predicted_seconds = 0, source_seconds = 0;
+    };
+
+    std::vector<std::unique_ptr<ExpertMajorScratch>> em_scratch;
+    std::unique_ptr<PinnedHostBuffer> em_host_input, em_host_output;
+    std::vector<std::uint16_t> em_packed;
+    bool em_chunk = false;
+    ExpertMajorStats em_stats;
+
+    bool expert_major_enabled(bool verification) const noexcept {
+        return options.toggles.prefill_expert_major && !verification &&
+               segments.size() <= PrefillExpertMajorOptions::max_devices;
+    }
+
+    double em_link(std::size_t index) const {
+        const auto& em = options.toggles.prefill_em;
+        if (em.link_bytes_per_second[index] > 0) { return em.link_bytes_per_second[index]; }
+        const auto& segment = *segments[index];
+        if (segment.options.cpu_miss.pcie_bytes_per_second > 0) {
+            return segment.options.cpu_miss.pcie_bytes_per_second;
+        }
+        return std::string_view(segment.device.props.name).find("PRO") != std::string_view::npos
+                   ? 3.1e9
+                   : 25e9;
+    }
+
+    double em_row_seconds(std::size_t index) const {
+        const auto& em = options.toggles.prefill_em;
+        if (em.gpu_row_seconds[index] > 0) { return em.gpu_row_seconds[index]; }
+        return std::string_view(segments[index]->device.props.name).find("PRO") !=
+                       std::string_view::npos
+                   ? 10e-6
+                   : 5e-6;
+    }
+
+    double em_expert_seconds(std::size_t index) const {
+        return std::string_view(segments[index]->device.props.name).find("PRO") !=
+                       std::string_view::npos
+                   ? 15e-6
+                   : 10e-6;
+    }
+
+    // A GPU whose host link beats some other segment's may compute that segment's host experts.
+    bool em_remote_capable(std::size_t index) const {
+        const auto& em = options.toggles.prefill_em;
+        if (!em.remote || !em.remote_rows_per_column || segments.size() < 2) { return false; }
+        for (std::size_t other = 0; other < segments.size(); ++other) {
+            if (other != index && em_link(index) > em_link(other)) { return true; }
+        }
+        return false;
+    }
+
+    std::uint64_t em_plan_bytes(std::uint32_t columns) const {
+        const auto rows    = std::uint64_t(columns) * c.top_k_experts;
+        const auto experts = std::uint64_t(c.num_experts) + 2;
+        const auto ints    = 3 * (rows + experts + columns + 2) + 2 * rows + 2 * columns;
+        return ints * 4 + 3 * experts * sizeof(void*) + 16 * 256;
+    }
+
+    // Planner terms of one segment's scratch: {fixed bytes, bytes per column}.
+    std::pair<std::uint64_t, std::uint64_t> em_memory(std::size_t index) const {
+        const auto& em    = options.toggles.prefill_em;
+        const auto hidden = int(c.hidden_size);
+        const auto width  = int(c.moe_intermediate_size);
+        std::uint64_t per_column = prefill_q8_bytes(hidden, 1) +
+                                   prefill_mid_bytes(width, int(c.top_k_experts)) +
+                                   (em_plan_bytes(1024) - em_plan_bytes(0)) / 1024 + 1;
+        if (em_remote_capable(index)) {
+            per_column += std::uint64_t(hidden) * 2 +
+                          std::uint64_t(em.remote_rows_per_column) * hidden * sizeof(float);
+        }
+        return {em.staging_bytes + em_plan_bytes(0), per_column};
+    }
+
+    void em_begin(std::uint32_t columns) {
+        em_end();
+        const auto& em = options.toggles.prefill_em;
+        em_stats       = ExpertMajorStats{};
+        for (std::size_t index = 0; index < segments.size(); ++index) {
+            auto& segment = *segments[index];
+            const DeviceGuard guard(segment.device.device);
+            segment.device.bind_to_current_thread();
+            auto scratch      = std::make_unique<ExpertMajorScratch>();
+            scratch->device   = segment.device.device;
+            scratch->staging  = DeviceBuffer(em.staging_bytes);
+            scratch->xq       = DeviceBuffer(prefill_q8_bytes(int(c.hidden_size), int(columns)));
+            scratch->mid_rows = std::uint64_t(columns) * c.top_k_experts;
+            scratch->mid      = DeviceBuffer(
+                prefill_mid_bytes(int(c.moe_intermediate_size), int(scratch->mid_rows)));
+            if (em_remote_capable(index)) {
+                scratch->row_capacity = std::uint64_t(columns) * em.remote_rows_per_column;
+                scratch->input        = DeviceBuffer(std::size_t(columns) * c.hidden_size * 2);
+                scratch->rows         = DeviceBuffer(std::size_t(scratch->row_capacity) *
+                                                     c.hidden_size * sizeof(float));
+            }
+            scratch->plan      = DeviceBuffer(em_plan_bytes(columns));
+            scratch->plan_host = std::make_unique<PinnedHostBuffer>(em_plan_bytes(columns));
+            CUDA_CHECK(cudaStreamCreateWithFlags(&scratch->copy, cudaStreamNonBlocking));
+            for (auto* events : {&scratch->uploaded, &scratch->consumed}) {
+                for (auto& event : *events) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+                }
+            }
+            for (auto& event : scratch->timing) { CUDA_CHECK(cudaEventCreate(&event)); }
+            em_scratch.push_back(std::move(scratch));
+        }
+        em_chunk = true;
+    }
+
+    void em_end() noexcept {
+        for (auto& scratch : em_scratch) {
+            if (scratch) { scratch->release(); }
+        }
+        em_scratch.clear();
+        em_chunk = false;
+    }
+
+    void em_report(std::size_t begin, std::uint32_t columns, double wall,
+                   const std::vector<ProgramStats>& before) const {
+        const auto& s    = em_stats;
+        double attention = 0, engram_wait = 0, engram_batch = 0;
+        for (std::size_t index = 0; index < segments.size(); ++index) {
+            const auto& now  = segments[index]->counters;
+            const auto& then = before[index];
+            attention += now.attention_seconds - then.attention_seconds;
+            engram_wait += now.engram_direct_wait_seconds - then.engram_direct_wait_seconds;
+            engram_batch += now.engram_direct_batch_seconds - then.engram_direct_batch_seconds;
+        }
+        std::string devices;
+        for (std::size_t index = 0; index < segments.size(); ++index) {
+            char text[320];
+            std::snprintf(text, sizeof(text),
+                          " d%zu_gpu_ms=%.1f d%zu_upload_ms=%.1f d%zu_uploaded=%llu "
+                          "d%zu_upload_mb=%.1f d%zu_grouped=%llu d%zu_exact=%llu",
+                          index, s.gpu_ms[index], index, s.upload_ms[index], index,
+                          static_cast<unsigned long long>(s.uploaded[index]), index,
+                          double(s.upload_bytes[index]) / 1048576.0, index,
+                          static_cast<unsigned long long>(s.grouped[index]), index,
+                          static_cast<unsigned long long>(s.exact[index]));
+            devices += text;
+        }
+        std::fprintf(stderr,
+                     "deepseek_prefill_em begin=%zu columns=%u wall_ms=%.1f tokens_per_s=%.1f "
+                     "moe_ms=%.1f non_moe_ms=%.1f attention_ms=%.1f engram_wait_ms=%.1f "
+                     "engram_batch_ms=%.1f layers=%llu experts=%llu vram=%llu remote_vram=%llu "
+                     "cpu_experts=%llu cpu_rows=%llu remote_rows=%llu rows=%llu cpu_ms=%.1f "
+                     "cpu_wait_ms=%.1f sync_ms=%.1f predicted_ms=%.1f source_experts=%llu "
+                     "source_mb=%.1f source_ms=%.1f%s\n",
+                     begin, columns, wall * 1e3, wall > 0 ? columns / wall : 0.0,
+                     s.moe_seconds * 1e3, (wall - s.moe_seconds) * 1e3, attention * 1e3,
+                     engram_wait * 1e3, engram_batch * 1e3,
+                     static_cast<unsigned long long>(s.layers),
+                     static_cast<unsigned long long>(s.experts),
+                     static_cast<unsigned long long>(s.vram),
+                     static_cast<unsigned long long>(s.remote_vram),
+                     static_cast<unsigned long long>(s.cpu),
+                     static_cast<unsigned long long>(s.cpu_rows),
+                     static_cast<unsigned long long>(s.remote_rows),
+                     static_cast<unsigned long long>(s.rows), s.cpu_seconds * 1e3,
+                     s.cpu_wait_seconds * 1e3, s.sync_seconds * 1e3, s.predicted_seconds * 1e3,
+                     static_cast<unsigned long long>(s.source),
+                     double(s.source_bytes) / 1048576.0, s.source_seconds * 1e3, devices.c_str());
+        std::fflush(stderr);
+    }
+
+    void prompt_moe_expert_major(std::size_t owner, std::uint32_t layer,
+                                 SegmentExecution::PromptMoe& work) {
+        const auto started = std::chrono::steady_clock::now();
+        const auto& em     = options.toggles.prefill_em;
+        const auto count   = segments.size();
+        auto& local        = *segments[owner];
+        if (em_scratch.size() != count) {
+            throw std::logic_error("DeepSeek expert-major prefill: scratch is unavailable");
+        }
+        const DeviceGuard restore(local.device.device);
+        const auto hidden    = std::size_t(c.hidden_size);
+        const auto width     = int(c.moe_intermediate_size);
+        const auto top_k     = c.top_k_experts;
+        const auto columns   = work.columns;
+        const auto row_bytes = hidden * sizeof(float);
+        const auto routes    = std::size_t(columns) * top_k;
+        if (!columns || work.routed.bytes < routes * row_bytes ||
+            em_scratch[owner]->mid_rows < routes ||
+            em_scratch[owner]->xq.bytes < prefill_q8_bytes(int(hidden), int(columns))) {
+            throw std::logic_error("DeepSeek expert-major prefill: chunk exceeds its scratch");
+        }
+        const auto prefix = "text/layers/" + std::to_string(layer) + "/moe/";
+        const std::array<Weight, 3> shared{model.weight(prefix + "shared_gate"),
+                                           model.weight(prefix + "shared_up"),
+                                           model.weight(prefix + "shared_down")};
+        const auto groups = group_expert_routes(work.chosen, columns, top_k, c.num_experts);
+        if (local.residency) {
+            for (std::uint32_t column = 0; column < columns; ++column) {
+                local.residency->touch(layer, std::span<const std::int32_t>(work.chosen).subspan(
+                                                  std::size_t(column) * top_k, top_k));
+            }
+        }
+        const bool grouped_kernel =
+            em.gpu_kernel == 1 || (em.gpu_kernel < 0 && ds4_experts_enabled());
+        const bool tile_ok = prefill_grouped_shape_supported(em.tile_tokens, em.down_rows);
+
+        // ---- leases ----------------------------------------------------------------------
+        struct Held {
+            std::uint32_t id = 0, rows = 0;
+            std::uint64_t bytes     = 0;
+            int vram                = -1;
+            ExpertResidency* holder = nullptr;
+            std::optional<ExpertResidency::PrefillLease> lease;
+            std::vector<std::byte> source;
+            std::array<Weight, 3> host{};
+            const std::byte* host_bytes = nullptr;
+        };
+        std::vector<Held> held;
+        held.reserve(c.num_experts);
+        std::vector<std::size_t> order{owner};
+        for (std::size_t index = 0; index < count; ++index) {
+            if (index != owner) { order.push_back(index); }
+        }
+        std::vector<std::uint8_t> used_device(count, 0);
+        used_device[owner] = 1;
+        // Releases the leases once every stream that may read them is idle (also on failure).
+        struct Settle {
+            Impl& impl;
+            std::vector<Held>& held;
+            std::vector<std::uint8_t>& used;
+            bool done = false;
+            void run() {
+                done = true;
+                for (std::size_t index = 0; index < used.size(); ++index) {
+                    if (!used[index]) { continue; }
+                    auto& segment = *impl.segments[index];
+                    const DeviceGuard guard(segment.device.device);
+                    CUDA_CHECK(cudaStreamSynchronize(segment.stream()));
+                    CUDA_CHECK(cudaStreamSynchronize(impl.em_scratch[index]->copy));
+                }
+                for (auto& item : held) {
+                    if (item.lease) {
+                        item.holder->release_prefill(*item.lease);
+                        item.lease.reset();
+                    }
+                }
+            }
+            ~Settle() {
+                if (done) { return; }
+                for (std::size_t index = 0; index < used.size(); ++index) {
+                    if (!used[index]) { continue; }
+                    auto& segment = *impl.segments[index];
+                    segment.device.bind_to_current_thread_noexcept();
+                    cudaStreamSynchronize(segment.stream());
+                    if (impl.em_scratch.size() > index && impl.em_scratch[index]->copy) {
+                        cudaStreamSynchronize(impl.em_scratch[index]->copy);
+                    }
+                }
+                for (auto& item : held) {
+                    if (!item.lease) { continue; }
+                    try {
+                        item.holder->release_prefill(*item.lease);
+                    } catch (...) {}
+                }
+            }
+        } settle{*this, held, used_device};
+        std::vector<std::uint64_t> remote_vram_rows(count, 0);
+        for (std::uint32_t id = 0; id < c.num_experts; ++id) {
+            if (groups[id].empty()) { continue; }
+            auto& item = held.emplace_back();
+            item.id    = id;
+            item.rows  = static_cast<std::uint32_t>(groups[id].size());
+            for (const auto index : order) {
+                auto* cache = segments[index]->residency.get();
+                if (!cache) { continue; }
+                if (!item.bytes) { item.bytes = cache->expert_bytes(layer, id); }
+                auto lease = cache->acquire_prefill(layer, id, true);
+                if (!lease) { continue; }
+                if (index != owner &&
+                    remote_vram_rows[index] + item.rows > em_scratch[index]->row_capacity) {
+                    cache->release_prefill(*lease);
+                    continue;
+                }
+                if (index != owner) { remote_vram_rows[index] += item.rows; }
+                item.vram   = static_cast<int>(index);
+                item.holder = cache;
+                item.lease  = std::move(lease);
+                break;
+            }
+            if (item.vram >= 0) { continue; }
+            for (const auto index : order) {
+                auto* cache = segments[index]->residency.get();
+                if (!cache) { continue; }
+                auto lease = cache->acquire_prefill(layer, id, false);
+                if (!lease) { continue; }
+                item.holder     = cache;
+                item.host       = lease->weights;
+                item.host_bytes = lease->bytes;
+                item.lease      = std::move(lease);
+                break;
+            }
+            if (item.lease) { continue; }
+            // No tier holds it: one source read into this layer's private buffer.
+            for (const auto index : order) {
+                if (segments[index]->residency) {
+                    item.holder = segments[index]->residency.get();
+                    break;
+                }
+            }
+            if (!item.holder) {
+                throw std::logic_error("DeepSeek expert-major prefill: expert pool unavailable");
+            }
+            const auto read_started = std::chrono::steady_clock::now();
+            item.source.resize(item.bytes);
+            item.holder->read_prefill_source(layer, id, item.source);
+            item.host       = item.holder->weights_at(layer, id, item.source.data());
+            item.host_bytes = item.source.data();
+            em_stats.source_seconds += std::chrono::duration<double>(
+                                           std::chrono::steady_clock::now() - read_started)
+                                           .count();
+            ++em_stats.source;
+            em_stats.source_bytes += item.bytes;
+        }
+
+        // ---- placement and packing -------------------------------------------------------
+        std::vector<ExpertMajorExpert> experts(held.size());
+        for (std::size_t index = 0; index < held.size(); ++index) {
+            experts[index] = {held[index].id, held[index].rows, held[index].bytes,
+                              held[index].vram};
+        }
+        std::vector<ExpertMajorDevice> lanes(count);
+        for (std::size_t index = 0; index < count; ++index) {
+            auto& lane                 = lanes[index];
+            lane.link_bytes_per_second = em_link(index);
+            lane.row_seconds           = em_row_seconds(index);
+            lane.expert_seconds        = em_expert_seconds(index);
+            lane.uploads               = em_scratch[index]->staging.bytes > 0;
+            lane.remote = index != owner && em_scratch[index]->row_capacity > 0 &&
+                          lane.link_bytes_per_second > em_link(owner);
+            lane.row_capacity = index == owner ? std::numeric_limits<std::uint64_t>::max()
+                                               : em_scratch[index]->row_capacity;
+        }
+        ExpertMajorCosts costs;
+        if (em.cpu && cpu::canonical_projection_avx2_available()) {
+            costs.cpu_row_seconds =
+                em.cpu_row_seconds > 0
+                    ? em.cpu_row_seconds
+                    : 0.28e-3 * 11.0 / double(std::max(1U, local.options.cpu_miss.workers));
+            costs.cpu_expert_seconds = 20e-6;
+        }
+        costs.row_bytes      = double(row_bytes);
+        costs.input_bytes    = double(columns) * double(hidden) * 2;
+        const auto placement = place_expert_major(experts, owner, lanes, costs);
+        const auto layout = layout_expert_major(groups, experts, placement, count, columns, top_k);
+        em_stats.predicted_seconds += placement.makespan;
+
+        // Per-device plan: lane experts in layout order, their weights, tiles and launches.
+        struct Launch {
+            int phase               = -1;
+            std::int32_t tile_begin = 0, tiles = 0;
+            QType gate = QType::GGUF_IQ2_XXS, down = QType::GGUF_IQ2_XXS;
+        };
+        struct LanePlan {
+            std::vector<std::size_t> item;              // per lane expert: index into held
+            std::vector<std::uint32_t> first, rows;     // lane-local rows
+            std::vector<int> phase;                     // -1 resident, else upload batch
+            std::vector<std::uint64_t> offset;          // inside the batch's staging half
+            std::vector<std::array<Weight, 3>> weights; // on the lane's device
+            std::vector<std::uint8_t> grouped;
+            std::vector<std::int32_t> tile_expert, tile_row, tile_rows, row_column;
+            std::vector<const void*> gate, up, down;
+            std::vector<Launch> launches;
+            std::vector<std::int32_t> shared_expert, shared_row, shared_rows, shared_column;
+            std::vector<Launch> shared_launches;
+            std::uint32_t batches = 0;
+            std::uint64_t half    = 0;
+            bool any_grouped = false, any_exact = false;
+            const std::int32_t *d_tile_expert = nullptr, *d_tile_row = nullptr,
+                               *d_tile_rows = nullptr, *d_row_column = nullptr;
+            const std::int32_t *d_shared_expert = nullptr, *d_shared_row = nullptr,
+                               *d_shared_rows = nullptr, *d_shared_column = nullptr;
+            const std::int32_t* d_slots = nullptr;
+            const void* const* d_gate   = nullptr;
+            const void* const* d_up     = nullptr;
+            const void* const* d_down   = nullptr;
+        };
+        const auto tile      = std::uint32_t(em.tile_tokens);
+        const auto add_tiles = [&](LanePlan& plan, std::vector<std::int32_t>& expert_of,
+                                   std::vector<std::int32_t>& row_of,
+                                   std::vector<std::int32_t>& rows_of, std::vector<Launch>& out,
+                                   int phase, std::span<const std::uint32_t> members) {
+            // One launch per (gate, down) format pair, in first-appearance order.
+            std::vector<std::pair<QType, QType>> formats;
+            for (const auto e : members) {
+                const std::pair format{plan.weights[e][0].qtype, plan.weights[e][2].qtype};
+                if (std::find(formats.begin(), formats.end(), format) == formats.end()) {
+                    formats.push_back(format);
+                }
+            }
+            for (const auto& format : formats) {
+                Launch launch{phase, static_cast<std::int32_t>(expert_of.size()), 0, format.first,
+                              format.second};
+                for (const auto e : members) {
+                    if (plan.weights[e][0].qtype != format.first ||
+                        plan.weights[e][2].qtype != format.second) {
+                        continue;
+                    }
+                    for (std::uint32_t row = 0; row < plan.rows[e]; row += tile) {
+                        if (launch.tiles == 65535) {
+                            out.push_back(launch);
+                            launch.tile_begin = static_cast<std::int32_t>(expert_of.size());
+                            launch.tiles      = 0;
+                        }
+                        expert_of.push_back(static_cast<std::int32_t>(e));
+                        row_of.push_back(static_cast<std::int32_t>(plan.first[e] + row));
+                        rows_of.push_back(
+                            static_cast<std::int32_t>(std::min(tile, plan.rows[e] - row)));
+                        ++launch.tiles;
+                    }
+                }
+                if (launch.tiles) { out.push_back(launch); }
+            }
+        };
+        std::vector<LanePlan> plans(count);
+        for (std::size_t d = 0; d < count; ++d) {
+            const auto& lane = layout.lanes[d];
+            auto& plan       = plans[d];
+            auto& scratch    = *em_scratch[d];
+            if (!lane.rows && d != owner) { continue; }
+            used_device[d] = 1;
+            plan.half      = scratch.staging.bytes / 2 / 256 * 256;
+            std::vector<std::uint64_t> upload_bytes;
+            for (std::size_t k = lane.resident; k < lane.experts.size(); ++k) {
+                upload_bytes.push_back(held[lane.experts[k]].bytes);
+            }
+            const auto batches = batch_expert_uploads(upload_bytes, plan.half);
+            plan.batches       = batches.count;
+            auto* staging      = static_cast<std::byte*>(scratch.staging.p);
+            for (std::size_t k = 0; k < lane.experts.size(); ++k) {
+                const auto index = lane.experts[k];
+                auto& item       = held[index];
+                plan.item.push_back(index);
+                plan.first.push_back(layout.expert_row[index] - lane.first_row);
+                plan.rows.push_back(item.rows);
+                if (k < lane.resident) {
+                    plan.phase.push_back(-1);
+                    plan.offset.push_back(0);
+                    plan.weights.push_back(item.lease->weights);
+                } else {
+                    const auto upload = k - lane.resident;
+                    const auto batch  = batches.batch[upload];
+                    plan.phase.push_back(static_cast<int>(batch));
+                    plan.offset.push_back(batches.offset[upload]);
+                    plan.weights.push_back(item.holder->weights_at(
+                        layer, item.id,
+                        staging + (batch % 2) * plan.half + batches.offset[upload]));
+                }
+                const auto& w   = plan.weights.back();
+                const bool fits = grouped_kernel && tile_ok &&
+                                  prefill_grouped_supported(w[0], w[1], w[2]);
+                plan.grouped.push_back(fits ? 1 : 0);
+                plan.any_grouped = plan.any_grouped || fits;
+                plan.any_exact   = plan.any_exact || !fits;
+                plan.gate.push_back(w[0].qdata);
+                plan.up.push_back(w[1].qdata);
+                plan.down.push_back(w[2].qdata);
+            }
+            plan.row_column.assign(layout.column.begin() + lane.first_row,
+                                   layout.column.begin() + lane.first_row + lane.rows);
+            for (int phase = -1; phase < static_cast<int>(plan.batches); ++phase) {
+                std::vector<std::uint32_t> members;
+                for (std::size_t e = 0; e < plan.item.size(); ++e) {
+                    if (plan.phase[e] == phase && plan.grouped[e]) {
+                        members.push_back(static_cast<std::uint32_t>(e));
+                    }
+                }
+                add_tiles(plan, plan.tile_expert, plan.tile_row, plan.tile_rows, plan.launches,
+                          phase, members);
+            }
+        }
+        // Shared expert on the owner (grouped kernel when served, else the exact block).
+        auto& owner_plan          = plans[owner];
+        const bool shared_grouped = grouped_kernel && tile_ok && em.shared_grouped &&
+                                    prefill_grouped_supported(shared[0], shared[1], shared[2]);
+        if (shared_grouped) {
+            const auto e = static_cast<std::uint32_t>(owner_plan.weights.size());
+            owner_plan.weights.push_back(shared);
+            owner_plan.first.push_back(0);
+            owner_plan.rows.push_back(columns);
+            owner_plan.gate.push_back(shared[0].qdata);
+            owner_plan.up.push_back(shared[1].qdata);
+            owner_plan.down.push_back(shared[2].qdata);
+            const std::array<std::uint32_t, 1> members{e};
+            add_tiles(owner_plan, owner_plan.shared_expert, owner_plan.shared_row,
+                      owner_plan.shared_rows, owner_plan.shared_launches, -1, members);
+            owner_plan.shared_column.resize(columns);
+            for (std::uint32_t column = 0; column < columns; ++column) {
+                owner_plan.shared_column[column] = static_cast<std::int32_t>(column);
+            }
+        } else {
+            owner_plan.any_exact = true;
+        }
+
+        // ---- packed plan upload ----------------------------------------------------------
+        for (std::size_t d = 0; d < count; ++d) {
+            if (!used_device[d]) { continue; }
+            auto& plan        = plans[d];
+            auto& scratch     = *em_scratch[d];
+            auto* host        = static_cast<std::byte*>(scratch.plan_host->data());
+            auto* device_base = static_cast<std::byte*>(scratch.plan.p);
+            std::size_t used  = 0;
+            const auto put    = [&](const void* data, std::size_t bytes) -> const void* {
+                used = (used + 255) / 256 * 256;
+                if (used + bytes > scratch.plan.bytes || used + bytes > scratch.plan_host->size()) {
+                    throw std::logic_error("DeepSeek expert-major prefill: plan exceeds scratch");
+                }
+                if (bytes) { std::memcpy(host + used, data, bytes); }
+                const void* target = device_base + used;
+                used += bytes;
+                return target;
+            };
+            const auto ints = [&](const std::vector<std::int32_t>& values) {
+                return static_cast<const std::int32_t*>(
+                    put(values.data(), values.size() * sizeof(std::int32_t)));
+            };
+            const auto pointers = [&](const std::vector<const void*>& values) {
+                return static_cast<const void* const*>(
+                    put(values.data(), values.size() * sizeof(void*)));
+            };
+            plan.d_tile_expert   = ints(plan.tile_expert);
+            plan.d_tile_row      = ints(plan.tile_row);
+            plan.d_tile_rows     = ints(plan.tile_rows);
+            plan.d_row_column    = ints(plan.row_column);
+            plan.d_shared_expert = ints(plan.shared_expert);
+            plan.d_shared_row    = ints(plan.shared_row);
+            plan.d_shared_rows   = ints(plan.shared_rows);
+            plan.d_shared_column = ints(plan.shared_column);
+            if (d == owner) { plan.d_slots = ints(layout.slot); }
+            plan.d_gate   = pointers(plan.gate);
+            plan.d_up     = pointers(plan.up);
+            plan.d_down   = pointers(plan.down);
+            auto& segment = *segments[d];
+            const DeviceGuard guard(segment.device.device);
+            if (em.profile) { CUDA_CHECK(cudaEventRecord(scratch.timing[0], segment.stream())); }
+            CUDA_CHECK(cudaMemcpyAsync(scratch.plan.p, host, used, cudaMemcpyHostToDevice,
+                                       segment.stream()));
+        }
+
+        // ---- CPU lane --------------------------------------------------------------------
+        const auto& cpu_lane = layout.lanes[count];
+        std::vector<double> cpu_seconds(cpu_lane.experts.size(), 0.0);
+        std::optional<CpuLaneJoin> cpu_join;
+        float* cpu_output = nullptr;
+        if (cpu_lane.rows) {
+            const auto input_bytes = std::size_t(columns) * hidden * 2;
+            if (!em_host_input || em_host_input->size() < input_bytes) {
+                em_host_input = std::make_unique<PinnedHostBuffer>(input_bytes);
+            }
+            const auto output_bytes = std::size_t(cpu_lane.rows) * row_bytes;
+            if (!em_host_output || em_host_output->size() < output_bytes) {
+                em_host_output = std::make_unique<PinnedHostBuffer>(output_bytes);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(em_host_input->data(), work.input.p, input_bytes,
+                                       cudaMemcpyDeviceToHost, local.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(local.stream()));
+            const auto* host_input = static_cast<const std::uint16_t*>(em_host_input->data());
+            em_packed.resize(std::size_t(cpu_lane.rows) * hidden);
+            for (std::uint32_t row = 0; row < cpu_lane.rows; ++row) {
+                std::copy_n(host_input +
+                                std::size_t(layout.column[cpu_lane.first_row + row]) * hidden,
+                            hidden, em_packed.data() + std::size_t(row) * hidden);
+            }
+            cpu_output   = static_cast<float*>(em_host_output->data());
+            auto& thread = local.cpu_lane();
+            thread.start([&, cpu_output] {
+                for (std::size_t n = 0; n < cpu_lane.experts.size(); ++n) {
+                    const auto index    = cpu_lane.experts[n];
+                    const auto& item    = held[index];
+                    const auto row      = layout.expert_row[index] - cpu_lane.first_row;
+                    const auto elements = std::size_t(item.rows) * hidden;
+                    const auto begin    = std::chrono::steady_clock::now();
+                    cpu::canonical_expert_avx2(
+                        item.host[0], item.host[1], item.host[2],
+                        std::span<const std::uint16_t>(em_packed).subspan(
+                            std::size_t(row) * hidden, elements),
+                        std::span<float>(cpu_output + std::size_t(row) * hidden, elements),
+                        item.rows, c.swiglu_limit, local.options.cpu_miss.workers,
+                        local.options.cpu_miss.fast_blocks);
+                    cpu_seconds[n] = std::chrono::duration<double>(
+                                         std::chrono::steady_clock::now() - begin)
+                                         .count();
+                }
+            });
+            cpu_join.emplace(thread);
+        }
+
+        // ---- GPU lanes -------------------------------------------------------------------
+        const auto launch_grouped = [&](LanePlan& plan, const Launch& launch, const void* xq,
+                                        void* mid, float* out, bool shared_tiles,
+                                        cudaStream_t stream) {
+            PrefillGroupedLaunch grouped;
+            grouped.tile_expert = shared_tiles ? plan.d_shared_expert : plan.d_tile_expert;
+            grouped.tile_row    = shared_tiles ? plan.d_shared_row : plan.d_tile_row;
+            grouped.tile_rows   = shared_tiles ? plan.d_shared_rows : plan.d_tile_rows;
+            grouped.row_column  = shared_tiles ? plan.d_shared_column : plan.d_row_column;
+            grouped.gate        = plan.d_gate;
+            grouped.up          = plan.d_up;
+            grouped.down        = plan.d_down;
+            grouped.tile_begin  = launch.tile_begin;
+            grouped.tiles       = launch.tiles;
+            grouped.gate_format = launch.gate;
+            grouped.down_format = launch.down;
+            prefill_grouped_experts(grouped, xq, mid, out, int(hidden), width, c.swiglu_limit,
+                                    em.tile_tokens, em.down_rows, stream);
+        };
+        auto* routed = static_cast<float*>(work.routed.p);
+        // Remote inputs leave before the owner's own expert work is enqueued on its stream.
+        for (std::size_t d = 0; d < count; ++d) {
+            if (!used_device[d] || d == owner) { continue; }
+            bulk(owner, d).transfer(work.input.p, em_scratch[d]->input.p,
+                                    std::size_t(columns) * hidden * 2, segments[owner]->stream(),
+                                    segments[d]->stream());
+            handoff_bytes += std::size_t(columns) * hidden * 2;
+        }
+        for (std::size_t d = 0; d < count; ++d) {
+            if (!used_device[d]) { continue; }
+            auto& plan       = plans[d];
+            auto& scratch    = *em_scratch[d];
+            auto& segment    = *segments[d];
+            const auto& lane = layout.lanes[d];
+            const DeviceGuard guard(segment.device.device);
+            segment.device.bind_to_current_thread();
+            const auto stream = segment.stream();
+            const void* input = work.input.p;
+            float* out        = routed + std::size_t(lane.first_row) * hidden;
+            if (d != owner) {
+                input = scratch.input.p;
+                out   = static_cast<float*>(scratch.rows.p);
+                em_stats.remote_rows += lane.rows;
+            }
+            if (plan.any_grouped || (d == owner && shared_grouped)) {
+                prefill_quantize_input(input, int(hidden), int(columns), scratch.xq.p, stream);
+            }
+            std::optional<SegmentExecution::PromptTiles> tiles;
+            if (plan.any_exact) {
+                segment.workspace.reset();
+                tiles = segment.prompt_tiles();
+            }
+            if (d == owner) {
+                if (shared_grouped) {
+                    for (const auto& launch : plan.shared_launches) {
+                        launch_grouped(plan, launch, scratch.xq.p, scratch.mid.p,
+                                       static_cast<float*>(work.result.p), true, stream);
+                    }
+                } else {
+                    segment.prompt_shared(*tiles, work.input.p, work.result.p, columns, shared);
+                }
+            }
+            const auto run_exact = [&](std::size_t e) {
+                const auto& w = plan.weights[e];
+                const ExpertBlock block(w[0], w[1], w[2], c.swiglu_limit,
+                                        segment.options.fast_experts);
+                const auto tile_columns = SegmentExecution::prompt_tile;
+                for (std::uint32_t begin = 0; begin < plan.rows[e]; begin += tile_columns) {
+                    const auto n = std::min(tile_columns, plan.rows[e] - begin);
+                    prefill_gather_columns(input, hidden * 2, tiles->input.data, hidden * 2,
+                                           hidden * 2, plan.d_row_column + plan.first[e] + begin,
+                                           int(n), stream);
+                    auto batch       = tiles->input.slice(1, 0, int(n));
+                    auto gates       = tiles->gate_up.slice(1, 0, int(n));
+                    auto activations = tiles->activation.slice(1, 0, int(n));
+                    Tensor result(out + std::size_t(plan.first[e] + begin) * hidden, DType::FP32,
+                                  {int(hidden), int(n)});
+                    block.execute(batch, gates, activations, result, stream,
+                                  segment.options.gemv_v2_mode);
+                }
+            };
+            const auto run_phase = [&](int phase) {
+                for (const auto& launch : plan.launches) {
+                    if (launch.phase == phase) {
+                        launch_grouped(plan, launch, scratch.xq.p, scratch.mid.p, out, false,
+                                       stream);
+                    }
+                }
+                for (std::size_t e = 0; e < plan.item.size(); ++e) {
+                    if (plan.phase[e] == phase && !plan.grouped[e]) { run_exact(e); }
+                }
+            };
+            for (std::size_t e = 0; e < plan.item.size(); ++e) {
+                ++(plan.grouped[e] ? em_stats.grouped[d] : em_stats.exact[d]);
+                if (plan.phase[e] < 0) {
+                    ++(held[plan.item[e]].vram == int(owner) ? em_stats.vram
+                                                             : em_stats.remote_vram);
+                }
+            }
+            run_phase(-1);
+            auto* staging     = static_cast<std::byte*>(scratch.staging.p);
+            const auto upload = [&](std::uint32_t batch) {
+                const auto half = batch % 2;
+                if (batch >= 2) {
+                    CUDA_CHECK(cudaStreamWaitEvent(scratch.copy, scratch.consumed[half], 0));
+                }
+                for (std::size_t e = 0; e < plan.item.size(); ++e) {
+                    if (plan.phase[e] != static_cast<int>(batch)) { continue; }
+                    const auto& item = held[plan.item[e]];
+                    CUDA_CHECK(cudaMemcpyAsync(staging + half * plan.half + plan.offset[e],
+                                               item.host_bytes, item.bytes,
+                                               cudaMemcpyHostToDevice, scratch.copy));
+                    ++em_stats.uploaded[d];
+                    em_stats.upload_bytes[d] += item.bytes;
+                }
+                CUDA_CHECK(cudaEventRecord(scratch.uploaded[half], scratch.copy));
+            };
+            if (plan.batches) {
+                if (em.profile) { CUDA_CHECK(cudaEventRecord(scratch.timing[2], scratch.copy)); }
+                upload(0);
+                for (std::uint32_t batch = 0; batch < plan.batches; ++batch) {
+                    if (batch + 1 < plan.batches) { upload(batch + 1); }
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, scratch.uploaded[batch % 2], 0));
+                    run_phase(static_cast<int>(batch));
+                    CUDA_CHECK(cudaEventRecord(scratch.consumed[batch % 2], stream));
+                }
+                if (em.profile) { CUDA_CHECK(cudaEventRecord(scratch.timing[3], scratch.copy)); }
+            }
+            if (em.profile) { CUDA_CHECK(cudaEventRecord(scratch.timing[1], stream)); }
+            if (d != owner && lane.rows) {
+                bulk(d, owner).transfer(scratch.rows.p,
+                                        routed + std::size_t(lane.first_row) * hidden,
+                                        std::size_t(lane.rows) * row_bytes, stream,
+                                        segments[owner]->stream());
+                handoff_bytes += std::size_t(lane.rows) * row_bytes;
+            }
+            segment.device.flush(); // WDDM: submit now, the host may wait on the CPU lane next
+        }
+
+        // ---- CPU rows, combine -----------------------------------------------------------
+        local.device.bind_to_current_thread();
+        if (cpu_join) {
+            const auto waited = std::chrono::steady_clock::now();
+            cpu_join->wait();
+            em_stats.cpu_wait_seconds +=
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - waited).count();
+            for (const auto value : cpu_seconds) { em_stats.cpu_seconds += value; }
+            CUDA_CHECK(cudaMemcpyAsync(routed + std::size_t(cpu_lane.first_row) * hidden,
+                                       cpu_output, std::size_t(cpu_lane.rows) * row_bytes,
+                                       cudaMemcpyHostToDevice, local.stream()));
+            em_stats.cpu += cpu_lane.experts.size();
+            em_stats.cpu_rows += cpu_lane.rows;
+        }
+        prefill_routed_combine(static_cast<float*>(work.result.p), routed,
+                               static_cast<const float*>(work.weights.p), owner_plan.d_slots,
+                               int(hidden), int(columns), int(top_k), local.stream());
+        const auto synced = std::chrono::steady_clock::now();
+        settle.run();
+        em_stats.sync_seconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - synced).count();
+        if (em.profile) {
+            for (std::size_t d = 0; d < count; ++d) {
+                if (!used_device[d]) { continue; }
+                const DeviceGuard guard(segments[d]->device.device);
+                auto& scratch = *em_scratch[d];
+                float ms      = 0;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, scratch.timing[0], scratch.timing[1]));
+                em_stats.gpu_ms[d] += ms;
+                if (plans[d].batches) {
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, scratch.timing[2], scratch.timing[3]));
+                    em_stats.upload_ms[d] += ms;
+                }
+            }
+        }
+        ++em_stats.layers;
+        em_stats.experts += held.size();
+        em_stats.rows += layout.rows;
+        em_stats.moe_seconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        local.device.bind_to_current_thread();
+    }
+    // ---- end expert-major prefill MoE ---------------------------------------------------------
+
     std::vector<float> prefill(std::span<const std::int32_t> tokens,
                                std::vector<std::vector<float>>* all_logits) {
         poisoned           = true;
@@ -5567,11 +6524,16 @@ struct Program::Impl {
                              HandoffKind::boundary);
                     import_sources(index, next, next + static_cast<std::uint32_t>(tokens.size()));
                 }
+                const bool expert_major = em_chunk && !all_logits;
                 segment.run_prompt(*frames[index], tokens,
                                    local_profile_prefill || index == worker ||
-                                       local_prefill_chunk,
+                                       local_prefill_chunk || expert_major,
                                    phase,
                                    [&](std::uint32_t layer, SegmentExecution::PromptMoe& moe) {
+                                       if (expert_major) {
+                                           prompt_moe_expert_major(index, layer, moe);
+                                           return;
+                                       }
                                        prompt_moe(index, worker, layer, moe, all_logits != nullptr);
                                    });
                 segment.check_finite();
@@ -6425,6 +7387,9 @@ std::vector<float> Program::prefill_impl(std::span<const std::int32_t> tokens,
                 geometry.attention_scratch_bytes_per_column, readout_bytes);
         }
         const bool local_moe = all_logits != nullptr || impl_->options.toggles.prefill_local_moe;
+        // Expert-major MoE (ProgramToggles::prefill_expert_major): owner-routed storage on every
+        // segment plus its scratch (em_memory) in the plan; no borrowed shared weights.
+        const bool expert_major = impl_->expert_major_enabled(all_logits != nullptr);
         std::uint64_t shared_bytes = 0;
         for (std::size_t index = 0; index < impl_->segments.size(); ++index) {
             if (index == worker) { continue; }
@@ -6462,13 +7427,25 @@ std::vector<float> Program::prefill_impl(std::span<const std::int32_t> tokens,
                                    segment.workspace.capacity(),
                                    prefill_memory_detail::add(tap_bytes, finite_bytes),
                                    is_worker ? shared_bytes : 0});
+                if (expert_major) {
+                    const auto [fixed, per_column] = impl_->em_memory(index);
+                    devices.back().unallocated_persistent_bytes = prefill_memory_detail::add(
+                        devices.back().unallocated_persistent_bytes, fixed);
+                    devices.back().extra_bytes_per_column = per_column;
+                    devices.back().borrowed_shared_weights_bytes = 0;
+                }
             }
             const auto remaining = static_cast<std::uint32_t>(tokens.size() - begin);
             auto plan            = plan_prefill_memory(
                 geometry, devices, remaining,
                 {impl_->options.prefill_headroom_bytes, impl_->options.prefill_scratch_bytes});
             impl_->local_prefill_chunk = false;
-            if (local_moe) {
+            if (expert_major) {
+                plan = plan_prefill_memory(
+                    geometry, devices, remaining,
+                    {impl_->options.prefill_headroom_bytes, impl_->options.prefill_scratch_bytes,
+                     true});
+            } else if (local_moe) {
                 auto local_devices = devices;
                 for (auto& device : local_devices) { device.borrowed_shared_weights_bytes = 0; }
                 const auto local = plan_prefill_memory(
@@ -6485,13 +7462,14 @@ std::vector<float> Program::prefill_impl(std::span<const std::int32_t> tokens,
                     std::fprintf(stderr,
                                  "deepseek_prefill_plan begin=%zu remaining=%zu chunk=%u "
                                  "device=%d budget_bytes=%llu fixed_bytes=%llu "
-                                 "bytes_per_column=%llu column_capacity=%llu local_moe=%d\n",
+                                 "bytes_per_column=%llu column_capacity=%llu local_moe=%d "
+                                 "expert_major=%d\n",
                                  begin, tokens.size() - begin, plan.chunk_columns, memory.device,
                                  static_cast<unsigned long long>(memory.budget_bytes),
                                  static_cast<unsigned long long>(memory.fixed_bytes),
                                  static_cast<unsigned long long>(memory.bytes_per_column),
                                  static_cast<unsigned long long>(memory.column_capacity),
-                                 impl_->local_prefill_chunk ? 1 : 0);
+                                 impl_->local_prefill_chunk ? 1 : 0, expert_major ? 1 : 0);
                 }
                 std::fflush(stderr);
             }
@@ -6505,7 +7483,30 @@ std::vector<float> Program::prefill_impl(std::span<const std::int32_t> tokens,
             for (auto& segment : impl_->segments) {
                 if (segment->residency) { segment->residency->begin_round(); }
             }
-            result = impl_->prefill(tokens.subspan(begin, plan.chunk_columns), all_logits);
+            std::vector<ProgramStats> chunk_counters;
+            const auto chunk_started = std::chrono::steady_clock::now();
+            if (expert_major) {
+                for (const auto& segment : impl_->segments) {
+                    chunk_counters.push_back(segment->counters);
+                }
+                impl_->em_begin(plan.chunk_columns);
+                try {
+                    result = impl_->prefill(tokens.subspan(begin, plan.chunk_columns), all_logits);
+                } catch (...) {
+                    impl_->em_end();
+                    throw;
+                }
+                impl_->em_end();
+                if (impl_->options.toggles.prefill_em.profile || impl_->options.profile) {
+                    impl_->em_report(begin, plan.chunk_columns,
+                                     std::chrono::duration<double>(
+                                         std::chrono::steady_clock::now() - chunk_started)
+                                         .count(),
+                                     chunk_counters);
+                }
+            } else {
+                result = impl_->prefill(tokens.subspan(begin, plan.chunk_columns), all_logits);
+            }
             impl_->local_prefill_chunk = false;
             for (auto& segment : impl_->segments) {
                 ++segment->counters.prefill_chunks;

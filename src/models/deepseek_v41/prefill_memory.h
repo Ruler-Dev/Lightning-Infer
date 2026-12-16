@@ -27,6 +27,9 @@ struct PrefillMemoryDevice {
     std::uint64_t resident_worker_workspace_bytes = 0;
     std::uint64_t unallocated_persistent_bytes = 0;
     std::uint64_t borrowed_shared_weights_bytes = 0;
+    // Scratch of the expert-major prefill MoE (ProgramToggles::prefill_expert_major) per chunk
+    // column on this device (Q8_1 activations, SwiGLU rows, remote input and rows); 0 otherwise.
+    std::uint64_t extra_bytes_per_column = 0;
 };
 
 struct PrefillMemoryOptions {
@@ -223,7 +226,7 @@ inline PrefillMemoryPlan plan_prefill_memory(const PrefillMemoryGeometry& geomet
         }
         plan.bytes_per_column = add(
             add(plan.retained_frames_bytes_per_column, plan.peak_moe_bytes_per_column),
-            geometry.attention_scratch_bytes_per_column);
+            add(geometry.attention_scratch_bytes_per_column, device.extra_bytes_per_column));
         plan.column_capacity = plan.budget_bytes > plan.fixed_bytes
                                    ? (plan.budget_bytes - plan.fixed_bytes) / plan.bytes_per_column
                                    : 0;

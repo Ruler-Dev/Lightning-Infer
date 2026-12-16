@@ -56,6 +56,44 @@ enum class FastLayerBit : std::uint32_t {
     engram_gemv    = 1U << 7, // Engram projection on GEMV v2
 };
 
+// Expert-major prefill MoE tunables (ProgramToggles::prefill_expert_major); environment keys
+// INFERNIX_DEEPSEEK_PREFILL_EM_*. Rates only steer the placement (prefill_expert_major.h); they
+// never change a value. Per-device arrays are indexed by segment; 0 = default.
+struct PrefillExpertMajorOptions {
+    static constexpr std::size_t max_devices = 8;
+    // CPU lane: host experts may run on the CPU (canonical_expert_avx2 with the decode CPU
+    // kernel and workers). _CPU (default 1).
+    bool cpu = true;
+    // CPU expert seconds per job row; 0: 0.28 ms x 11 / workers (ggml, 5900X, measured
+    // 2026-12-16: linear in the rows from T = 1). _CPU_ROW_US.
+    double cpu_row_seconds = 0;
+    // A GPU with a faster host link than the layer's owner computes host experts of that layer
+    // (input and FP32 result rows cross the owner's link). _REMOTE (default 1).
+    bool remote = true;
+    // Remote row buffer of such a GPU, in rows per chunk column (of top_k): bounds the rows it
+    // computes for one layer of another segment. _REMOTE_ROWS (0..top_k, default 3).
+    std::uint32_t remote_rows_per_column = 3;
+    // Grouped kernel seconds per job row; 0: 5 us (GeForce) / 10 us (PRO), plus a fixed 10 / 15 us
+    // per expert (tile 4, measured 2026-12-16 on the RTX 5080 / RTX PRO 4000). _GPU_ROW_US[_n].
+    std::array<double, max_devices> gpu_row_seconds{};
+    // Host -> device bytes/s; 0: CPU_MISS PCIE_BYTES_PER_SECOND[_n], else 3.1e9 (PRO) / 25e9.
+    // _LINK_GBPS[_n].
+    std::array<double, max_devices> link_bytes_per_second{};
+    // Staging ring per uploading GPU (two halves; batches of uploaded experts). _STAGING_MIB.
+    std::uint64_t staging_bytes = 256ULL << 20;
+    // Rows of one expert per CTA (4 | 8) and down-kernel output rows per half-warp (1 | 2 | 4).
+    // _TILE, _DOWN_ROWS.
+    int tile_tokens = 4; // 8 measured 1.5-2x slower (register pressure)
+    int down_rows   = 1;
+    // GPU expert kernel: -1 auto (grouped ds4 kernels when INFERNIX_DEEPSEEK_DS4_EXPERTS=1, else
+    // the exact ExpertBlock path), 0 exact, 1 grouped. _KERNEL = auto | exact | ds4.
+    int gpu_kernel = -1;
+    // Shared expert through the grouped kernel too (grouped kernel only). _SHARED (default 1).
+    bool shared_grouped = true;
+    // One deepseek_prefill_em line per chunk (also with INFERNIX_DEEPSEEK_PROFILE). _PROFILE.
+    bool profile = true;
+};
+
 struct ProgramToggles {
     // timed() scopes record CUDA event pairs that are read once per step/prefill instead of
     // synchronizing the device twice per scope (INFERNIX_DEEPSEEK_EVENT_PROFILE).
@@ -146,12 +184,28 @@ struct ProgramToggles {
     // INFERNIX_DEEPSEEK_FAST_LAYER_MASK (decimal or 0x hex, default all): the fusions of
     // fast_layer that are used, one FastLayerBit each (bisection of the fast layer).
     std::uint32_t fast_layer_mask = 0xFFFFFFFFu;
+    // INFERNIX_DEEPSEEK_FAST_LAYER_CHECK=1 (debug, synchronizes): every fast sparse_mqa (0x10)
+    // is shadowed by the reference (sparse_mqa + output rope/round into separate buffers) and
+    // compared bitwise; mismatches are logged (`fast_layer_check` lines) and the first one's
+    // inputs are written to INFERNIX_DEEPSEEK_FAST_LAYER_CHECK_DUMP (a directory), if set.
+    bool fast_layer_check = false;
     // Engram rows that miss the hot-row cache are read with unbuffered reads of exactly their 4 KiB
     // pages at queue depth (EngramDirectReader) instead of page faults on the file mapping; in
     // decode the reads of every Engram layer start at step start and each layer waits for its own
     // rows, in prefill every column's rows are gathered in one batch per layer when the prompt
     // pass starts (INFERNIX_DEEPSEEK_ENGRAM_DIRECT). Same bytes.
     bool engram_direct = false;
+    // Expert-major prefill MoE (Program::prefill without verification logits;
+    // INFERNIX_DEEPSEEK_PREFILL_EXPERT_MAJOR, default 0). Per layer of a chunk: every routed
+    // expert of the union is computed once over all its columns; a VRAM expert on the GPU that
+    // holds it (never moved, never peer-copied), every other expert either uploaded once from its
+    // RAM frame into a staging ring of a GPU (the owner's or a faster-link GPU's) or computed on
+    // the CPU from its RAM frame, by a deterministic cost model (prefill_expert_major.h); nothing
+    // is promoted, demoted or read from the source unless no tier holds it. GPU experts use the
+    // grouped ds4 kernels (each row equal to the decode ds4 kernel's) or the exact ExpertBlock
+    // path; the combine keeps the route order. See PrefillExpertMajorOptions.
+    bool prefill_expert_major = false;
+    PrefillExpertMajorOptions prefill_em;
 
     void validate_attention_batch_fp64(bool prefill_batch, bool fp64_partitioned,
                                        bool fp32) const {

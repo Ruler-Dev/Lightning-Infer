@@ -68,6 +68,16 @@ infernix_add_test(infernix_deepseek_v41_expert_reuse_policy_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_reuse_policy.cpp")
 infernix_add_test(infernix_deepseek_v41_prefill_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_plan.cpp")
+# Expert-major prefill MoE placement and packing (INFERNIX_DEEPSEEK_PREFILL_EXPERT_MAJOR): host only.
+infernix_add_test(infernix_deepseek_v41_prefill_expert_major_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_expert_major.cpp")
+# Expert-major grouped kernels vs ds4_routed_experts (bitwise per row) and the route-order combine
+# vs manifold_hc_post; with --bench, microseconds per row on each GPU. Synthetic weights.
+infernix_add_test(infernix_deepseek_v41_prefill_experts_gpu_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_experts.cu"
+  LIBRARIES infernix_model_runtime infernix_deepseek_ds4_experts infernix_ops)
+set_tests_properties(infernix_deepseek_v41_prefill_experts_gpu_test PROPERTIES
+  LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 300)
 # Batched DSpark verification undo helpers (INFERNIX_DEEPSEEK_DSPARK_BATCHED): host only.
 infernix_add_test(infernix_deepseek_v41_verification_undo_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_verification_undo.cpp")

@@ -68,6 +68,12 @@ inline constexpr std::size_t kHcScratchBytes = 16 + 8192 * 4;
                                    const Tensor* epilogue_frequency, int rotary_dim,
                                    cudaStream_t stream);
 
+// Shadow check (ProgramToggles::fast_layer_check): counts the BF16 elements of `a` and `b`
+// (same element count, contiguous) whose bits differ into result[0] and the smallest differing
+// index into result[1] (result: two zeroed unsigned words; set result[1] to 0xFFFFFFFF first).
+[[nodiscard]] bool compare_bf16(const Tensor& a, const Tensor& b, unsigned* result,
+                                cudaStream_t stream);
+
 // The routed combine of one decode layer in one launch:
 //   for r in 0..count-1: ops::manifold_hc_post(columns[r], weights[r], one, 1, result);
 //   ops::manifold_hc_post(result, post, comb, streams, residual).

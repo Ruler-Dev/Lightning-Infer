@@ -1437,6 +1437,55 @@ void ExpertResidency::set_stage_skip(std::function<bool(std::uint32_t, std::uint
     impl_->stage_skip = std::move(held);
 }
 
+std::optional<ExpertResidency::PrefillLease>
+ExpertResidency::acquire_prefill(std::uint32_t layer, std::uint32_t expert, bool device) {
+    const auto selected = impl_->key(layer, expert);
+    const auto& record  = impl_->storage.expert(layer, expert);
+    PrefillLease result;
+    result.size   = impl_->sizes[selected];
+    result.device = device;
+    if (device) {
+        const auto lease = impl_->gpu_cache->acquire(selected);
+        if (!lease) { return std::nullopt; }
+        result.lease = *lease;
+        result.bytes = static_cast<const std::byte*>(impl_->resident.p) + lease->offset;
+    } else {
+        const auto lease = impl_->host_cache->lease_ready(selected);
+        if (!lease) { return std::nullopt; }
+        result.lease = *lease;
+        result.bytes = impl_->host_cache->bytes(*lease).data();
+    }
+    result.weights = impl_->weights(record, const_cast<std::byte*>(result.bytes));
+    return result;
+}
+
+void ExpertResidency::release_prefill(const PrefillLease& lease) {
+    if (lease.device) {
+        impl_->gpu_cache->release(lease.lease);
+    } else {
+        impl_->host_cache->release(lease.lease);
+    }
+}
+
+std::uint64_t ExpertResidency::expert_bytes(std::uint32_t layer, std::uint32_t expert) const {
+    return impl_->sizes[impl_->key(layer, expert)];
+}
+
+std::array<Weight, 3> ExpertResidency::weights_at(std::uint32_t layer, std::uint32_t expert,
+                                                  const void* base) const {
+    (void)impl_->key(layer, expert);
+    return impl_->weights(impl_->storage.expert(layer, expert), const_cast<void*>(base));
+}
+
+void ExpertResidency::read_prefill_source(std::uint32_t layer, std::uint32_t expert,
+                                          std::span<std::byte> destination) {
+    const auto selected = impl_->key(layer, expert);
+    if (destination.size() != impl_->sizes[selected]) {
+        throw std::invalid_argument("DeepSeek prefill source read: destination size");
+    }
+    impl_->host_cache->read_into(selected, destination);
+}
+
 ExpertTierUsage ExpertResidency::tier_usage() const {
     ExpertTierUsage result{impl_->counters.device_capacity, impl_->counters.host_capacity,
                            impl_->gpu_cache->classes(), impl_->host_cache->classes()};

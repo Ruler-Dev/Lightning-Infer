@@ -19,6 +19,8 @@ target_sources(infernix_deepseek_ds4_experts PRIVATE deepseek_v41/lane_gate.cu)
 target_sources(infernix_deepseek_ds4_experts PRIVATE deepseek_v41/verify_lean.cu)
 # Faster exact decode-layer attention/HC kernels (decode_layer_fast.h).
 target_sources(infernix_deepseek_ds4_experts PRIVATE deepseek_v41/decode_layer_fast.cu)
+# Expert-major prefill MoE kernels (ProgramToggles::prefill_expert_major).
+target_sources(infernix_deepseek_ds4_experts PRIVATE deepseek_v41/prefill_experts.cu)
 infernix_internal_includes(infernix_deepseek_ds4_experts)
 infernix_cuda_non_rdc_archive(infernix_deepseek_ds4_experts)
 target_include_directories(infernix_deepseek_ds4_experts PUBLIC

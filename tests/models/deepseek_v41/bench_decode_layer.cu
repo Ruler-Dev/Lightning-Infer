@@ -978,7 +978,100 @@ int kind_of(int layer) {
     return 6;
 }
 
-} // namespace
+// --replay DIR: one sparse_mqa call dumped by INFERNIX_DEEPSEEK_FAST_LAYER_CHECK_DUMP, run
+// through the reference (sparse_mqa FP32 + inverse rope + E4M3 round) and the fast kernel.
+int replay(const std::string& dir, int device) {
+    check(cudaSetDevice(device), "set device");
+    std::map<std::string, long long> meta;
+    {
+        std::ifstream f(dir + "/meta.txt");
+        std::string key;
+        long long value;
+        while (f >> key >> value) { meta[key] = value; }
+    }
+    const int heads = int(meta["heads"]), width = int(meta["width"]), ring = int(meta["ring"]),
+              selected_count = int(meta["selected"]), capacity = int(meta["capacity"]),
+              rotary = int(meta["rotary_dim"]), window_size = int(meta["window_size"]);
+    Device d;
+    auto load = [&](const char* name) { return read_file(dir + "/" + name); };
+    auto up = [&](const std::vector<std::uint8_t>& h) { return upload(d, h.data(), h.size()); };
+    const auto q_h = load("query.bin"), w_h = load("window.bin"), l_h = load("latents.bin"),
+               s_h = load("selected.bin"), k_h = load("sinks.bin"), f_h = load("freq.bin");
+    Tensor query(up(q_h), DType::BF16, {width, heads, 1});
+    Tensor window(up(w_h), DType::BF16, {width, ring, 1});
+    Tensor latents, selected;
+    if (selected_count) {
+        latents  = Tensor(up(l_h), DType::BF16, {width, capacity, 1});
+        selected = Tensor(up(s_h), DType::I32, {selected_count, 1});
+    }
+    Tensor sinks(up(k_h), DType::FP32, {heads});
+    Tensor freq(up(f_h), DType::FP32, {rotary / 2});
+    std::array<std::int32_t, 2> pos_seq{int(meta["position"]), int(meta["sequence"])};
+    auto* words = static_cast<std::int32_t*>(upload(d, pos_seq.data(), 8));
+    Tensor position(words, DType::I32, {1}), sequence(words + 1, DType::I32, {1});
+    auto make = [&] { return Tensor(d.get(std::size_t(heads) * width * 2), DType::BF16, {width, heads, 1}); };
+    auto reference = make(), bare_reference = make(), fast_out = make(), bare_fast = make();
+    const float scale = 1 / std::sqrt(float(width));
+    cudaStream_t stream{};
+    check(cudaStreamCreate(&stream), "stream");
+    ops::sparse_mqa(query, window, position, sequence, sinks, window_size,
+                    selected_count ? &latents : nullptr, selected_count ? &selected : nullptr,
+                    scale, reference, stream, ops::SparseMqaPrecision::fp32);
+    check(cudaMemcpyAsync(bare_reference.data, reference.data, reference.bytes(),
+                          cudaMemcpyDeviceToDevice, stream), "copy");
+    ops::rotary_tail(reference, position, freq, rotary, true, reference, stream);
+    Tensor flat(reference.data, DType::BF16, {width * heads, 1});
+    ops::block_float_round(flat, ops::BlockFloatRounding::E4M3_E8M0, flat, stream);
+    if (!fast::sparse_mqa_fp32(query, window, position, sequence, sinks, window_size,
+                               selected_count ? &latents : nullptr,
+                               selected_count ? &selected : nullptr, scale, fast_out, &freq,
+                               rotary, stream) ||
+        !fast::sparse_mqa_fp32(query, window, position, sequence, sinks, window_size,
+                               selected_count ? &latents : nullptr,
+                               selected_count ? &selected : nullptr, scale, bare_fast, nullptr,
+                               rotary, stream)) {
+        std::printf("replay: fast kernel not served\n");
+        return 1;
+    }
+    check(cudaStreamSynchronize(stream), "sync");
+    auto host = [&](const Tensor& t) {
+        std::vector<std::uint16_t> v(t.numel());
+        check(cudaMemcpy(v.data(), t.data, v.size() * 2, cudaMemcpyDeviceToHost), "down");
+        return v;
+    };
+    auto file16 = [&](const char* name) {
+        const auto b = load(name);
+        std::vector<std::uint16_t> v(b.size() / 2);
+        std::memcpy(v.data(), b.data(), v.size() * 2);
+        return v;
+    };
+    const auto ref = host(reference), bref = host(bare_reference), fst = host(fast_out),
+               bfst = host(bare_fast);
+    auto report = [&](const char* what, const std::vector<std::uint16_t>& a,
+                      const std::vector<std::uint16_t>& b) {
+        std::size_t differ = 0, first = a.size();
+        for (std::size_t i = 0; i < a.size() && i < b.size(); ++i) {
+            if (a[i] != b[i]) { ++differ; first = std::min(first, i); }
+        }
+        std::printf("%-34s differ=%zu", what, differ);
+        if (differ) {
+            std::printf(" first=%zu head=%zu feature=%zu a=0x%04x b=0x%04x", first, first / width,
+                        first % width, a[first], b[first]);
+        }
+        std::printf("\n");
+    };
+    std::printf("replay %s: position %lld selected %d ring %d capacity %d\n", dir.c_str(),
+                meta["position"], selected_count, ring, capacity);
+    report("fast vs reference (here)", fst, ref);
+    report("bare fast vs bare reference (here)", bfst, bref);
+    report("reference here vs dumped", ref, file16("reference.bin"));
+    report("fast here vs dumped", fst, file16("fast.bin"));
+    report("bare ref here vs dumped", bref, file16("bare_reference.bin"));
+    report("bare fast here vs dumped", bfst, file16("bare_fast.bin"));
+    return 0;
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
     try {
@@ -992,7 +1085,7 @@ int main(int argc, char** argv) {
         Bench bench;
         int iterations = 100;
         unsigned long long hold_ns = 3000000;
-        std::string dump, compare;
+        std::string dump, compare, replay_dir;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             auto next = [&]() -> std::string {
@@ -1017,6 +1110,8 @@ int main(int argc, char** argv) {
                 bench.mask = unsigned(std::stoul(next(), nullptr, 0));
             } else if (a == "--v2") {
                 bench.v2 = std::stoi(next());
+            } else if (a == "--replay") {
+                replay_dir = next();
             } else if (a == "--no-previous") {
                 bench.no_previous = std::stoi(next());
             } else if (a == "--realistic") {
@@ -1027,6 +1122,7 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument("unknown argument " + a);
             }
         }
+        if (!replay_dir.empty()) { return replay(replay_dir, bench.device); }
         bench.init();
         cudaDeviceProp prop{};
         check(cudaGetDeviceProperties(&prop, bench.device), "props");

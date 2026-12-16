@@ -431,6 +431,62 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         toggles.fast_layer        = flag("INFERNIX_DEEPSEEK_FAST_LAYER", false);
         // Unbuffered queue-depth Engram row reads (ProgramToggles::engram_direct).
         toggles.engram_direct     = flag("INFERNIX_DEEPSEEK_ENGRAM_DIRECT", false);
+        // Expert-major prefill MoE (ProgramToggles::prefill_expert_major) and its tunables.
+        toggles.prefill_expert_major = flag("INFERNIX_DEEPSEEK_PREFILL_EXPERT_MAJOR", false);
+        {
+            auto& em = toggles.prefill_em;
+            em.cpu   = flag("INFERNIX_DEEPSEEK_PREFILL_EM_CPU", em.cpu);
+            em.cpu_row_seconds =
+                real_value("INFERNIX_DEEPSEEK_PREFILL_EM_CPU_ROW_US", em.cpu_row_seconds * 1e6) *
+                1e-6;
+            em.remote = flag("INFERNIX_DEEPSEEK_PREFILL_EM_REMOTE", em.remote);
+            const auto remote_rows = unsigned_value("INFERNIX_DEEPSEEK_PREFILL_EM_REMOTE_ROWS",
+                                                    em.remote_rows_per_column);
+            if (remote_rows > 64) {
+                throw std::invalid_argument("DeepSeek PREFILL_EM_REMOTE_ROWS outside its domain");
+            }
+            em.remote_rows_per_column = static_cast<std::uint32_t>(remote_rows);
+            const auto default_row = real_value("INFERNIX_DEEPSEEK_PREFILL_EM_GPU_ROW_US", 0);
+            const auto default_link = real_value("INFERNIX_DEEPSEEK_PREFILL_EM_LINK_GBPS", 0);
+            for (std::size_t device = 0; device < em.gpu_row_seconds.size(); ++device) {
+                const auto suffix = "_" + std::to_string(device);
+                em.gpu_row_seconds[device] =
+                    real_value("INFERNIX_DEEPSEEK_PREFILL_EM_GPU_ROW_US" + suffix, default_row) *
+                    1e-6;
+                em.link_bytes_per_second[device] =
+                    real_value("INFERNIX_DEEPSEEK_PREFILL_EM_LINK_GBPS" + suffix, default_link) *
+                    1e9;
+            }
+            const auto staging_mib = unsigned_value("INFERNIX_DEEPSEEK_PREFILL_EM_STAGING_MIB",
+                                                    em.staging_bytes >> 20);
+            const auto tile = unsigned_value("INFERNIX_DEEPSEEK_PREFILL_EM_TILE", em.tile_tokens);
+            const auto down = unsigned_value("INFERNIX_DEEPSEEK_PREFILL_EM_DOWN_ROWS", em.down_rows);
+            if (em.cpu_row_seconds < 0 || staging_mib < 32 || staging_mib > 4096 ||
+                (tile != 4 && tile != 8) || (down != 1 && down != 2 && down != 4) ||
+                std::any_of(em.gpu_row_seconds.begin(), em.gpu_row_seconds.end(),
+                            [](double value) { return value < 0; }) ||
+                std::any_of(em.link_bytes_per_second.begin(), em.link_bytes_per_second.end(),
+                            [](double value) { return value < 0; })) {
+                throw std::invalid_argument("DeepSeek PREFILL_EM option outside its domain");
+            }
+            em.staging_bytes = staging_mib << 20;
+            em.tile_tokens   = static_cast<int>(tile);
+            em.down_rows     = static_cast<int>(down);
+            if (const auto kernel = environment("INFERNIX_DEEPSEEK_PREFILL_EM_KERNEL")) {
+                if (*kernel == "auto") {
+                    em.gpu_kernel = -1;
+                } else if (*kernel == "exact") {
+                    em.gpu_kernel = 0;
+                } else if (*kernel == "ds4") {
+                    em.gpu_kernel = 1;
+                } else {
+                    throw std::invalid_argument(
+                        "DeepSeek PREFILL_EM_KERNEL must be auto, exact or ds4");
+                }
+            }
+            em.shared_grouped = flag("INFERNIX_DEEPSEEK_PREFILL_EM_SHARED", em.shared_grouped);
+            em.profile        = flag("INFERNIX_DEEPSEEK_PREFILL_EM_PROFILE", em.profile);
+        }
         if (const auto text = environment("INFERNIX_DEEPSEEK_FAST_LAYER_MASK")) {
             // decimal or 0x-prefixed hexadecimal FastLayerBit mask
             const bool hex = text->size() > 2 && (*text)[0] == '0' &&
@@ -445,6 +501,7 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
             }
             toggles.fast_layer_mask = mask;
         }
+        toggles.fast_layer_check = flag("INFERNIX_DEEPSEEK_FAST_LAYER_CHECK", false);
         // Decode-shaped batched verification (ProgramToggles::verify_lean).
         toggles.verify_lean       = flag("INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN", false);
         toggles.verify_lean_column_attention =
@@ -554,19 +611,24 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "GEMV_V2",          "ATTENTION_FP64_PARTITIONED", "ATTENTION_FP32", "DSPARK_ACTIVE", "DSPARK_FIXED_WINDOW",
         "DSPARK_UPLOAD_PIPELINE", "CPU_GGML", "DSPARK_BATCHED", "DSPARK_MIN_CONFIDENCE",
         "LOOKUP_DRAFT", "LOOKUP_NGRAM", "LOOKUP_MAX", "DSPARK_MAX_DRAFTS"};
-    static constexpr std::array<std::string_view, 12> per_segment{
+    static constexpr std::array<std::string_view, 14> per_segment{
         "CPU_MISS",   "CPU_WORKERS", "CPU_FAST_BLOCKS",          "CPU_GFLOPS",           "GPU_GFLOPS",
         "CPU_LOAD",   "CPU_MARGIN",  "CPU_CALIBRATION_INTERVAL", "PCIE_BYTES_PER_SECOND",
-        "CPU_BYTES_PER_SECOND", "CPU_HOST_UPLOAD_ADVANTAGE", "HOST_SPLIT_UPLOAD"};
+        "CPU_BYTES_PER_SECOND", "CPU_HOST_UPLOAD_ADVANTAGE", "HOST_SPLIT_UPLOAD",
+        "PREFILL_EM_GPU_ROW_US", "PREFILL_EM_LINK_GBPS"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 20> schedule{
+    static constexpr std::array<std::string_view, 32> schedule{
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
         "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
         "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64", "LEAN_DECODE",
         "DSPARK_VERIFY_OVERLAP", "SYNC_LEAN", "DSPARK_VERIFY_LEAN",
         "DSPARK_VERIFY_LEAN_COLUMN_ATTENTION", "LANE_PREFETCH", "FAST_LAYER",
-        "FAST_LAYER_MASK", "ENGRAM_DIRECT"};
+        "FAST_LAYER_MASK", "ENGRAM_DIRECT", "FAST_LAYER_CHECK", "PREFILL_EXPERT_MAJOR",
+        "PREFILL_EM_CPU", "PREFILL_EM_CPU_ROW_US", "PREFILL_EM_REMOTE", "PREFILL_EM_REMOTE_ROWS",
+        "PREFILL_EM_STAGING_MIB",
+        "PREFILL_EM_TILE", "PREFILL_EM_DOWN_ROWS", "PREFILL_EM_KERNEL", "PREFILL_EM_SHARED",
+        "PREFILL_EM_PROFILE"};
     if (std::find(schedule.begin(), schedule.end(), key) != schedule.end()) { return true; }
     for (const auto name : per_segment) {
         if (key == name) { return true; }

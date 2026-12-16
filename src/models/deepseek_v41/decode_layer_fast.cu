@@ -616,6 +616,18 @@ __global__ void __launch_bounds__(kMqaWarps * 32, 1) mqa_kernel(MqaArgs args) {
     }
 }
 
+// ---- shadow check ---------------------------------------------------------------------------
+__global__ void compare_kernel(const std::uint16_t* a, const std::uint16_t* b, std::int64_t n,
+                               unsigned* result) {
+    for (auto i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += std::int64_t(gridDim.x) * blockDim.x) {
+        if (a[i] != b[i]) {
+            atomicAdd(result, 1U);
+            atomicMin(result + 1, unsigned(i));
+        }
+    }
+}
+
 // ---- routed combine -------------------------------------------------------------------------
 struct CombineArgs {
     const float* columns[kMaxCombineColumns];
@@ -869,6 +881,20 @@ bool routed_combine(const float* const* columns, int count, const Tensor& weight
     args.hidden   = hidden;
     const int blocks = std::min((hidden + 255) / 256, 1024);
     combine_kernel<<<blocks, 256, 0, stream>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool compare_bf16(const Tensor& a, const Tensor& b, unsigned* result, cudaStream_t stream) {
+    if (a.data == nullptr || b.data == nullptr || a.dtype != DType::BF16 ||
+        b.dtype != DType::BF16 || a.numel() != b.numel() || !a.is_contiguous() ||
+        !b.is_contiguous() || result == nullptr) {
+        return false;
+    }
+    const auto n = std::int64_t(a.numel());
+    compare_kernel<<<int(std::min<std::int64_t>((n + 255) / 256, 1024)), 256, 0, stream>>>(
+        static_cast<const std::uint16_t*>(a.data), static_cast<const std::uint16_t*>(b.data), n,
+        result);
     CUDA_CHECK(cudaGetLastError());
     return true;
 }

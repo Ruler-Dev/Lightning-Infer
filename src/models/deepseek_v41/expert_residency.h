@@ -7,6 +7,7 @@
 
 #include <array>
 #include <optional>
+#include <span>
 #include <functional>
 #include <memory>
 
@@ -214,6 +215,31 @@ public:
     std::size_t wait_staged_any(std::uint32_t layer, std::span<const std::uint32_t> experts);
     // Extra holder test for stage_misses (e.g. another segment's tiers in non-exclusive mode).
     void set_stage_skip(std::function<bool(std::uint32_t, std::uint32_t)> held_elsewhere);
+
+    // ---- expert-major prefill (ProgramToggles::prefill_expert_major) ------------------------
+    // Read-only leases: no tier move, no ranking update, no statistic. `device` asks for the
+    // VRAM frame (device pointers on this residency's device), otherwise a ready RAM frame
+    // (host pointers; pinned unless the block fell back to pageable memory). Nothing is read
+    // from the source. Release every lease (release_prefill) once the work reading it completed.
+    struct PrefillLease {
+        std::array<Weight, 3> weights{};
+        const std::byte* bytes = nullptr; // the expert's packed gate | up | down bytes
+        std::uint64_t size     = 0;       // expert_bytes()
+        bool device            = false;
+        ExpertClassCache::Lease lease{};
+    };
+    std::optional<PrefillLease> acquire_prefill(std::uint32_t layer, std::uint32_t expert,
+                                                bool device);
+    void release_prefill(const PrefillLease& lease);
+    // Bytes of the expert's packed frame (gate | up | down).
+    std::uint64_t expert_bytes(std::uint32_t layer, std::uint32_t expert) const;
+    // The expert's weights as they sit in a packed copy at `base` (e.g. a staging upload).
+    std::array<Weight, 3> weights_at(std::uint32_t layer, std::uint32_t expert,
+                                     const void* base) const;
+    // Reads an expert that no tier holds (a peer RAM copy first, else the original GGUF) into
+    // `destination` (expert_bytes() bytes). No tier change.
+    void read_prefill_source(std::uint32_t layer, std::uint32_t expert,
+                             std::span<std::byte> destination);
 
 private:
     struct Impl;
