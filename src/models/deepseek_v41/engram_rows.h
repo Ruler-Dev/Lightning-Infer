@@ -21,8 +21,11 @@ public:
 
     class Workspace {
     public:
+        // `row_stride`: bytes kept per cached row (at least the EngramRows' row_bytes(); the
+        // default fits every format). An entry costs row_stride + 16 bytes.
         explicit Workspace(std::size_t max_rows,
-                           std::size_t hot_cache_bytes = default_hot_cache_bytes);
+                           std::size_t hot_cache_bytes = default_hot_cache_bytes,
+                           std::size_t row_stride      = max_row_bytes);
 
         struct Counters {
             std::uint64_t rows = 0, blocks = 0, bytes = 0;
@@ -31,13 +34,19 @@ public:
             // block in finish() and the seconds blocked there.
             std::uint64_t direct_rows = 0, direct_gathers = 0, direct_blocked = 0;
             double direct_wait_seconds = 0;
+            // Speculative prefetches (prefetch/harvest): rows requested (hot-cache misses),
+            // rows inserted into the hot cache, prefetches dropped unfinished.
+            std::uint64_t prefetch_rows = 0, prefetch_inserted = 0, prefetch_dropped = 0;
+            // Hot rows loaded from a state file (load_hot).
+            std::uint64_t loaded_rows = 0;
         };
 
         [[nodiscard]] const Counters& counters() const noexcept { return counters_; }
 
         [[nodiscard]] std::size_t hot_cache_bytes() const noexcept {
-            return hot_rows_.capacity() * sizeof(HotRow);
+            return hot_rows_.size() * (sizeof(HotRow) + row_stride_);
         }
+        [[nodiscard]] std::size_t row_stride() const noexcept { return row_stride_; }
 
         [[nodiscard]] std::size_t hot_rows_capacity() const noexcept { return hot_rows_.size(); }
 
@@ -49,12 +58,20 @@ public:
             std::uint32_t layer = 0;
             std::uint8_t age    = 0;
             bool valid          = false;
-            std::array<std::byte, max_row_bytes> bytes{};
         };
 
+        std::byte* bytes_of(const HotRow* entry) noexcept {
+            return hot_bytes_.data() + std::size_t(entry - hot_rows_.data()) * row_stride_;
+        }
+        const std::byte* bytes_of(const HotRow* entry) const noexcept {
+            return hot_bytes_.data() + std::size_t(entry - hot_rows_.data()) * row_stride_;
+        }
+
         std::size_t max_rows_;
+        std::size_t row_stride_;
         std::size_t cache_ways_;
         std::vector<HotRow> hot_rows_;
+        std::vector<std::byte> hot_bytes_; // row_stride_ bytes per hot_rows_ entry
         std::shared_ptr<const std::byte> owner_;
         std::vector<std::uint64_t> offsets_;
         std::vector<std::byte> direct_rows_;
@@ -71,6 +88,7 @@ public:
         std::vector<std::uint32_t> misses;     // indices into the request
         std::vector<std::uint64_t> miss_rows;  // their table rows
         std::span<std::byte> output;
+        std::vector<std::byte> own;            // prefetch(): the rows land here
     };
 
     EngramRows(const GgufStorage& storage, const EngramHash& config);
@@ -100,6 +118,22 @@ public:
     void finish(Gather& gather, Workspace& workspace) const;
     void discard(Gather& gather) const noexcept;
 
+    // Direct mode only: speculative read of the rows that miss the hot cache (no hit/miss
+    // accounting, no LRU update); harvest() puts them into the hot cache. A later read/begin of
+    // those rows then hits. ready(): every read of the gather completed (harvest won't block).
+    [[nodiscard]] Gather prefetch(std::uint32_t layer, std::span<const std::uint64_t> rows,
+                                  Workspace& workspace) const;
+    [[nodiscard]] bool ready(const Gather& gather) const;
+    void harvest(Gather& gather, Workspace& workspace) const;
+
+    // Hot-cache persistence (INFERNIX_DEEPSEEK_ENGRAM_STATE_FILE). save_hot writes every valid hot
+    // row with an identity of the tables (format, row bytes, per table: layer, offset, rows,
+    // source size, fingerprints of the table's first and last 4 KiB). load_hot inserts the rows
+    // of a matching file (least recent first) after checking up to 64 of them against the
+    // table; returns the rows loaded, 0 for a missing file; throws for a mismatching one.
+    void save_hot(const std::filesystem::path& path, const Workspace& workspace) const;
+    std::uint64_t load_hot(const std::filesystem::path& path, Workspace& workspace) const;
+
 private:
     struct Source {
         std::size_t external_file;
@@ -125,6 +159,7 @@ private:
                                          bool& hit);
     static void touch_hot(std::span<Workspace::HotRow> set, Workspace::HotRow* selected,
                           std::uint32_t layer, std::uint64_t row);
+    std::vector<std::uint64_t> identity() const;
     static void insert_hot(Workspace& workspace, std::uint32_t layer, std::uint64_t row,
                            const std::byte* bytes, std::size_t row_bytes, bool& hit);
 

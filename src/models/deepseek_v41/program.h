@@ -189,12 +189,30 @@ struct ProgramToggles {
     // compared bitwise; mismatches are logged (`fast_layer_check` lines) and the first one's
     // inputs are written to INFERNIX_DEEPSEEK_FAST_LAYER_CHECK_DUMP (a directory), if set.
     bool fast_layer_check = false;
+    // INFERNIX_DEEPSEEK_PREFILL_ATTENTION_BATCHED=1 (default 0): prefill attention (not the
+    // verify_lean pass) with multi-column GGUF projections that decode each weight block once per
+    // 16 columns (prefill::gguf_gemm, bitwise gguf::linear_dispatch) and the HC coefficients,
+    // input norm and HC post of a tile in one launch each (bitwise the per-column launches).
+    bool prefill_attention_batched = false;
+    // INFERNIX_DEEPSEEK_PREFILL_ATTENTION_FAST=1 (default 0, needs PREFILL_ATTENTION_BATCHED):
+    // prefill attention variants that change rounding (not token-exact with the decode step).
+    bool prefill_attention_fast = false;
     // Engram rows that miss the hot-row cache are read with unbuffered reads of exactly their 4 KiB
     // pages at queue depth (EngramDirectReader) instead of page faults on the file mapping; in
     // decode the reads of every Engram layer start at step start and each layer waits for its own
     // rows, in prefill every column's rows are gathered in one batch per layer when the prompt
     // pass starts (INFERNIX_DEEPSEEK_ENGRAM_DIRECT). Same bytes.
     bool engram_direct = false;
+    // Speculative Engram reads for the next token (direct mode, lean decode): at the start of
+    // layer `engram_spec_layer` of the last segment the output head runs once more on the hidden
+    // state reached so far (early exit), the top `engram_spec_topk` tokens of it become
+    // candidates for the next token, and the hot-cache misses among the candidates' rows of the
+    // first Engram layer (every Engram layer with engram_spec_all) are read into the hot cache
+    // while the step finishes. 0 disables (INFERNIX_DEEPSEEK_ENGRAM_SPEC_LAYER, _SPEC_TOPK,
+    // _SPEC_ALL). The step's own rows and outputs are unchanged (the cache only holds file bytes).
+    std::uint32_t engram_spec_layer = 0;
+    std::uint32_t engram_spec_topk  = 3;
+    bool engram_spec_all            = false;
     // Expert-major prefill MoE (Program::prefill without verification logits;
     // INFERNIX_DEEPSEEK_PREFILL_EXPERT_MAJOR, default 0). Per layer of a chunk: every routed
     // expert of the union is computed once over all its columns; a VRAM expert on the GPU that
@@ -225,6 +243,9 @@ struct ProgramOptions {
     std::optional<std::uint64_t> engram_hot_bytes;
     // Reads in flight per Engram source file in direct mode (INFERNIX_DEEPSEEK_ENGRAM_QD).
     std::uint32_t engram_queue_depth = 64;
+    // Engram hot-row cache state file: loaded at construction when it exists (checked against
+    // the tables), written when the Program is destroyed (INFERNIX_DEEPSEEK_ENGRAM_STATE_FILE).
+    std::string engram_state_file;
     std::uint64_t host_runtime_bytes     = 3ULL << 30;
     std::uint64_t prefill_scratch_bytes  = 0;
     std::uint64_t prefill_headroom_bytes = 1ULL << 30;
@@ -263,6 +284,15 @@ struct ProgramStats {
     std::uint64_t engram_direct_max_depth = 0, engram_direct_depth_sum = 0;
     std::uint64_t engram_direct_gathers = 0, engram_direct_blocked = 0;
     double engram_direct_wait_seconds = 0, engram_direct_batch_seconds = 0;
+    // Speculative next-token Engram reads (ProgramToggles::engram_spec_layer): decode steps with
+    // candidates issued, steps whose token was a candidate (hit) / was not (miss), steps whose
+    // early head was not ready before the step ended (late), rows read speculatively and rows of
+    // them that entered the hot cache, seconds waiting for a hit's reads at step start; hot rows
+    // loaded from the state file.
+    std::uint64_t engram_spec_steps = 0, engram_spec_hits = 0, engram_spec_misses = 0;
+    std::uint64_t engram_spec_late = 0, engram_spec_rows = 0, engram_spec_inserted = 0;
+    double engram_spec_wait_seconds = 0;
+    std::uint64_t engram_loaded_rows = 0;
     double attention_seconds = 0, shared_expert_seconds = 0, routed_compute_seconds = 0;
     double trace_seconds = 0, handoff_seconds = 0;
     std::uint64_t handoff_bytes = 0;

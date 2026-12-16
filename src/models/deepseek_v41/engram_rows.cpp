@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 
@@ -12,14 +13,21 @@ constexpr std::size_t block_bytes = 4096;
 
 }
 
-EngramRows::Workspace::Workspace(std::size_t max_rows, std::size_t hot_cache_bytes)
-    : max_rows_(max_rows), cache_ways_(std::min<std::size_t>(4, hot_cache_bytes / sizeof(HotRow))) {
+EngramRows::Workspace::Workspace(std::size_t max_rows, std::size_t hot_cache_bytes,
+                                 std::size_t row_stride)
+    : max_rows_(max_rows), row_stride_(row_stride),
+      cache_ways_(std::min<std::size_t>(4, hot_cache_bytes / (sizeof(HotRow) + row_stride))) {
+    if (row_stride == 0 || row_stride > max_row_bytes) {
+        throw std::invalid_argument("Engram rows: invalid hot-row stride");
+    }
     if (max_rows == 0 ||
         max_rows > std::numeric_limits<std::size_t>::max() / (2 * sizeof(std::uint64_t))) {
         throw std::invalid_argument("Engram rows: invalid workspace capacity");
     }
     if (cache_ways_ != 0) {
-        hot_rows_.resize(hot_cache_bytes / sizeof(HotRow) / cache_ways_ * cache_ways_);
+        hot_rows_.resize(hot_cache_bytes / (sizeof(HotRow) + row_stride) / cache_ways_ *
+                         cache_ways_);
+        hot_bytes_.resize(hot_rows_.size() * row_stride);
         if (this->hot_cache_bytes() > hot_cache_bytes) {
             throw std::runtime_error("Engram rows: hot cache allocation exceeds its budget");
         }
@@ -97,6 +105,9 @@ void EngramRows::read(std::uint32_t layer, std::span<const std::uint64_t> rows,
     for (auto row : rows) {
         if (row >= table->rows) { throw std::out_of_range("Engram rows: row outside its table"); }
     }
+    if (!workspace.hot_rows_.empty() && workspace.row_stride_ < row_bytes) {
+        throw std::invalid_argument("Engram rows: hot-row stride below the row size");
+    }
     if (rows.empty()) { return; }
     const auto& source = sources_[table->source];
     if (source.file.current_bytes() != source.bytes) {
@@ -137,7 +148,7 @@ void EngramRows::read(std::uint32_t layer, std::span<const std::uint64_t> rows,
         }
         auto* destination = output.data() + index * row_bytes;
         if (hit) {
-            std::memcpy(destination, selected->bytes.data(), row_bytes);
+            std::memcpy(destination, workspace.bytes_of(selected), row_bytes);
             ++workspace.counters_.cache_hits;
         } else {
             const auto address = table->offset + rows[index] * row_bytes;
@@ -151,7 +162,7 @@ void EngramRows::read(std::uint32_t layer, std::span<const std::uint64_t> rows,
             workspace.counters_.bytes += row_bytes;
             if (selected) {
                 if (selected->valid) { ++workspace.counters_.evictions; }
-                std::memcpy(selected->bytes.data(), destination, row_bytes);
+                std::memcpy(workspace.bytes_of(selected), destination, row_bytes);
             }
         }
         if (selected) {
@@ -224,6 +235,9 @@ const EngramRows::Table& EngramRows::table_of(std::uint32_t layer,
     for (auto row : rows) {
         if (row >= table->rows) { throw std::out_of_range("Engram rows: row outside its table"); }
     }
+    if (!workspace.hot_rows_.empty() && workspace.row_stride_ < row_bytes_) {
+        throw std::invalid_argument("Engram rows: hot-row stride below the row size");
+    }
     return *table;
 }
 
@@ -276,7 +290,7 @@ void EngramRows::insert_hot(Workspace& workspace, std::uint32_t layer, std::uint
     if (!selected) { return; }
     if (!hit) {
         if (selected->valid) { ++workspace.counters_.evictions; }
-        std::memcpy(selected->bytes.data(), bytes, row_bytes);
+        std::memcpy(workspace.bytes_of(selected), bytes, row_bytes);
     }
     touch_hot(set, selected, layer, row);
 }
@@ -311,7 +325,7 @@ EngramRows::Gather EngramRows::begin(std::uint32_t layer, std::span<const std::u
         bool hit       = false;
         auto* selected = lookup_hot(workspace, layer, rows[index], set, hit);
         if (hit) {
-            std::memcpy(output.data() + index * row_bytes, selected->bytes.data(), row_bytes);
+            std::memcpy(output.data() + index * row_bytes, workspace.bytes_of(selected), row_bytes);
             ++workspace.counters_.cache_hits;
             touch_hot(set, selected, layer, rows[index]);
             continue;
@@ -365,6 +379,189 @@ void EngramRows::discard(Gather& gather) const noexcept {
     if (!gather.misses.empty() && sources_[gather.source].direct) {
         sources_[gather.source].direct->discard(gather.ticket);
     }
+}
+
+// ---- speculative prefetch ---------------------------------------------------------------------
+
+EngramRows::Gather EngramRows::prefetch(std::uint32_t layer, std::span<const std::uint64_t> rows,
+                                        Workspace& workspace) const {
+    const auto& table  = table_of(layer, rows, rows.size() * row_bytes_, workspace, false);
+    const auto& source = sources_[table.source];
+    if (!direct_ || !source.direct) {
+        throw std::logic_error("Engram rows: prefetch() requires direct mode");
+    }
+    if (workspace.owner_ != owner_) {
+        if (workspace.owner_) {
+            for (auto& cached : workspace.hot_rows_) { cached.valid = false; }
+        }
+        workspace.owner_ = owner_;
+    }
+    Gather gather;
+    gather.layer  = layer;
+    gather.source = table.source;
+    std::vector<std::uint64_t> extents;
+    for (std::size_t index = 0; index < rows.size(); ++index) {
+        std::span<Workspace::HotRow> set;
+        bool hit = false;
+        (void)lookup_hot(workspace, layer, rows[index], set, hit); // peek: no touch, no counts
+        if (hit || std::find(gather.miss_rows.begin(), gather.miss_rows.end(), rows[index]) !=
+                       gather.miss_rows.end()) {
+            continue;
+        }
+        gather.misses.push_back(static_cast<std::uint32_t>(gather.misses.size()));
+        gather.miss_rows.push_back(rows[index]);
+        extents.push_back(table.offset + rows[index] * row_bytes_);
+    }
+    gather.own.resize(gather.miss_rows.size() * row_bytes_);
+    gather.output = gather.own;
+    if (!extents.empty()) { gather.ticket = source.direct->submit(extents, row_bytes_); }
+    workspace.counters_.prefetch_rows += extents.size();
+    gather.active = true;
+    return gather;
+}
+
+bool EngramRows::ready(const Gather& gather) const {
+    if (!gather.active || gather.misses.empty()) { return true; }
+    return sources_[gather.source].direct->ready(gather.ticket);
+}
+
+void EngramRows::harvest(Gather& gather, Workspace& workspace) const {
+    if (!gather.active) { return; }
+    gather.active = false;
+    if (gather.miss_rows.empty()) { return; }
+    sources_[gather.source].direct->wait(gather.ticket, gather.own);
+    for (std::size_t miss = 0; miss < gather.miss_rows.size(); ++miss) {
+        bool hit = false;
+        insert_hot(workspace, gather.layer, gather.miss_rows[miss],
+                   gather.own.data() + miss * row_bytes_, row_bytes_, hit);
+        workspace.counters_.prefetch_inserted += !hit;
+    }
+}
+
+// ---- hot-cache persistence ----------------------------------------------------------------
+
+namespace {
+
+constexpr std::uint64_t state_magic   = 0x314d415247454e49ULL; // "INEGRAM1" (little endian)
+constexpr std::uint32_t state_samples = 64;
+
+std::uint64_t fnv(const std::byte* data, std::size_t bytes) {
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (std::size_t index = 0; index < bytes; ++index) {
+        hash = (hash ^ std::to_integer<unsigned char>(data[index])) * 1099511628211ULL;
+    }
+    return hash;
+}
+
+} // namespace
+
+std::vector<std::uint64_t> EngramRows::identity() const {
+    std::vector<std::uint64_t> words{static_cast<std::uint64_t>(format_), row_bytes_,
+                                     tables_.size()};
+    for (const auto& table : tables_) {
+        const auto& source = sources_[table.source];
+        const auto mapped  = source.file.mapped_bytes();
+        const auto page    = [&](std::uint64_t offset) {
+            const auto start = offset / block_bytes * block_bytes;
+            const auto bytes = std::min<std::uint64_t>(block_bytes, mapped.size() - start);
+            return fnv(mapped.data() + start, bytes);
+        };
+        words.insert(words.end(),
+                     {table.layer, table.offset, table.rows, source.bytes, page(table.offset),
+                      page(table.offset + table.rows * row_bytes_ - 1)});
+    }
+    return words;
+}
+
+void EngramRows::save_hot(const std::filesystem::path& path, const Workspace& workspace) const {
+    if (workspace.owner_ != owner_ && workspace.owner_) { return; } // rows of another service
+    std::vector<const Workspace::HotRow*> entries;
+    for (const auto& entry : workspace.hot_rows_) {
+        if (entry.valid) { entries.push_back(&entry); }
+    }
+    // Least recent (oldest age) first so a load restores the recency order.
+    std::stable_sort(entries.begin(), entries.end(),
+                     [](auto* a, auto* b) { return a->age > b->age; });
+    const auto words = identity();
+    auto temporary   = path;
+    temporary += ".tmp";
+    {
+        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+        const auto put = [&](const void* data, std::size_t bytes) {
+            out.write(static_cast<const char*>(data), static_cast<std::streamsize>(bytes));
+        };
+        const std::uint64_t header[] = {state_magic, words.size(), entries.size()};
+        put(header, sizeof(header));
+        put(words.data(), words.size() * sizeof(std::uint64_t));
+        for (const auto* entry : entries) {
+            const std::uint64_t key[] = {entry->layer, entry->row};
+            put(key, sizeof(key));
+            put(workspace.bytes_of(entry), row_bytes_);
+        }
+        out.flush();
+        if (!out) { throw std::runtime_error("Engram state: cannot write " + temporary.string()); }
+    }
+    std::filesystem::rename(temporary, path);
+}
+
+std::uint64_t EngramRows::load_hot(const std::filesystem::path& path, Workspace& workspace) const {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) { return 0; }
+    const auto get = [&](void* data, std::size_t bytes) {
+        in.read(static_cast<char*>(data), static_cast<std::streamsize>(bytes));
+        if (in.gcount() != static_cast<std::streamsize>(bytes)) {
+            throw std::runtime_error("Engram state: truncated " + path.string());
+        }
+    };
+    std::uint64_t header[3];
+    get(header, sizeof(header));
+    const auto words = identity();
+    if (header[0] != state_magic || header[1] != words.size()) {
+        throw std::runtime_error("Engram state: not a state file of this model: " + path.string());
+    }
+    std::vector<std::uint64_t> stored(words.size());
+    get(stored.data(), stored.size() * sizeof(std::uint64_t));
+    if (stored != words) {
+        throw std::runtime_error("Engram state: tables differ from this model: " + path.string());
+    }
+    if (workspace.owner_ != owner_) {
+        if (workspace.owner_) {
+            for (auto& cached : workspace.hot_rows_) { cached.valid = false; }
+        }
+        workspace.owner_ = owner_;
+    }
+    if (!workspace.hot_rows_.empty() && workspace.row_stride_ < row_bytes_) {
+        throw std::invalid_argument("Engram rows: hot-row stride below the row size");
+    }
+    const auto count = header[2];
+    std::vector<std::byte> bytes(row_bytes_), check(row_bytes_);
+    const auto sample_every = std::max<std::uint64_t>(1, count / state_samples);
+    std::uint64_t loaded = 0;
+    for (std::uint64_t index = 0; index < count; ++index) {
+        std::uint64_t key[2];
+        get(key, sizeof(key));
+        get(bytes.data(), bytes.size());
+        const auto table = std::find_if(tables_.begin(), tables_.end(), [&](const Table& value) {
+            return value.layer == key[0];
+        });
+        if (table == tables_.end() || key[1] >= table->rows) {
+            throw std::runtime_error("Engram state: row outside the tables: " + path.string());
+        }
+        if (index % sample_every == 0) {
+            const auto mapped  = sources_[table->source].file.mapped_bytes();
+            const auto address = table->offset + key[1] * row_bytes_;
+            if (std::memcmp(mapped.data() + address, bytes.data(), row_bytes_) != 0) {
+                throw std::runtime_error("Engram state: row bytes differ from the table: " +
+                                         path.string());
+            }
+        }
+        bool hit = false;
+        insert_hot(workspace, static_cast<std::uint32_t>(key[0]), key[1], bytes.data(),
+                   row_bytes_, hit);
+        ++loaded;
+    }
+    workspace.counters_.loaded_rows += loaded;
+    return loaded;
 }
 
 } // namespace infernix::models::deepseek_v41

@@ -60,6 +60,9 @@ public:
     // seconds spent blocked.
     double wait(std::uint64_t ticket, std::span<std::byte> output);
 
+    // True once every read of the batch completed (wait() returns without blocking).
+    [[nodiscard]] bool ready(std::uint64_t ticket) const;
+
     // Forgets a ticket whose rows are no longer needed (reads in flight finish into its buffer).
     void discard(std::uint64_t ticket) noexcept;
 

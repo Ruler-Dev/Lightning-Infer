@@ -21,6 +21,11 @@ target_sources(infernix_deepseek_ds4_experts PRIVATE deepseek_v41/verify_lean.cu
 target_sources(infernix_deepseek_ds4_experts PRIVATE deepseek_v41/decode_layer_fast.cu)
 # Expert-major prefill MoE kernels (ProgramToggles::prefill_expert_major).
 target_sources(infernix_deepseek_ds4_experts PRIVATE deepseek_v41/prefill_experts.cu)
+# Exact multi-column GGUF projection of the batched prompt attention (prefill_gemm.h); the
+# canonical decode and lane chains must not be contracted (as gguf_dispatch.cu).
+target_sources(infernix_deepseek_ds4_experts PRIVATE deepseek_v41/prefill_gemm.cu)
+set_source_files_properties(deepseek_v41/prefill_gemm.cu PROPERTIES
+  COMPILE_OPTIONS "--fmad=false;--ftz=false")
 infernix_internal_includes(infernix_deepseek_ds4_experts)
 infernix_cuda_non_rdc_archive(infernix_deepseek_ds4_experts)
 target_include_directories(infernix_deepseek_ds4_experts PUBLIC

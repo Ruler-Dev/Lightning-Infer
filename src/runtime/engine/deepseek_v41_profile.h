@@ -156,7 +156,9 @@ inline void emit_deepseek_v41_profile_records(
                 std::fprintf(stderr,
                              "deepseek_engram_direct segment=%zu rows=%llu pages=%llu reads=%llu "
                              "max_qd=%llu mean_qd=%.2f gathers=%llu blocked=%llu wait_ms=%.3f "
-                             "batch_ms=%.3f\n",
+                             "batch_ms=%.3f spec_steps=%llu spec_hits=%llu spec_misses=%llu "
+                             "spec_late=%llu spec_rows=%llu spec_inserted=%llu spec_wait_ms=%.3f "
+                             "loaded_rows=%llu\n",
                              index, static_cast<unsigned long long>(state.engram_direct_rows),
                              static_cast<unsigned long long>(state.engram_direct_pages),
                              static_cast<unsigned long long>(state.engram_direct_reads),
@@ -168,7 +170,15 @@ inline void emit_deepseek_v41_profile_records(
                              static_cast<unsigned long long>(state.engram_direct_gathers),
                              static_cast<unsigned long long>(state.engram_direct_blocked),
                              state.engram_direct_wait_seconds * 1e3,
-                             state.engram_direct_batch_seconds * 1e3);
+                             state.engram_direct_batch_seconds * 1e3,
+                             static_cast<unsigned long long>(state.engram_spec_steps),
+                             static_cast<unsigned long long>(state.engram_spec_hits),
+                             static_cast<unsigned long long>(state.engram_spec_misses),
+                             static_cast<unsigned long long>(state.engram_spec_late),
+                             static_cast<unsigned long long>(state.engram_spec_rows),
+                             static_cast<unsigned long long>(state.engram_spec_inserted),
+                             state.engram_spec_wait_seconds * 1e3,
+                             static_cast<unsigned long long>(state.engram_loaded_rows));
             }
             std::fprintf(
                 stderr,

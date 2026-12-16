@@ -400,6 +400,12 @@ double EngramDirectReader::wait(std::uint64_t ticket, std::span<std::byte> outpu
     return blocked ? seconds : 0.0;
 }
 
+bool EngramDirectReader::ready(std::uint64_t ticket) const {
+    std::lock_guard lock(impl_->mutex);
+    const auto found = impl_->tickets.find(ticket);
+    return found == impl_->tickets.end() || found->second->done;
+}
+
 void EngramDirectReader::discard(std::uint64_t ticket) noexcept {
     std::lock_guard lock(impl_->mutex);
     const auto found = impl_->tickets.find(ticket);

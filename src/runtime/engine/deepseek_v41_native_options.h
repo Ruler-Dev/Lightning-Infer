@@ -374,6 +374,9 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         }
         options.engram_hot_bytes = mib << 20;
     }
+    if (const auto state = environment("INFERNIX_DEEPSEEK_ENGRAM_STATE_FILE")) {
+        options.engram_state_file = std::string(*state);
+    }
     {
         const auto depth = unsigned_value("INFERNIX_DEEPSEEK_ENGRAM_QD", options.engram_queue_depth);
         if (depth == 0 || depth > 1024) {
@@ -431,6 +434,17 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         toggles.fast_layer        = flag("INFERNIX_DEEPSEEK_FAST_LAYER", false);
         // Unbuffered queue-depth Engram row reads (ProgramToggles::engram_direct).
         toggles.engram_direct     = flag("INFERNIX_DEEPSEEK_ENGRAM_DIRECT", false);
+        // Speculative next-token Engram reads from an early-exit head (ProgramToggles).
+        toggles.engram_spec_layer = static_cast<std::uint32_t>(
+            unsigned_value("INFERNIX_DEEPSEEK_ENGRAM_SPEC_LAYER", 0));
+        toggles.engram_spec_topk = static_cast<std::uint32_t>(
+            unsigned_value("INFERNIX_DEEPSEEK_ENGRAM_SPEC_TOPK", 3));
+        if (toggles.engram_spec_layer > 4096 || toggles.engram_spec_topk == 0 ||
+            toggles.engram_spec_topk > 8) {
+            throw std::invalid_argument(
+                "DeepSeek Engram speculation: SPEC_LAYER <= 4096, SPEC_TOPK in [1, 8]");
+        }
+        toggles.engram_spec_all = flag("INFERNIX_DEEPSEEK_ENGRAM_SPEC_ALL", false);
         // Expert-major prefill MoE (ProgramToggles::prefill_expert_major) and its tunables.
         toggles.prefill_expert_major = flag("INFERNIX_DEEPSEEK_PREFILL_EXPERT_MAJOR", false);
         {
@@ -502,6 +516,9 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
             toggles.fast_layer_mask = mask;
         }
         toggles.fast_layer_check = flag("INFERNIX_DEEPSEEK_FAST_LAYER_CHECK", false);
+        toggles.prefill_attention_batched =
+            flag("INFERNIX_DEEPSEEK_PREFILL_ATTENTION_BATCHED", false);
+        toggles.prefill_attention_fast = flag("INFERNIX_DEEPSEEK_PREFILL_ATTENTION_FAST", false);
         // Decode-shaped batched verification (ProgramToggles::verify_lean).
         toggles.verify_lean       = flag("INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN", false);
         toggles.verify_lean_column_attention =
@@ -618,17 +635,18 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "PREFILL_EM_GPU_ROW_US", "PREFILL_EM_LINK_GBPS"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 32> schedule{
+    static constexpr std::array<std::string_view, 37> schedule{
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
         "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
         "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64", "LEAN_DECODE",
         "DSPARK_VERIFY_OVERLAP", "SYNC_LEAN", "DSPARK_VERIFY_LEAN",
         "DSPARK_VERIFY_LEAN_COLUMN_ATTENTION", "LANE_PREFETCH", "FAST_LAYER",
-        "FAST_LAYER_MASK", "ENGRAM_DIRECT", "FAST_LAYER_CHECK", "PREFILL_EXPERT_MAJOR",
+        "FAST_LAYER_MASK", "ENGRAM_DIRECT", "ENGRAM_SPEC_LAYER", "ENGRAM_SPEC_TOPK",
+        "ENGRAM_SPEC_ALL", "FAST_LAYER_CHECK", "PREFILL_EXPERT_MAJOR",
         "PREFILL_EM_CPU", "PREFILL_EM_CPU_ROW_US", "PREFILL_EM_REMOTE", "PREFILL_EM_REMOTE_ROWS",
         "PREFILL_EM_STAGING_MIB",
         "PREFILL_EM_TILE", "PREFILL_EM_DOWN_ROWS", "PREFILL_EM_KERNEL", "PREFILL_EM_SHARED",
-        "PREFILL_EM_PROFILE"};
+        "PREFILL_EM_PROFILE", "PREFILL_ATTENTION_BATCHED", "PREFILL_ATTENTION_FAST"};
     if (std::find(schedule.begin(), schedule.end(), key) != schedule.end()) { return true; }
     for (const auto name : per_segment) {
         if (key == name) { return true; }

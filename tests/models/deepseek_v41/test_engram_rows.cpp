@@ -360,8 +360,64 @@ void direct_mode() {
             (void)service.begin(0, std::vector<std::uint64_t>{0}, out, after);
         });
     }
+    // Compact hot rows, speculative prefetch/harvest and the state file.
+    {
+        EngramRows service(storage, fixture.config.engram);
+        service.set_direct(true, 8);
+        EngramRows::Workspace compact(64, 64 * 1024, g_row);
+        require(compact.row_stride() == g_row &&
+                    compact.hot_cache_bytes() <= 64 * 1024 &&
+                    compact.hot_rows_capacity() == 64 * 1024 / (g_row + 16) / 4 * 4,
+                "compact hot rows do not use row_bytes + 16 per entry");
+        if (g_row < EngramRows::max_row_bytes) {
+            EngramRows::Workspace narrow(4, 4096, g_row - 1);
+            std::vector<std::byte> out(g_row);
+            rejects([&] { service.read(0, std::vector<std::uint64_t>{0}, out, narrow); });
+        }
+        const std::vector<std::uint64_t> wanted{5, 6, 300, 5, 316};
+        auto speculative = service.prefetch(0, wanted, compact);
+        require(compact.counters().prefetch_rows == 4 && compact.counters().cache_hits == 0 &&
+                    compact.counters().rows == 0,
+                "prefetch counted as a request or did not deduplicate");
+        service.harvest(speculative, compact);
+        require(service.ready(speculative) && compact.counters().prefetch_inserted == 4,
+                "harvest did not insert the prefetched rows");
+        check(service, storage, 0, wanted, compact);
+        require(compact.counters().cache_hits == wanted.size() &&
+                    compact.counters().direct_rows == 0,
+                "prefetched rows were not hot");
+        auto dropped = service.prefetch(1, std::vector<std::uint64_t>{1, 2, 3}, compact);
+        service.discard(dropped);
+        check(service, storage, 1, {7, 8, 52}, compact);
+
+        const auto state = fixture.path.string() + ".engram-state";
+        service.save_hot(state, compact);
+        EngramRows::Workspace restored(64, 64 * 1024, g_row);
+        const auto loaded = service.load_hot(state, restored);
+        require(loaded == 7 && restored.counters().loaded_rows == 7, "state file row count differs");
+        const auto before = restored.counters();
+        check(service, storage, 0, wanted, restored);
+        check(service, storage, 1, {7, 8, 52}, restored);
+        require(restored.counters().cache_hits - before.cache_hits == wanted.size() + 3 &&
+                    restored.counters().direct_rows == 0,
+                "restored hot rows missed");
+        EngramRows::Workspace none(64, 64 * 1024, g_row);
+        require(service.load_hot(state + ".missing", none) == 0, "missing state file loaded rows");
+        Fixture other(29);
+        const GgufStorage other_storage(other.resource, other.config);
+        const EngramRows foreign(other_storage, other.config.engram);
+        rejects([&] { (void)foreign.load_hot(state, none); }); // other table bytes
+        {
+            std::fstream corrupt(state, std::ios::binary | std::ios::in | std::ios::out);
+            corrupt.seekp(-1, std::ios::end);
+            corrupt.put(char(0x5a ^ 0xff));
+        }
+        EngramRows::Workspace corrupted(64, 64 * 1024, g_row);
+        // Up to 64 rows are compared with the table: all 7 here, so the flipped byte is found.
+        rejects([&] { (void)service.load_hot(state, corrupted); });
+    }
     std::cout << "Engram direct rows: exact bytes at QD 1/3/64, asynchronous and oversized "
-                 "gathers, discard, EOF tail, mode switch: PASS\n";
+                 "gathers, discard, EOF tail, mode switch, compact rows, prefetch/harvest, state file: PASS\n";
 }
 
 void actual(const std::filesystem::path& artifact) {

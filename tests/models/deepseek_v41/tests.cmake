@@ -285,6 +285,14 @@ infernix_add_test(infernix_deepseek_v41_engram_direct_bench
   LIBRARIES infernix_artifact infernix_core)
 set_tests_properties(infernix_deepseek_v41_engram_direct_bench PROPERTIES
   LABELS "manual" SKIP_RETURN_CODE 77)
+# Offline Engram row-stream replay of a benchmark conversation (cache hit rates; no table reads).
+infernix_add_test(infernix_deepseek_v41_engram_replay
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/bench_engram_replay.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/engram_hash.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/config.cpp"
+  LIBRARIES infernix_artifact infernix_core)
+set_tests_properties(infernix_deepseek_v41_engram_replay PROPERTIES
+  LABELS "manual" SKIP_RETURN_CODE 77)
 # ds4-imported routed-expert kernels vs ExpertBlock: bandwidth + numerics (synthetic blocks).
 infernix_add_test(infernix_deepseek_v41_ds4_experts_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/bench_ds4_experts.cu"
