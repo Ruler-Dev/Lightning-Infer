@@ -538,6 +538,8 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
             flag("INFERNIX_DEEPSEEK_PREFILL_ATTENTION_BATCHED", false);
         toggles.prefill_attention_fast = flag("INFERNIX_DEEPSEEK_PREFILL_ATTENTION_FAST", false);
         toggles.cpu_layer_batch = flag("INFERNIX_DEEPSEEK_CPU_LAYER_BATCH", false);
+        toggles.attention_graph = flag("INFERNIX_DEEPSEEK_ATTENTION_GRAPH", false);
+        toggles.index_score_int = flag("INFERNIX_DEEPSEEK_INDEX_SCORE_INT", false);
         toggles.expert_cpu_cost_rank = static_cast<std::uint32_t>(
             unsigned_value("INFERNIX_DEEPSEEK_EXPERT_CPU_COST_RANK", 0));
         if (toggles.expert_cpu_cost_rank > 2) {
@@ -659,7 +661,7 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "PREFILL_EM_GPU_ROW_US", "PREFILL_EM_LINK_GBPS"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 43> schedule{
+    static constexpr std::array<std::string_view, 45> schedule{
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
         "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
         "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64", "LEAN_DECODE",
@@ -671,7 +673,7 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "PREFILL_EM_STAGING_MIB",
         "PREFILL_EM_TILE", "PREFILL_EM_DOWN_ROWS", "PREFILL_EM_KERNEL", "PREFILL_EM_SHARED",
         "PREFILL_EM_PROFILE", "PREFILL_ATTENTION_BATCHED", "PREFILL_ATTENTION_FAST",
-        "CPU_LAYER_BATCH"};
+        "CPU_LAYER_BATCH", "ATTENTION_GRAPH", "INDEX_SCORE_INT"};
     if (std::find(schedule.begin(), schedule.end(), key) != schedule.end()) { return true; }
     for (const auto name : per_segment) {
         if (key == name) { return true; }

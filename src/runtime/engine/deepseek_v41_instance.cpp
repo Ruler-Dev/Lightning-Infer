@@ -453,6 +453,25 @@ void DeepSeekV41Program::poll_runtime_reload() noexcept {
 
 void DeepSeekV41Program::persist_expert_state() noexcept {
     if (expert_state_path_.empty() || expert_state_saved_ || !native_) { return; }
+    // INFERNIX_DEEPSEEK_ROUTE_COUNTS=<prefix>: this process's routes per key by phase, in the
+    // expert-state format (counts = tokens routed to the key), as <prefix>.prefill.state and
+    // <prefix>.decode.state.
+    if (const auto* prefix = std::getenv("INFERNIX_DEEPSEEK_ROUTE_COUNTS"); prefix && *prefix) {
+        for (const int phase : {0, 1}) {
+            try {
+                const auto path = std::string(prefix) + (phase ? ".decode.state" : ".prefill.state");
+                const auto counts = native_->route_counts(phase);
+                const auto error  = models::qwen4_exp::expert_cache::save_expert_state(
+                    path, expert_identity_, counts);
+                std::uint64_t routes = 0;
+                for (const auto count : counts.counts) { routes += count; }
+                std::fprintf(stderr, "deepseek_route_counts phase=%s routes=%llu keys=%zu path=%s%s%s\n",
+                             phase ? "decode" : "prefill", static_cast<unsigned long long>(routes),
+                             counts.ranked.size(), path.c_str(), error.empty() ? "" : " error=",
+                             error.c_str());
+            } catch (...) {}
+        }
+    }
     try {
         const auto error = models::qwen4_exp::expert_cache::save_expert_state(
             expert_state_path_, expert_identity_, native_->expert_state());

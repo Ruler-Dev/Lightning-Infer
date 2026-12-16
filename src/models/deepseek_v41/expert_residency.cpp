@@ -10,6 +10,7 @@
 #include "models/deepseek_v41/promotion_budget.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -145,10 +146,15 @@ struct BackgroundEngine {
 };
 } // namespace
 
+namespace {
+std::atomic<int> g_route_phase{0};
+}
+
 struct ExpertResidency::Impl {
     const GgufStorage& storage;
     DeviceContext& device;
     std::uint32_t begin, end, experts;
+    std::array<std::vector<std::atomic<std::uint32_t>>, 2> phase_counts; // route_counts()
     std::vector<std::uint64_t> sizes;
     std::vector<ExpertHostBlock> host;
     DeviceBuffer resident, staging;
@@ -984,7 +990,24 @@ struct ExpertResidency::Impl {
 ExpertResidency::ExpertResidency(const GgufStorage& storage, std::uint32_t begin, std::uint32_t end,
                                  std::uint32_t experts, DeviceContext& device,
                                  const ExpertCacheOptions& options)
-    : impl_(std::make_unique<Impl>(storage, begin, end, experts, device, options)) {}
+    : impl_(std::make_unique<Impl>(storage, begin, end, experts, device, options)) {
+    for (auto& counts : impl_->phase_counts) {
+        counts = std::vector<std::atomic<std::uint32_t>>(std::size_t(end - begin) * experts);
+    }
+}
+
+void ExpertResidency::set_route_phase(int phase) noexcept {
+    g_route_phase.store(phase ? 1 : 0, std::memory_order_relaxed);
+}
+
+std::vector<std::uint32_t> ExpertResidency::route_counts(int phase) const {
+    const auto& counts = impl_->phase_counts[phase ? 1 : 0];
+    std::vector<std::uint32_t> result(counts.size());
+    for (std::size_t key = 0; key < counts.size(); ++key) {
+        result[key] = counts[key].load(std::memory_order_relaxed);
+    }
+    return result;
+}
 
 ExpertResidency::~ExpertResidency() {
     if (impl_->mover) {
@@ -1008,6 +1031,8 @@ void ExpertResidency::touch(std::uint32_t layer, std::span<const std::int32_t> e
     }
     impl_->gpu_cache->touch(keys);
     impl_->host_cache->touch(keys);
+    auto& phase = impl_->phase_counts[g_route_phase.load(std::memory_order_relaxed)];
+    for (const auto key : keys) { phase[key].fetch_add(1, std::memory_order_relaxed); }
     impl_->routed_group = std::move(keys);
 }
 

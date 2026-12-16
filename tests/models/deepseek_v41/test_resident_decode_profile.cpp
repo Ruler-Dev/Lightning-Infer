@@ -1392,6 +1392,10 @@ int self_test() {
               deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_ENGRAM_SPEC_GATE") &&
               deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_ENGRAM_PROJECT_EARLY"),
           "Engram speculation off by default");
+    check(!base.options.toggles.attention_graph && !base.options.toggles.index_score_int &&
+              deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_ATTENTION_GRAPH") &&
+              deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_INDEX_SCORE_INT"),
+          "attention graph and integer index scores off by default, switchable");
     values["INFERNIX_DEEPSEEK_ENGRAM_SPEC_LAYER"] = "36";
     values["INFERNIX_DEEPSEEK_ENGRAM_SPEC_TOPK"]  = "2";
     values["INFERNIX_DEEPSEEK_ENGRAM_SPEC_ALL"]   = "1";

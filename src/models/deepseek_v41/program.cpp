@@ -485,6 +485,14 @@ struct SegmentExecution {
     // uploaded to engram_stage_device in one copy behind engram_stage_event; engram_staged marks
     // the current token's rows as staged. The logits leave through logits_host behind logits_event.
     bool lean_step = false;
+    // ATTENTION_GRAPH (ProgramToggles::attention_graph): a decode layer's pre (HC coefficients),
+    // attention and FFN-pre kernels are stream-captured each step and run as one CUDA graph
+    // (the same kernels with the same arguments, without per-kernel launch gaps). Per layer a
+    // few executable graphs are kept (the compressor runs on some steps only) and updated in
+    // place; a topology no kept graph accepts is instantiated.
+    bool graph_capture = false;
+    std::vector<std::vector<cudaGraphExec_t>> layer_graphs;
+    std::uint64_t graph_updates = 0, graph_instantiations = 0, graph_launches = 0;
     EngramStagingLayout engram_stage_layout;
     std::unique_ptr<PinnedHostBuffer> engram_stage_host;
     DeviceBuffer engram_stage_device;
@@ -530,6 +538,7 @@ struct SegmentExecution {
     std::unique_ptr<PinnedHostBuffer> engram_spec_host;
     cudaEvent_t engram_spec_event = nullptr;
     bool engram_spec_enqueued     = false;
+    bool engram_spec_done         = false; // the early head ran this step (once per step)
     std::function<void(std::uint32_t)> engram_spec_hook; // called at each layer start (head)
     std::function<void(std::uint32_t)> engram_spec_gate_hook; // at a layer's lane gate (head)
     // Prefill (direct): every column's rows of each Engram layer of the segment, read in one
@@ -842,6 +851,7 @@ struct SegmentExecution {
         join_deferred_lane_noexcept();
         device.bind_to_current_thread_noexcept();
         cudaStreamSynchronize(device.stream);
+        drop_layer_graphs();
         for (auto* event : {route_event, cpu_out_event, finite_event, lookahead_event,
                             engram_stage_event, engram_direct_event, engram_spec_event,
                             logits_event,
@@ -861,7 +871,7 @@ struct SegmentExecution {
     // A device span for the sync profile (event profile only; otherwise just runs `function`).
     template <typename Function>
     void gpu_scope(double& seconds, Function&& function) {
-        if (event_scopes()) {
+        if (event_scopes() && !graph_capture) {
             scope_events.measure(&seconds, nullptr, stream(), std::forward<Function>(function));
         } else {
             function();
@@ -1320,7 +1330,7 @@ struct SegmentExecution {
 
     template <typename Function>
     void timed(double& seconds, Function&& function) {
-        if (!options.profile) {
+        if (!options.profile || graph_capture) {
             function();
             return;
         }
@@ -1352,6 +1362,13 @@ struct SegmentExecution {
     void scalar(Tensor target, std::int32_t value) { ops::set_i32_scalar(target, value, stream()); }
 
     void reset() {
+        if (graph_capture) { // an error inside an ATTENTION_GRAPH capture: discard it
+            cudaGraph_t graph = nullptr;
+            (void)cudaStreamEndCapture(stream(), &graph);
+            if (graph) { (void)cudaGraphDestroy(graph); }
+            (void)cudaGetLastError();
+            graph_capture = false;
+        }
         join_deferred_lane_noexcept();
         if (gate_words) {
             std::atomic_ref<std::uint32_t>(gate_words->timed_out).store(0, std::memory_order_release);
@@ -1823,6 +1840,7 @@ struct SegmentExecution {
                                    engram_spec_logits.bytes, cudaMemcpyDeviceToHost, stream()));
         CUDA_CHECK(cudaEventRecord(engram_spec_event, stream()));
         engram_spec_enqueued = true;
+        engram_spec_done     = true;
     }
 
     bool engram_spec_ready() {
@@ -4799,6 +4817,7 @@ struct SegmentExecution {
         engram_direct_reset(); // so do the direct decode rows (engram_direct_start)
         engram_token         = id;
         engram_spec_enqueued = false; // an early head of an unfinished step is stale
+        engram_spec_done     = false;
         scalar(token, id);
         scalar(position, static_cast<std::int32_t>(next));
         model.hasher().rows(history, {&id, 1}, hashes);
@@ -4808,6 +4827,79 @@ struct SegmentExecution {
             ops::embedding(token, model.weight("text/token_embedding"), embedding, stream());
             ops::manifold_hc_expand(embedding, c.hc_mult, residual, stream());
         }
+    }
+
+    // ATTENTION_GRAPH: decode steps only (lean), after the first step (lazy buffers allocated),
+    // not on Engram layers (host-staged rows and events) or with per-op attention events, the
+    // fast-attention shadow check, a trace or an audit.
+    bool attention_graph_layer(std::uint32_t layer) const noexcept {
+        return options.toggles.attention_graph && lean_step && counters.steps > 0 &&
+               c.engram.index(layer) < 0 && !options.profile_attention_ops &&
+               !options.toggles.fast_layer_check && !trace && !audit && !options.dspark_taps;
+    }
+
+    // Releases the kept ATTENTION_GRAPH executables (after the stream has drained: a launched
+    // graph may still run).
+    void drop_layer_graphs() noexcept {
+        if (layer_graphs.empty()) { return; }
+        device.bind_to_current_thread_noexcept();
+        (void)cudaStreamSynchronize(device.stream);
+        for (auto& execs : layer_graphs) {
+            for (auto exec : execs) { (void)cudaGraphExecDestroy(exec); }
+        }
+        layer_graphs.clear();
+    }
+
+    void begin_layer_capture() {
+        if (layer_graphs.empty()) { layer_graphs.resize(c.num_hidden_layers); }
+        CUDA_CHECK(cudaStreamBeginCapture(stream(), cudaStreamCaptureModeRelaxed));
+        graph_capture = true;
+    }
+
+    // Ends the capture and launches the layer's graph: the first kept executable graph that
+    // accepts the new one (cudaGraphExecUpdate: same topology, new arguments) runs; otherwise
+    // a new one is instantiated (at most 4 kept per layer, most recent first).
+    void end_layer_capture(std::uint32_t layer) {
+        graph_capture = false;
+        cudaGraph_t graph = nullptr;
+        const auto ended  = cudaStreamEndCapture(stream(), &graph);
+        if (ended != cudaSuccess || !graph) {
+            (void)cudaGetLastError();
+            throw std::runtime_error(std::string("DeepSeek ATTENTION_GRAPH: capture failed at layer ") +
+                                     std::to_string(layer) + ": " + cudaGetErrorString(ended));
+        }
+        auto& execs           = layer_graphs.at(layer);
+        cudaGraphExec_t chosen = nullptr;
+        for (std::size_t index = 0; index < execs.size(); ++index) {
+            cudaGraphExecUpdateResultInfo info{};
+            if (cudaGraphExecUpdate(execs[index], graph, &info) == cudaSuccess) {
+                chosen = execs[index];
+                std::rotate(execs.begin(), execs.begin() + std::ptrdiff_t(index),
+                            execs.begin() + std::ptrdiff_t(index) + 1);
+                ++graph_updates;
+                break;
+            }
+            (void)cudaGetLastError();
+        }
+        if (!chosen) {
+            const auto status = cudaGraphInstantiate(&chosen, graph, 0);
+            if (status != cudaSuccess) {
+                (void)cudaGraphDestroy(graph);
+                throw std::runtime_error(std::string("DeepSeek ATTENTION_GRAPH: instantiate: ") +
+                                         cudaGetErrorString(status));
+            }
+            execs.insert(execs.begin(), chosen);
+            ++graph_instantiations;
+            if (execs.size() > 4) {
+                (void)cudaGraphExecDestroy(execs.back());
+                execs.pop_back();
+            }
+        }
+        CUDA_CHECK(cudaGraphDestroy(graph));
+        // Profile: the whole graph (pre + attention + FFN pre) is booked as attention.
+        timed(counters.attention_seconds,
+              [&] { CUDA_CHECK(cudaGraphLaunch(chosen, stream())); });
+        ++graph_launches;
     }
 
     void run_layers() {
@@ -4844,6 +4936,8 @@ struct SegmentExecution {
             std::optional<Coefficients> pre_coefficients;
             // Fast layer: the attention input norm is computed with the HC coefficients.
             std::optional<Tensor> fused_input, fused_input32;
+            const bool graphed = attention_graph_layer(layer);
+            if (graphed) { begin_layer_capture(); }
             gpu_scope(sync_profile.gpu_pre_seconds, [&] {
                 engram(layer, residual, prefix + "engram/");
                 if (fast_layer(FastLayerBit::hc_pre)) {
@@ -4872,8 +4966,8 @@ struct SegmentExecution {
             sync_profile.attention_enqueue_seconds +=
                 std::chrono::duration<double>(SyncClock::now() - enqueue_started).count();
             // Sync-lean: the attention queued behind a lane gate is submitted at once.
-            if (deferred_lane.pending) { device.flush(); }
-            if (!event_scopes()) { attention_ops.collect_after_sync(); }
+            if (deferred_lane.pending && !graph_capture) { device.flush(); }
+            if (!event_scopes() && !graph_capture) { attention_ops.collect_after_sync(); }
             std::optional<Coefficients> post_coefficients;
             // Fast layer: the FFN input norm (mixed by this layer's attention pre) is computed
             // with the FFN HC coefficients; ffn_pipelined then skips its normalize.
@@ -4895,6 +4989,10 @@ struct SegmentExecution {
                 }
             });
             const auto& ffn_coefficients = *post_coefficients;
+            if (graphed) {
+                end_layer_capture(layer);
+                if (deferred_lane.pending) { device.flush(); }
+            }
             if (lean_step && !engram_staged && layer + 1 < ownership.end &&
                 c.engram.index(layer + 1) >= 0) {
                 // Lean decode: the host reads the next layer's Engram rows while the device runs
@@ -6042,7 +6140,7 @@ struct Program::Impl {
             return;
         }
         if (layer >= tog.engram_spec_layer && layer > head.ownership.begin &&
-            !head.engram_spec_enqueued) {
+            !head.engram_spec_enqueued && !head.engram_spec_done) {
             const bool now = tog.engram_spec_gate
                                  ? (at_gate || layer >= tog.engram_spec_layer + 4)
                                  : (!at_gate && layer == tog.engram_spec_layer);
@@ -6084,10 +6182,14 @@ struct Program::Impl {
         for (auto& segment : segments) {
             segment->device.bind_to_current_thread();
             segment->collect_profile();
+            // ATTENTION_GRAPH off: the kept per-layer graphs are released (on again: re-captured
+            // and re-instantiated on the next decode step).
+            if (!toggles.attention_graph) { segment->drop_layer_graphs(); }
             segment->options.toggles = toggles;
         }
         options.toggles = toggles;
         cpu::set_canonical_cpu_default_batch_reuse(toggles.cpu_batch_reuse);
+        ops::set_weighted_relu_scores_exact_integer(toggles.index_score_int);
     }
 
     BulkHandoff& bulk(std::size_t sender, std::size_t receiver) {
@@ -7843,6 +7945,7 @@ Program::Program(const Model& model, DeviceContext& device, std::uint32_t contex
     impl_ = std::make_unique<Impl>(model, std::span<DeviceContext* const>(&pointer, 1), context,
                                    std::move(trace), std::move(audit), std::move(options));
     cpu::set_canonical_cpu_default_batch_reuse(impl_->options.toggles.cpu_batch_reuse);
+    ops::set_weighted_relu_scores_exact_integer(impl_->options.toggles.index_score_int);
 }
 
 Program::Program(const Model& model, std::span<DeviceContext* const> devices, std::uint32_t context,
@@ -7850,6 +7953,7 @@ Program::Program(const Model& model, std::span<DeviceContext* const> devices, st
     : impl_(std::make_unique<Impl>(model, devices, context, std::move(trace), std::move(audit),
                                    std::move(options))) {
     cpu::set_canonical_cpu_default_batch_reuse(impl_->options.toggles.cpu_batch_reuse);
+    ops::set_weighted_relu_scores_exact_integer(impl_->options.toggles.index_score_int);
 }
 
 Program::~Program() = default;
@@ -7971,16 +8075,19 @@ DSparkTargetTaps Program::dspark_taps() const {
 }
 
 std::vector<float> Program::step(std::int32_t token) {
+    ExpertResidency::set_route_phase(1);
     impl_->discard_verify_undo();
     return impl_->step(token);
 }
 
 std::vector<float> Program::prefill(std::span<const std::int32_t> tokens) {
+    ExpertResidency::set_route_phase(0);
     impl_->discard_verify_undo();
     return prefill_impl(tokens, nullptr);
 }
 
 std::vector<std::vector<float>> Program::verify_columns(std::span<const std::int32_t> tokens) {
+    ExpertResidency::set_route_phase(1);
     if (tokens.empty() || tokens.size() > verification_max_columns || !impl_->next ||
         impl_->poisoned ||
         std::any_of(impl_->segments.begin(), impl_->segments.end(),
@@ -8846,6 +8953,25 @@ ExpertClassCache::SavedState Program::expert_state() const {
         states.push_back(segment->residency->saved_state());
     }
     return merge_expert_device_states(states, impl_->c.num_hidden_layers, impl_->c.num_experts);
+}
+
+ExpertClassCache::SavedState Program::route_counts(int phase) const {
+    ExpertClassCache::SavedState result;
+    for (const auto& segment : impl_->segments) {
+        if (!segment->residency) { continue; }
+        const auto counts = segment->residency->route_counts(phase);
+        if (result.counts.size() < counts.size()) { result.counts.resize(counts.size()); }
+        for (std::size_t key = 0; key < counts.size(); ++key) {
+            result.counts[key] = std::max(result.counts[key], counts[key]); // owner sees all
+        }
+    }
+    for (std::uint32_t key = 0; key < result.counts.size(); ++key) {
+        if (result.counts[key]) { result.ranked.push_back(key); }
+    }
+    std::stable_sort(result.ranked.begin(), result.ranked.end(), [&](auto a, auto b) {
+        return result.counts[a] > result.counts[b];
+    });
+    return result;
 }
 
 ExpertClassCache::SavedState

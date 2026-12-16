@@ -7,7 +7,9 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 
@@ -53,7 +55,64 @@ struct Arguments {
     std::int64_t query_pitch, weight_pitch, key_pitch, mask_pitch, output_pitch;
     int width, heads, rows, tokens, block_size;
     float scale;
+    int exact_integer;
 };
+
+// INFERNIX_DEEPSEEK_INDEX_SCORE_INT=1: one head's FP64 dot without FP64 arithmetic. A product
+// of two BF16 values is exact in FP32 (8 x 8 significand bits) unless it overflows or leaves
+// the normal range, and exact in FP64. If the products span at most 53 bits including the
+// log2(width <= 128) = 7 carry bits (top bit of the largest product + 7 down to the lowest set
+// bit of any product), every partial sum of the FP64 path (lane chain, xor tree) is exact, so
+// that path returns the exact sum, which the integer sum reproduces bit for bit (+0 for zero).
+// Otherwise (or for non-finite / underflowing products) it returns false: FP64 path.
+__device__ bool exact_dot(const __nv_bfloat16* query, const __nv_bfloat16* key, int width,
+                          int lane, double& result) {
+    constexpr int kNone = 1 << 20;
+    float products[4];
+    bool bad = false;
+    int top = -kNone, low = kNone, count = 0;
+    for (int feature = lane; feature < width; feature += 32, ++count) {
+        const float a = __bfloat162float(query[feature]), b = __bfloat162float(key[feature]);
+        const float p       = __fmul_rn(a, b);
+        products[count]     = p;
+        const auto bits     = __float_as_uint(p);
+        const int exponent  = int((bits >> 23) & 255U);
+        if (exponent == 255 || (exponent == 0 && a != 0.0F && b != 0.0F)) {
+            bad = true; // Inf/NaN, or a product outside the normal range
+        } else if (exponent) {
+            const unsigned mantissa = (bits & 0x7FFFFFU) | 0x800000U;
+            top = max(top, exponent - 150 + 24);
+            low = min(low, exponent - 150 + __ffs(int(mantissa)) - 1);
+        }
+    }
+    if (__any_sync(kFullWarpMask, bad)) { return false; }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        top = max(top, __shfl_xor_sync(kFullWarpMask, top, offset));
+        low = min(low, __shfl_xor_sync(kFullWarpMask, low, offset));
+    }
+    if (top == -kNone) {
+        result = 0.0;
+        return true;
+    }
+    if (top + 7 - low > 53) { return false; }
+    long long sum = 0;
+    for (int index = 0; index < count; ++index) {
+        const auto bits    = __float_as_uint(products[index]);
+        const int exponent = int((bits >> 23) & 255U);
+        if (!exponent) { continue; }
+        // exponent - 150 >= low - 23; the mantissa's trailing zeros cover the difference
+        const long long mantissa = (bits & 0x7FFFFFU) | 0x800000U;
+        const int shift          = exponent - 150 - low;
+        const long long term     = shift >= 0 ? (mantissa << shift) : (mantissa >> -shift);
+        sum += (bits >> 31) ? -term : term;
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum += __shfl_xor_sync(kFullWarpMask, sum, offset);
+    }
+    // |sum| < 2^53: exact conversion; 2^low (low >= -149) is a normal double.
+    result = __ll2double_rn(sum) * __longlong_as_double(static_cast<long long>(1023 + low) << 52);
+    return true;
+}
 
 __global__ void score_kernel(Arguments args) {
     const int lane  = threadIdx.x & 31;
@@ -77,10 +136,14 @@ __global__ void score_kernel(Arguments args) {
         for (int head = 0; head < args.heads; ++head) {
             const auto* query = args.query + token * args.query_pitch + head * args.width;
             double dot        = 0;
-            for (int feature = lane; feature < args.width; feature += 32) {
-                dot += double(__bfloat162float(query[feature])) * __bfloat162float(key[feature]);
+            if (!args.exact_integer || !exact_dot(query, key, args.width, lane, dot)) {
+                dot = 0;
+                for (int feature = lane; feature < args.width; feature += 32) {
+                    dot += double(__bfloat162float(query[feature])) *
+                           __bfloat162float(key[feature]);
+                }
+                dot = warp_sum(dot);
             }
-            dot = warp_sum(dot);
             const auto weight =
                 __fmul_rn(args.weights[token * args.weight_pitch + head], args.scale);
             sum += fmax(dot, 0.0) * double(weight);
@@ -89,6 +152,22 @@ __global__ void score_kernel(Arguments args) {
     }
 }
 
+std::atomic<bool>& exact_integer_flag() {
+    static std::atomic<bool> enabled{[] {
+        const char* value = std::getenv("INFERNIX_DEEPSEEK_INDEX_SCORE_INT");
+        return value != nullptr && value[0] == '1';
+    }()};
+    return enabled;
+}
+
+}
+
+void set_weighted_relu_scores_exact_integer(bool enabled) noexcept {
+    exact_integer_flag().store(enabled, std::memory_order_relaxed);
+}
+
+bool weighted_relu_scores_exact_integer() noexcept {
+    return exact_integer_flag().load(std::memory_order_relaxed);
 }
 
 void weighted_relu_scores(const Tensor& query, const Tensor& weights, const Tensor& keys,
@@ -130,7 +209,8 @@ void weighted_relu_scores(const Tensor& query, const Tensor& weights, const Tens
                    scheduled_rows,
                    tokens,
                    block_size,
-                   scale};
+                   scale,
+                   weighted_relu_scores_exact_integer() ? 1 : 0};
     const auto jobs = std::int64_t(scheduled_rows) * tokens;
     score_kernel<<<static_cast<unsigned>(std::min<std::int64_t>((jobs + 3) / 4, 65535)), 128, 0,
                    stream>>>(args);

@@ -34,4 +34,14 @@ void weighted_relu_scores(const Tensor& query, const Tensor& weights, const Tens
                           const Tensor* candidates, std::int32_t block_size, Tensor& out,
                           cudaStream_t stream, std::int32_t maximum_count = -1);
 
+/**
+ * Process-wide schedule switch (DeepSeek ProgramToggles::index_score_int, set by the program at
+ * construction and by every runtime option update; initial value from
+ * INFERNIX_DEEPSEEK_INDEX_SCORE_INT=1 for standalone users): each head's dot is summed exactly
+ * in integer fixed point when the FP64 path is provably exact (bitwise the same result), the
+ * FP64 path otherwise. Read at launch time.
+ */
+void set_weighted_relu_scores_exact_integer(bool enabled) noexcept;
+bool weighted_relu_scores_exact_integer() noexcept;
+
 }

@@ -202,6 +202,15 @@ struct ProgramToggles {
     // quantized once, no per-expert round start/barriers) instead of one call per expert. Each
     // expert's arithmetic is unchanged (bitwise the same outputs).
     bool cpu_layer_batch = false;
+    // INFERNIX_DEEPSEEK_ATTENTION_GRAPH=1 (default 0): decode layers (not the Engram layers)
+    // capture their HC pre + attention + FFN pre kernels each step and run them as one CUDA
+    // graph (same kernels, same arguments: bitwise the same; no per-kernel launch gaps). With
+    // the event profile the graph is booked as attention_ms (pre_ms then covers Engram layers).
+    bool attention_graph = false;
+    // INFERNIX_DEEPSEEK_INDEX_SCORE_INT=1 (default 0): the indexer's weighted ReLU scores sum each
+    // head's BF16 products exactly in integer fixed point when the FP64 path is provably exact
+    // (bitwise the same scores), FP64 otherwise (ops::set_weighted_relu_scores_exact_integer).
+    bool index_score_int = false;
     // INFERNIX_DEEPSEEK_EXPERT_CPU_COST_RANK=0|1|2 (default 0, read at construction): the
     // initial tier fill (initialize_experts) ranks experts by routing count x their CPU cost
     // (1) or count x CPU cost / bytes (2) instead of count alone (rank_experts_by_cpu_cost,
@@ -457,6 +466,10 @@ public:
     std::vector<ProgramStats> segment_stats() const;
     std::vector<ExpertTierUsage> expert_tiers() const;
     ExpertClassCache::SavedState expert_state() const;
+    // Routes of every token by phase (0 prefill, 1 decode / verification) since construction:
+    // per key (layer * experts + expert) the number of tokens that routed to it, merged over the
+    // segments like expert_state(); ranked by count (INFERNIX_DEEPSEEK_ROUTE_COUNTS).
+    ExpertClassCache::SavedState route_counts(int phase) const;
     ExpertClassCache::SavedState profile_expert_routes(std::span<const std::int32_t> tokens);
     std::uint32_t initialize_experts(const ExpertClassCache::SavedState& profile = {},
                                      bool preserve_live_counts = false);

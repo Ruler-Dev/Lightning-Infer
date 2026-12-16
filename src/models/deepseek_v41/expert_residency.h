@@ -199,6 +199,11 @@ public:
     void on_host(std::uint32_t layer, std::uint32_t expert,
                  const std::function<void(const std::array<Weight, 3>&)>& execute);
     ExpertClassCache::SavedState saved_state() const;
+    // Route counts by phase (INFERNIX_DEEPSEEK_ROUTE_COUNTS): every touch() adds 1 per key to the
+    // counts of the phase set with set_route_phase (process-wide; 0 prefill, 1 decode), keyed
+    // like saved_state() (segment-local keys from the residency's first layer).
+    static void set_route_phase(int phase) noexcept;
+    std::vector<std::uint32_t> route_counts(int phase) const;
     std::uint32_t warm_start(const ExpertClassCache::SavedState& state, std::uint32_t count_cap,
                              std::uint32_t max_keys, bool seed_counts = true);
     ExpertCacheStats stats() const;
