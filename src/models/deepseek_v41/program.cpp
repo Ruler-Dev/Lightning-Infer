@@ -505,7 +505,12 @@ struct SegmentExecution {
     struct EngramSpec {
         std::vector<EngramRows::Gather> gathers;
         std::vector<std::int32_t> tokens; // candidate of each gather
+        std::vector<std::uint8_t> final;  // issued from the final logits (engram_spec_final)
+        // The current token's prefetches (promoted at step start), one per layer at most: begin()
+        // does not read their rows again, engram() harvests them before the layer's finish().
+        std::vector<EngramRows::Gather> matched;
         std::uint64_t steps = 0, hits = 0, misses = 0, late = 0, dropped = 0;
+        std::uint64_t final_steps = 0, final_hits = 0;
         double wait_seconds = 0;
         int last = -1; // last resolved step: 1 hit, 0 miss, -1 no candidates
     } engram_spec;
@@ -931,6 +936,30 @@ struct SegmentExecution {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     }
 
+    // CPU_LAYER_BATCH: the CPU experts of a decode layer in one call (one team round, the input
+    // quantized once); every expert's output is bitwise cpu_expert_column's. The call's time is
+    // split evenly over the experts (the policy's timing samples).
+    void cpu_expert_columns(std::span<const std::array<Weight, 3>> weights,
+                            std::span<const std::uint32_t> slots, std::span<double> seconds) {
+        const auto hidden = std::size_t(c.hidden_size);
+        const std::span<const std::uint16_t> host_input(lane_storage->input, hidden);
+        std::vector<cpu::CanonicalExpertJob> jobs;
+        jobs.reserve(weights.size());
+        for (std::size_t n = 0; n < weights.size(); ++n) {
+            jobs.push_back({weights[n][0], weights[n][1], weights[n][2], host_input,
+                            std::span<float>(lane_storage->outputs + std::size_t(slots[n]) * hidden,
+                                             hidden)});
+        }
+        const auto started = std::chrono::steady_clock::now();
+        cpu::canonical_experts_avx2(jobs, 1, c.swiglu_limit,
+                                    {options.cpu_miss.workers, options.cpu_miss.fast_blocks,
+                                     cpu::canonical_cpu_default_kernel(),
+                                     cpu::canonical_cpu_default_batch_reuse()});
+        const auto total =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        for (auto& value : seconds) { value = total / double(seconds.size()); }
+    }
+
     void observe_cpu_seconds(std::uint64_t work, double seconds) {
         counters.cpu_miss_seconds += seconds;
         cpu_policy->observe(work, std::max(seconds, 1e-9));
@@ -952,6 +981,10 @@ struct SegmentExecution {
                     job.seconds[n] = cpu_expert_rows(job.weights[n], job.verify_input,
                                                      job.verify_output, job.first[n], job.rows[n]);
                 }
+                return;
+            }
+            if (options.toggles.cpu_layer_batch && job.weights.size() > 1) {
+                cpu_expert_columns(job.weights, job.slots, job.seconds);
                 return;
             }
             for (std::size_t n = 0; n < job.weights.size(); ++n) {
@@ -1539,13 +1572,20 @@ struct SegmentExecution {
                                           return layer >= ownership.begin && layer < ownership.end;
                                       });
         const bool want = options.toggles.engram_direct && owns;
+        if (engram_spec_depth != options.toggles.engram_spec_qd) {
+            engram_rows.set_speculative_depth(options.toggles.engram_spec_qd);
+            engram_spec_depth = options.toggles.engram_spec_qd;
+        }
         if (engram_rows.direct() != want) {
             engram_rows.set_direct(want, options.engram_queue_depth);
         }
     }
+    std::uint32_t engram_spec_depth = ~0U; // speculative depth applied to engram_rows
 
     void engram_direct_reset() noexcept {
         for (auto& gather : engram_direct.gathers) { engram_rows.discard(gather); }
+        for (auto& gather : engram_spec.matched) { engram_rows.discard(gather); }
+        engram_spec.matched.clear();
         engram_direct.active = false;
     }
 
@@ -1555,8 +1595,8 @@ struct SegmentExecution {
         engram_direct_reset();
         sync_profile.engram_before  = engram_workspace.counters();
         sync_profile.engram_started = true;
-        engram_direct_started       = SyncClock::now();
         engram_spec_resolve();
+        engram_direct_started = SyncClock::now();
         engram_direct_mode();
         if (!engram_rows.direct()) { return; }
         for (auto& gather : engram_prompt.gathers) { engram_rows.discard(gather); }
@@ -1588,9 +1628,13 @@ struct SegmentExecution {
             const auto index = c.engram.index(layer);
             const auto rows  = std::span<const std::uint64_t>(hashes).subspan(
                 std::size_t(index) * c.engram.columns(), c.engram.columns());
+            const EngramRows::Gather* pending = nullptr;
+            for (const auto& matched : engram_spec.matched) {
+                if (matched.layer == layer && matched.active) { pending = &matched; }
+            }
             stage.gathers[slot] = engram_rows.begin(
                 layer, rows, {host + stage.layout.offset(layer), stage.layout.slot_bytes},
-                engram_workspace);
+                engram_workspace, pending);
         }
         stage.uploaded.assign(stage.layout.layers.size(), 0);
         stage.active = true;
@@ -1601,28 +1645,66 @@ struct SegmentExecution {
     // ---- speculative next-token Engram reads (owner side) ----------------------------------
     // Reads the hot-cache misses among the rows of each candidate next token (first Engram layer
     // of the segment, or every one with engram_spec_all) into the hot cache.
-    void engram_spec_issue(std::span<const std::int32_t> candidates) {
+    // Candidates with the same compressed id have the same rows: only the first is read.
+    // `final`: from the final logits (every Engram layer, demand priority, see
+    // engram_spec_final); otherwise early-exit candidates (speculative priority).
+    void engram_spec_issue(std::span<const std::int32_t> candidates, bool final = false) {
         if (!engram_rows.direct()) { return; }
         const auto stride  = model.hasher().rows_per_token();
         const auto columns = std::size_t(c.engram.columns());
         std::vector<std::uint64_t> rows(stride);
+        std::vector<std::int32_t> compressed;
         bool any = false;
         for (const auto candidate : candidates) {
             if (candidate < 0 || std::uint32_t(candidate) >= c.vocab_size) { continue; }
+            const auto id = model.hasher().compressed(candidate);
+            if (std::find(compressed.begin(), compressed.end(), id) != compressed.end()) {
+                continue;
+            }
+            compressed.push_back(id);
             auto speculative = history; // the candidate would follow the current token
             model.hasher().rows(speculative, {&candidate, 1}, rows, false);
             for (const auto layer : c.engram.layers) {
                 if (layer < ownership.begin || layer >= ownership.end) { continue; }
-                const auto index = std::size_t(c.engram.index(layer));
-                engram_spec.gathers.push_back(engram_rows.prefetch(
-                    layer, std::span<const std::uint64_t>(rows).subspan(index * columns, columns),
-                    engram_workspace));
-                engram_spec.tokens.push_back(candidate);
-                any = true;
-                if (!options.toggles.engram_spec_all) { break; }
+                // A final candidate skips the layers an early prefetch of it already covers.
+                bool covered = false;
+                for (std::size_t index = 0; final && index < engram_spec.gathers.size(); ++index) {
+                    covered |= engram_spec.tokens[index] == candidate &&
+                               engram_spec.gathers[index].layer == layer &&
+                               engram_spec.gathers[index].active;
+                }
+                if (!covered) {
+                    const auto index = std::size_t(c.engram.index(layer));
+                    engram_spec.gathers.push_back(engram_rows.prefetch(
+                        layer,
+                        std::span<const std::uint64_t>(rows).subspan(index * columns, columns),
+                        engram_workspace, !final));
+                    engram_spec.tokens.push_back(candidate);
+                    engram_spec.final.push_back(final);
+                    any = true;
+                }
+                if (!final && !options.toggles.engram_spec_all) { break; }
             }
         }
-        engram_spec.steps += any;
+        (final ? engram_spec.final_steps : engram_spec.steps) += any;
+    }
+
+    // Final logits (engram_spec_final): the argmax is taken as the next token (greedy decoding):
+    // its early prefetches are promoted, the other early ones dropped (reads in flight
+    // cancelled), and its remaining layers are read at demand priority.
+    void engram_spec_final(std::int32_t token) {
+        if (!engram_rows.direct()) { return; }
+        auto& spec = engram_spec;
+        for (std::size_t index = 0; index < spec.gathers.size(); ++index) {
+            if (spec.final[index]) { continue; }
+            if (spec.tokens[index] == token) {
+                engram_rows.promote(spec.gathers[index]);
+            } else if (spec.gathers[index].active && !engram_rows.ready(spec.gathers[index])) {
+                engram_rows.discard(spec.gathers[index]);
+                ++spec.dropped;
+            }
+        }
+        engram_spec_issue(std::span<const std::int32_t>(&token, 1), true);
     }
 
     // Step start: the candidates' reads of the previous step. The actual token's are waited for
@@ -1634,26 +1716,41 @@ struct SegmentExecution {
             spec.last = -1;
             return;
         }
-        bool hit = false;
+        bool hit = false, early = false, final_hit = false;
         for (std::size_t index = 0; index < spec.gathers.size(); ++index) {
             auto& gather = spec.gathers[index];
+            early |= !spec.final[index];
             if (spec.tokens[index] == engram_token) {
-                hit                = true;
-                const auto started = SyncClock::now();
-                engram_rows.harvest(gather, engram_workspace);
-                spec.wait_seconds +=
-                    std::chrono::duration<double>(SyncClock::now() - started).count();
+                // The actual token: its reads become demand reads and are not issued again.
+                (spec.final[index] ? final_hit : hit) = true;
+                if (!gather.active) { continue; }
+                engram_rows.promote(gather);
+                const bool taken = std::any_of(spec.matched.begin(), spec.matched.end(),
+                                               [&](const auto& other) { return other.layer == gather.layer; });
+                if (taken) {
+                    engram_rows.harvest(gather, engram_workspace);
+                } else {
+                    spec.matched.push_back(std::move(gather));
+                }
+            } else if (!gather.active) {
+                continue; // dropped by engram_spec_final
             } else if (engram_rows.ready(gather)) {
                 engram_rows.harvest(gather, engram_workspace);
             } else {
-                engram_rows.discard(gather);
+                engram_rows.discard(gather); // queued reads skipped, reads in flight cancelled
                 ++spec.dropped;
             }
         }
-        (hit ? spec.hits : spec.misses) += 1;
-        spec.last = hit ? 1 : 0;
+        if (early) {
+            (hit ? spec.hits : spec.misses) += 1;
+            spec.last = hit ? 1 : 0;
+        } else {
+            spec.last = -1;
+        }
+        spec.final_hits += final_hit;
         spec.gathers.clear();
         spec.tokens.clear();
+        spec.final.clear();
     }
 
     // ---- speculative next-token Engram reads (head side: early-exit logits) -----------------
@@ -1824,6 +1921,13 @@ struct SegmentExecution {
                 if (slot == 0) {
                     sync_profile.engram_slack_seconds +=
                         std::chrono::duration<double>(waiting - engram_direct_started).count();
+                }
+                for (auto& matched : engram_spec.matched) {
+                    if (matched.layer != layer || !matched.active) { continue; }
+                    const auto harvesting = SyncClock::now();
+                    engram_rows.harvest(matched, engram_workspace); // the token's prefetch
+                    engram_spec.wait_seconds +=
+                        std::chrono::duration<double>(SyncClock::now() - harvesting).count();
                 }
                 engram_rows.finish(stage.gathers[slot], engram_workspace);
                 const auto waited =
@@ -5786,14 +5890,22 @@ struct Program::Impl {
     }
 
     // Step end (logits read): an early head whose candidates were not issued yet issues now.
-    void engram_spec_step_end() {
-        auto& head = *segments.back();
-        if (!head.engram_spec_enqueued) { return; }
+    // With engram_spec_final, the argmax of the final logits is read at demand priority now
+    // (exact under greedy decoding; otherwise it only costs reads).
+    void engram_spec_step_end(const std::vector<float>& logits) {
+        auto& head  = *segments.back();
         auto* owner = engram_owner();
-        const auto candidates = head.engram_spec_candidates(options.toggles.engram_spec_topk);
-        if (owner && owner->engram_rows.direct()) {
-            ++owner->engram_spec.late;
-            owner->engram_spec_issue(candidates);
+        if (head.engram_spec_enqueued) {
+            const auto candidates = head.engram_spec_candidates(options.toggles.engram_spec_topk);
+            if (owner && owner->engram_rows.direct()) {
+                ++owner->engram_spec.late;
+                owner->engram_spec_issue(candidates);
+            }
+        }
+        if (options.toggles.engram_spec_final && owner && owner->engram_rows.direct() &&
+            head.lean_step && !logits.empty()) {
+            const auto best = std::max_element(logits.begin(), logits.end());
+            owner->engram_spec_final(static_cast<std::int32_t>(best - logits.begin()));
         }
     }
 
@@ -7520,7 +7632,7 @@ struct Program::Impl {
             if (lean) { last.enqueue_logits_readback(output); }
             for (auto& segment : segments) { segment->check_finite(); }
             auto logits = last.read_logits(output);
-            engram_spec_step_end(); // speculative Engram reads not issued yet go out now
+            engram_spec_step_end(logits); // speculative Engram reads not issued yet go out now
             // Sync-lean: every lane gate of the step is behind the logits; none may have timed out.
             for (auto& segment : segments) { segment->check_lane_gate(); }
             return logits;
@@ -8351,6 +8463,12 @@ std::vector<ProgramStats> Program::segment_stats() const {
         counters.engram_spec_rows         = engram.prefetch_rows;
         counters.engram_spec_inserted     = engram.prefetch_inserted;
         counters.engram_spec_wait_seconds = segment->engram_spec.wait_seconds;
+        counters.engram_spec_final_steps  = segment->engram_spec.final_steps;
+        counters.engram_spec_final_hits   = segment->engram_spec.final_hits;
+        counters.engram_spec_dropped      = segment->engram_spec.dropped;
+        counters.engram_spec_used         = engram.prefetch_used;
+        counters.engram_spec_cancelled    = direct.cancelled_reads;
+        counters.engram_spec_max_depth    = direct.max_speculative_in_flight;
         counters.engram_loaded_rows       = engram.loaded_rows;
         if (segment->residency) {
             counters.experts = segment->residency->stats();
@@ -8454,6 +8572,13 @@ ProgramStats Program::stats() const {
         result.engram_spec_inserted += counters.engram_spec_inserted;
         result.engram_spec_wait_seconds += counters.engram_spec_wait_seconds;
         result.engram_loaded_rows += counters.engram_loaded_rows;
+        result.engram_spec_final_steps += counters.engram_spec_final_steps;
+        result.engram_spec_final_hits += counters.engram_spec_final_hits;
+        result.engram_spec_dropped += counters.engram_spec_dropped;
+        result.engram_spec_used += counters.engram_spec_used;
+        result.engram_spec_cancelled += counters.engram_spec_cancelled;
+        result.engram_spec_max_depth =
+            std::max(result.engram_spec_max_depth, counters.engram_spec_max_depth);
         result.attention_seconds += counters.attention_seconds;
         for (const auto& operation : counters.attention_ops) {
             auto found = std::find_if(result.attention_ops.begin(), result.attention_ops.end(),

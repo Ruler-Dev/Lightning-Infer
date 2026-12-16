@@ -197,6 +197,11 @@ struct ProgramToggles {
     // INFERNIX_DEEPSEEK_PREFILL_ATTENTION_FAST=1 (default 0, needs PREFILL_ATTENTION_BATCHED):
     // prefill attention variants that change rounding (not token-exact with the decode step).
     bool prefill_attention_fast = false;
+    // INFERNIX_DEEPSEEK_CPU_LAYER_BATCH=1 (default 0): the deferred CPU lane computes all CPU
+    // experts of a layer in one canonical_experts_avx2 call (one team round: the shared input is
+    // quantized once, no per-expert round start/barriers) instead of one call per expert. Each
+    // expert's arithmetic is unchanged (bitwise the same outputs).
+    bool cpu_layer_batch = false;
     // Engram rows that miss the hot-row cache are read with unbuffered reads of exactly their 4 KiB
     // pages at queue depth (EngramDirectReader) instead of page faults on the file mapping; in
     // decode the reads of every Engram layer start at step start and each layer waits for its own
@@ -213,6 +218,15 @@ struct ProgramToggles {
     std::uint32_t engram_spec_layer = 0;
     std::uint32_t engram_spec_topk  = 3;
     bool engram_spec_all            = false;
+    // Speculative reads in flight per Engram file (demand reads always go first and are never
+    // queued behind more than this many speculative ones) (INFERNIX_DEEPSEEK_ENGRAM_SPEC_QD).
+    std::uint32_t engram_spec_qd = 4;
+    // At the end of a decode step the argmax of the final logits is taken as the next token: its
+    // early prefetches are promoted to demand reads, the other candidates' are dropped, and its
+    // remaining Engram rows are read at demand priority before the next step starts. Exact for
+    // greedy decoding; with sampling a wrong guess costs reads only
+    // (INFERNIX_DEEPSEEK_ENGRAM_SPEC_FINAL).
+    bool engram_spec_final = false;
     // Expert-major prefill MoE (Program::prefill without verification logits;
     // INFERNIX_DEEPSEEK_PREFILL_EXPERT_MAJOR, default 0). Per layer of a chunk: every routed
     // expert of the union is computed once over all its columns; a VRAM expert on the GPU that
@@ -293,6 +307,12 @@ struct ProgramStats {
     std::uint64_t engram_spec_late = 0, engram_spec_rows = 0, engram_spec_inserted = 0;
     double engram_spec_wait_seconds = 0;
     std::uint64_t engram_loaded_rows = 0;
+    // Final-logits reads (engram_spec_final): steps issued / steps whose token was the argmax;
+    // prefetches dropped unfinished; deferred rows served by a promoted prefetch (not read
+    // twice); speculative reads cancelled in flight; largest speculative depth in flight.
+    std::uint64_t engram_spec_final_steps = 0, engram_spec_final_hits = 0;
+    std::uint64_t engram_spec_dropped = 0, engram_spec_used = 0, engram_spec_cancelled = 0;
+    std::uint64_t engram_spec_max_depth = 0;
     double attention_seconds = 0, shared_expert_seconds = 0, routed_compute_seconds = 0;
     double trace_seconds = 0, handoff_seconds = 0;
     std::uint64_t handoff_bytes = 0;

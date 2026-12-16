@@ -43,7 +43,7 @@ struct Batch {
     std::vector<Op> ops;
     std::vector<std::byte> rows;
     std::size_t next_op = 0, remaining = 0;
-    bool done = false, discarded = false;
+    bool done = false, discarded = false, speculative = false;
     std::string error;
     Clock::time_point submitted;
 };
@@ -57,7 +57,10 @@ struct EngramDirectReader::Impl {
 
     std::mutex mutex;
     std::condition_variable done;
-    std::deque<std::shared_ptr<Batch>> queue;
+    std::deque<std::shared_ptr<Batch>> queue;       // demand batches with reads to issue
+    std::deque<std::shared_ptr<Batch>> spec_queue;  // speculative batches with reads to issue
+    std::uint32_t spec_depth   = 4;
+    std::size_t spec_in_flight = 0;
     std::unordered_map<std::uint64_t, std::shared_ptr<Batch>> tickets;
     std::uint64_t next_ticket = 1;
     Counters counters;
@@ -66,7 +69,9 @@ struct EngramDirectReader::Impl {
     struct Slot {
         std::byte* buffer = nullptr;
         std::shared_ptr<Batch> batch;
-        std::uint32_t op = 0;
+        std::uint32_t op      = 0;
+        bool speculative      = false; // issued as a speculative read
+        bool cancel_requested = false;
     };
     std::vector<Slot> slots;
     std::vector<std::uint32_t> free_slots;
@@ -174,6 +179,9 @@ struct EngramDirectReader::Impl {
             }
         }
         std::lock_guard lock(mutex);
+        if (slot.speculative) { --spec_in_flight; }
+        slot.speculative      = false;
+        slot.cancel_requested = false;
         if (!error.empty() && batch->error.empty()) { batch->error = error; }
         if (--batch->remaining == 0) {
             batch->done = true;
@@ -184,29 +192,53 @@ struct EngramDirectReader::Impl {
         free_slots.push_back(index);
     }
 
-    // Pops the next ops to issue (caller holds the lock).
+    // Retires the leading discarded batches of a queue (their unissued reads are skipped).
+    static void drop_discarded(std::deque<std::shared_ptr<Batch>>& from) {
+        while (!from.empty() && from.front()->discarded) {
+            auto& batch = from.front();
+            batch->remaining -= batch->ops.size() - batch->next_op;
+            batch->next_op = batch->ops.size();
+            if (batch->remaining == 0) { batch->done = true; }
+            from.pop_front();
+        }
+    }
+
+    // Pops the next ops to issue (caller holds the lock): demand reads first; speculative reads
+    // only when no demand read waits and fewer than spec_depth speculative reads are in flight.
     void take(std::vector<std::uint32_t>& issue, std::size_t in_flight) {
-        while (!stopping && !free_slots.empty() && !queue.empty()) {
-            auto& batch = queue.front();
-            if (batch->discarded) {
-                batch->remaining -= batch->ops.size() - batch->next_op;
-                batch->next_op = batch->ops.size();
-                if (batch->remaining == 0) { batch->done = true; }
-                queue.pop_front();
-                continue;
+        while (!stopping && !free_slots.empty()) {
+            drop_discarded(queue);
+            drop_discarded(spec_queue);
+            std::deque<std::shared_ptr<Batch>>* from = nullptr;
+            if (!queue.empty()) {
+                from = &queue;
+            } else if (!spec_queue.empty() && spec_in_flight < spec_depth) {
+                from = &spec_queue;
+            } else {
+                break;
             }
-            const auto op = static_cast<std::uint32_t>(batch->next_op++);
+            auto batch       = from->front();
+            const auto op    = static_cast<std::uint32_t>(batch->next_op++);
             const auto index = free_slots.back();
             free_slots.pop_back();
-            slots[index].batch = batch;
-            slots[index].op    = op;
+            auto& slot            = slots[index];
+            slot.batch            = batch;
+            slot.op               = op;
+            slot.speculative      = from == &spec_queue;
+            slot.cancel_requested = false;
             issue.push_back(index);
-            if (batch->next_op == batch->ops.size()) { queue.pop_front(); }
+            if (batch->next_op == batch->ops.size()) { from->pop_front(); }
+            if (slot.speculative) {
+                ++spec_in_flight;
+                ++counters.speculative_reads;
+                counters.max_speculative_in_flight =
+                    std::max<std::uint64_t>(counters.max_speculative_in_flight, spec_in_flight);
+            }
             const auto flying = in_flight + issue.size();
             counters.in_flight_sum += flying;
             counters.max_in_flight = std::max<std::uint64_t>(counters.max_in_flight, flying);
             ++counters.reads;
-            counters.bytes_read += std::uint64_t(slots[index].batch->ops[op].pages) * page_bytes;
+            counters.bytes_read += std::uint64_t(batch->ops[op].pages) * page_bytes;
         }
     }
 
@@ -254,6 +286,29 @@ struct EngramDirectReader::Impl {
                 counters.issue_seconds     = issue_seconds;
                 counters.max_issue_seconds = max_issue_seconds;
             }
+            {
+                // Cancel the reads in flight of discarded speculative batches.
+                std::vector<std::uint32_t> cancel;
+                {
+                    std::lock_guard lock(mutex);
+                    for (std::uint32_t index = 0; index < slots.size(); ++index) {
+                        auto& slot = slots[index];
+                        if (slot.batch && slot.batch->discarded && slot.batch->speculative &&
+                            !slot.cancel_requested) {
+                            slot.cancel_requested = true;
+                            cancel.push_back(index);
+                        }
+                    }
+                }
+                std::uint64_t aborted = 0;
+                for (const auto index : cancel) {
+                    aborted += ::CancelIoEx(file, &overlapped[index]) != FALSE;
+                }
+                if (aborted) {
+                    std::lock_guard lock(mutex);
+                    counters.cancelled_reads += aborted;
+                }
+            }
             if (stop) {
                 if (in_flight == 0) { return; }
                 if (!cancelled) {
@@ -286,7 +341,10 @@ struct EngramDirectReader::Impl {
             issue.clear();
             {
                 std::unique_lock lock(mutex);
-                done.wait(lock, [&] { return stopping || !queue.empty(); });
+                done.wait(lock, [&] {
+                    return stopping || !queue.empty() ||
+                           (!spec_queue.empty() && spec_in_flight < spec_depth);
+                });
                 if (stopping) { return; }
                 take(issue, 0);
             }
@@ -312,13 +370,14 @@ EngramDirectReader::~EngramDirectReader() = default;
 std::uint32_t EngramDirectReader::queue_depth() const noexcept { return impl_->depth; }
 
 std::uint64_t EngramDirectReader::submit(std::span<const std::uint64_t> offsets,
-                                         std::size_t row_bytes) {
+                                         std::size_t row_bytes, bool speculative) {
     if (row_bytes == 0 || row_bytes > page_bytes ||
         offsets.size() > std::numeric_limits<std::uint32_t>::max()) {
         throw std::invalid_argument("Engram direct: invalid row request");
     }
-    auto batch       = std::make_shared<Batch>();
-    batch->row_bytes = row_bytes;
+    auto batch         = std::make_shared<Batch>();
+    batch->row_bytes   = row_bytes;
+    batch->speculative = speculative;
     batch->offsets.assign(offsets.begin(), offsets.end());
     for (const auto offset : offsets) {
         if (offset > impl_->file_bytes || row_bytes > impl_->file_bytes - offset) {
@@ -359,10 +418,11 @@ std::uint64_t EngramDirectReader::submit(std::span<const std::uint64_t> offsets,
         ++impl_->counters.batches;
         impl_->counters.rows += offsets.size();
         impl_->counters.pages += pages;
+        impl_->counters.speculative_batches += speculative;
         if (batch->ops.empty()) {
             batch->done = true;
         } else {
-            impl_->queue.push_back(batch);
+            (speculative ? impl_->spec_queue : impl_->queue).push_back(batch);
         }
         impl_->tickets.emplace(ticket, std::move(batch));
     }
@@ -407,11 +467,44 @@ bool EngramDirectReader::ready(std::uint64_t ticket) const {
 }
 
 void EngramDirectReader::discard(std::uint64_t ticket) noexcept {
+    {
+        std::lock_guard lock(impl_->mutex);
+        const auto found = impl_->tickets.find(ticket);
+        if (found == impl_->tickets.end()) { return; }
+        found->second->discarded = true;
+        impl_->tickets.erase(found);
+    }
+    impl_->wake(); // the I/O thread cancels its speculative reads in flight
+}
+
+void EngramDirectReader::promote(std::uint64_t ticket) {
+    {
+        std::lock_guard lock(impl_->mutex);
+        const auto found = impl_->tickets.find(ticket);
+        if (found == impl_->tickets.end() || !found->second->speculative) { return; }
+        auto batch         = found->second;
+        batch->speculative = false;
+        auto& spec         = impl_->spec_queue;
+        const auto queued  = std::find(spec.begin(), spec.end(), batch);
+        if (queued != spec.end()) {
+            spec.erase(queued);
+            impl_->queue.push_front(batch); // its remaining reads go before other demand reads
+        }
+    }
+    impl_->wake();
+}
+
+void EngramDirectReader::set_speculative_depth(std::uint32_t depth) {
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->spec_depth = depth;
+    }
+    impl_->wake();
+}
+
+std::uint32_t EngramDirectReader::speculative_depth() const {
     std::lock_guard lock(impl_->mutex);
-    const auto found = impl_->tickets.find(ticket);
-    if (found == impl_->tickets.end()) { return; }
-    found->second->discarded = true;
-    impl_->tickets.erase(found);
+    return impl_->spec_depth;
 }
 
 EngramDirectReader::Counters EngramDirectReader::counters() const {

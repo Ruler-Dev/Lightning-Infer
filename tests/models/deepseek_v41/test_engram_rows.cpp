@@ -416,8 +416,49 @@ void direct_mode() {
         // Up to 64 rows are compared with the table: all 7 here, so the flipped byte is found.
         rejects([&] { (void)service.load_hot(state, corrupted); });
     }
+    // Speculative priority: SPEC_QD caps speculative reads (0: none until promoted), demand reads
+    // never wait behind them, begin() does not re-read rows a pending prefetch reads.
+    {
+        EngramRows service(storage, fixture.config.engram);
+        service.set_speculative_depth(0);
+        service.set_direct(true, 8);
+        const EngramRows mapped(storage, fixture.config.engram);
+        EngramRows::Workspace ws(64, 64 * 1024, g_row), oracle(64, 0, g_row);
+        auto held = service.prefetch(0, std::vector<std::uint64_t>{9, 10, 11}, ws);
+        check(service, storage, 1, {3, 4}, ws); // demand read completes while the prefetch waits
+        require(!service.ready(held), "speculative read issued beyond SPEC_QD 0");
+        const std::vector<std::uint64_t> rows{9, 12, 10};
+        std::vector<std::byte> out(rows.size() * g_row), expected(rows.size() * g_row);
+        auto gather = service.begin(0, rows, out, ws, &held);
+        require(gather.deferred.size() == 2 && gather.misses.size() == 1,
+                "begin() re-read rows of the pending prefetch");
+        service.promote(held);
+        service.harvest(held, ws);
+        service.finish(gather, ws);
+        mapped.read(0, rows, expected, oracle);
+        require(out == expected && ws.counters().prefetch_used == 2,
+                "deferred rows differ from the mapped rows");
+        // Deferred rows the prefetch never delivered (discarded) are read by finish().
+        auto lost = service.prefetch(0, std::vector<std::uint64_t>{20, 21}, ws);
+        auto fallback = service.begin(0, std::vector<std::uint64_t>{21, 20},
+                                      std::span<std::byte>(out).first(2 * g_row), ws, &lost);
+        service.discard(lost);
+        service.finish(fallback, ws);
+        std::vector<std::byte> lost_expected(2 * g_row);
+        mapped.read(0, std::vector<std::uint64_t>{21, 20}, lost_expected, oracle);
+        require(std::memcmp(out.data(), lost_expected.data(), lost_expected.size()) == 0,
+                "discarded prefetch rows were not read by finish()");
+        service.set_speculative_depth(2);
+        auto flowing = service.prefetch(1, std::vector<std::uint64_t>{30, 31, 32, 40, 50}, ws);
+        service.harvest(flowing, ws);
+        check(service, storage, 1, {30, 31, 32, 40, 50}, ws);
+        const auto direct = service.direct_counters();
+        require(direct.max_speculative_in_flight <= 2 && direct.speculative_batches == 3,
+                "speculative depth cap exceeded");
+    }
     std::cout << "Engram direct rows: exact bytes at QD 1/3/64, asynchronous and oversized "
-                 "gathers, discard, EOF tail, mode switch, compact rows, prefetch/harvest, state file: PASS\n";
+                 "gathers, discard, EOF tail, mode switch, compact rows, prefetch/harvest, state file, "
+                 "speculative priority: PASS\n";
 }
 
 void actual(const std::filesystem::path& artifact) {

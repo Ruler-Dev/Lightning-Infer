@@ -37,6 +37,8 @@ public:
             // Speculative prefetches (prefetch/harvest): rows requested (hot-cache misses),
             // rows inserted into the hot cache, prefetches dropped unfinished.
             std::uint64_t prefetch_rows = 0, prefetch_inserted = 0, prefetch_dropped = 0;
+            // Deferred rows of begin() served by the pending prefetch (not read twice).
+            std::uint64_t prefetch_used = 0;
             // Hot rows loaded from a state file (load_hot).
             std::uint64_t loaded_rows = 0;
         };
@@ -89,6 +91,10 @@ public:
         std::vector<std::uint64_t> miss_rows;  // their table rows
         std::span<std::byte> output;
         std::vector<std::byte> own;            // prefetch(): the rows land here
+        // begin() with a pending prefetch: misses that prefetch is already reading (not read
+        // again; finish() takes them from the hot cache once the prefetch was harvested).
+        std::vector<std::uint32_t> deferred;
+        std::vector<std::uint64_t> deferred_rows;
     };
 
     EngramRows(const GgufStorage& storage, const EngramHash& config);
@@ -113,18 +119,28 @@ public:
     // Direct mode only: starts reading the rows (hot-cache hits are copied at once) and returns
     // without waiting; finish() waits for the misses and fills them in. The same rows, bytes and
     // hot-cache contents as read(). discard() drops an unfinished gather.
+    // `pending`: an active prefetch() of the same layer whose rows are not read again; harvest()
+    // it before finish(), or finish() reads the rows it cannot find in the hot cache.
     [[nodiscard]] Gather begin(std::uint32_t layer, std::span<const std::uint64_t> rows,
-                               std::span<std::byte> output, Workspace& workspace) const;
+                               std::span<std::byte> output, Workspace& workspace,
+                               const Gather* pending = nullptr) const;
     void finish(Gather& gather, Workspace& workspace) const;
     void discard(Gather& gather) const noexcept;
 
     // Direct mode only: speculative read of the rows that miss the hot cache (no hit/miss
     // accounting, no LRU update); harvest() puts them into the hot cache. A later read/begin of
     // those rows then hits. ready(): every read of the gather completed (harvest won't block).
+    // `speculative`: the reads are speculative priority (EngramDirectReader); false reads them as
+    // demand reads.
     [[nodiscard]] Gather prefetch(std::uint32_t layer, std::span<const std::uint64_t> rows,
-                                  Workspace& workspace) const;
+                                  Workspace& workspace, bool speculative = true) const;
     [[nodiscard]] bool ready(const Gather& gather) const;
     void harvest(Gather& gather, Workspace& workspace) const;
+    // A prefetch whose candidate came true: its reads become demand reads.
+    void promote(const Gather& gather) const;
+    // Speculative (prefetch) reads in flight per source file (EngramDirectReader); applied to the
+    // readers now and to readers created later.
+    void set_speculative_depth(std::uint32_t depth);
 
     // Hot-cache persistence (INFERNIX_DEEPSEEK_ENGRAM_STATE_FILE). save_hot writes every valid hot
     // row with an identity of the tables (format, row bytes, per table: layer, offset, rows,
@@ -160,6 +176,7 @@ private:
     static void touch_hot(std::span<Workspace::HotRow> set, Workspace::HotRow* selected,
                           std::uint32_t layer, std::uint64_t row);
     std::vector<std::uint64_t> identity() const;
+    void finish_deferred(Gather& gather, Workspace& workspace) const;
     static void insert_hot(Workspace& workspace, std::uint32_t layer, std::uint64_t row,
                            const std::byte* bytes, std::size_t row_bytes, bool& hit);
 
@@ -168,6 +185,7 @@ private:
     std::vector<Source> sources_;
     std::vector<Table> tables_;
     bool direct_ = false;
+    std::uint32_t speculative_depth_ = 4;
     std::shared_ptr<const std::byte> owner_ = std::make_shared<const std::byte>();
 };
 

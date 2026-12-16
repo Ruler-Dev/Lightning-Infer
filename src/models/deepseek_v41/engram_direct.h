@@ -15,7 +15,14 @@
 // wait(ticket, output) copies the rows (in request order) into `output`. The bytes are the file's
 // bytes: identical to reading the same extents through the mapping.
 //
-// Thread safety: submit / wait / discard / counters may be called from any thread.
+// Priorities: a batch is demand (the step's own rows) or speculative (rows of a candidate next
+// token). Queued demand reads are always issued before queued speculative ones, and at most
+// speculative_depth() speculative reads are in flight, so the device queue a demand read lands
+// behind holds at most that many speculative reads. promote() turns a speculative batch into a
+// demand batch (its candidate came true); discard() of a speculative batch drops its queued reads
+// and cancels its reads in flight (CancelIoEx; a read the device already serves still finishes).
+//
+// Thread safety: submit / wait / discard / promote / counters may be called from any thread.
 
 #include <cstddef>
 #include <cstdint>
@@ -41,6 +48,10 @@ public:
         // Seconds the I/O thread spent inside ReadFile (issue); close to batch_seconds means the
         // system completed the "asynchronous" reads synchronously (no device queue depth).
         double issue_seconds = 0, max_issue_seconds = 0;
+        // Speculative batches / reads issued / reads cancelled in flight (discard), and the
+        // largest number of speculative reads in flight.
+        std::uint64_t speculative_batches = 0, speculative_reads = 0, cancelled_reads = 0;
+        std::uint64_t max_speculative_in_flight = 0;
     };
 
     // `file_bytes`: size of the file (extents must lie inside it).
@@ -53,7 +64,15 @@ public:
 
     // Starts reading `row_bytes` bytes at each offset; returns a ticket for wait/discard. An empty
     // request is valid (its wait returns at once).
-    std::uint64_t submit(std::span<const std::uint64_t> offsets, std::size_t row_bytes);
+    std::uint64_t submit(std::span<const std::uint64_t> offsets, std::size_t row_bytes,
+                         bool speculative = false);
+
+    // A speculative batch becomes a demand batch (no-op for demand or unknown tickets).
+    void promote(std::uint64_t ticket);
+
+    // Cap of speculative reads in flight (default 4; 0 issues none until promoted).
+    void set_speculative_depth(std::uint32_t depth);
+    [[nodiscard]] std::uint32_t speculative_depth() const;
 
     // Blocks until every read of the batch completed, copies offsets.size() * row_bytes bytes into
     // `output` (request order) and forgets the ticket; rethrows a read failure. Returns the

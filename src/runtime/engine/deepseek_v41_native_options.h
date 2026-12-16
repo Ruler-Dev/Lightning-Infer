@@ -445,6 +445,12 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
                 "DeepSeek Engram speculation: SPEC_LAYER <= 4096, SPEC_TOPK in [1, 8]");
         }
         toggles.engram_spec_all = flag("INFERNIX_DEEPSEEK_ENGRAM_SPEC_ALL", false);
+        toggles.engram_spec_qd  = static_cast<std::uint32_t>(
+            unsigned_value("INFERNIX_DEEPSEEK_ENGRAM_SPEC_QD", 4));
+        if (toggles.engram_spec_qd > 1024) {
+            throw std::invalid_argument("DeepSeek Engram speculation: SPEC_QD <= 1024");
+        }
+        toggles.engram_spec_final = flag("INFERNIX_DEEPSEEK_ENGRAM_SPEC_FINAL", false);
         // Expert-major prefill MoE (ProgramToggles::prefill_expert_major) and its tunables.
         toggles.prefill_expert_major = flag("INFERNIX_DEEPSEEK_PREFILL_EXPERT_MAJOR", false);
         {
@@ -519,6 +525,7 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         toggles.prefill_attention_batched =
             flag("INFERNIX_DEEPSEEK_PREFILL_ATTENTION_BATCHED", false);
         toggles.prefill_attention_fast = flag("INFERNIX_DEEPSEEK_PREFILL_ATTENTION_FAST", false);
+        toggles.cpu_layer_batch = flag("INFERNIX_DEEPSEEK_CPU_LAYER_BATCH", false);
         // Decode-shaped batched verification (ProgramToggles::verify_lean).
         toggles.verify_lean       = flag("INFERNIX_DEEPSEEK_DSPARK_VERIFY_LEAN", false);
         toggles.verify_lean_column_attention =
@@ -635,18 +642,19 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "PREFILL_EM_GPU_ROW_US", "PREFILL_EM_LINK_GBPS"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 37> schedule{
+    static constexpr std::array<std::string_view, 40> schedule{
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
         "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
         "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64", "LEAN_DECODE",
         "DSPARK_VERIFY_OVERLAP", "SYNC_LEAN", "DSPARK_VERIFY_LEAN",
         "DSPARK_VERIFY_LEAN_COLUMN_ATTENTION", "LANE_PREFETCH", "FAST_LAYER",
         "FAST_LAYER_MASK", "ENGRAM_DIRECT", "ENGRAM_SPEC_LAYER", "ENGRAM_SPEC_TOPK",
-        "ENGRAM_SPEC_ALL", "FAST_LAYER_CHECK", "PREFILL_EXPERT_MAJOR",
+        "ENGRAM_SPEC_ALL", "ENGRAM_SPEC_QD", "ENGRAM_SPEC_FINAL", "FAST_LAYER_CHECK", "PREFILL_EXPERT_MAJOR",
         "PREFILL_EM_CPU", "PREFILL_EM_CPU_ROW_US", "PREFILL_EM_REMOTE", "PREFILL_EM_REMOTE_ROWS",
         "PREFILL_EM_STAGING_MIB",
         "PREFILL_EM_TILE", "PREFILL_EM_DOWN_ROWS", "PREFILL_EM_KERNEL", "PREFILL_EM_SHARED",
-        "PREFILL_EM_PROFILE", "PREFILL_ATTENTION_BATCHED", "PREFILL_ATTENTION_FAST"};
+        "PREFILL_EM_PROFILE", "PREFILL_ATTENTION_BATCHED", "PREFILL_ATTENTION_FAST",
+        "CPU_LAYER_BATCH"};
     if (std::find(schedule.begin(), schedule.end(), key) != schedule.end()) { return true; }
     for (const auto name : per_segment) {
         if (key == name) { return true; }

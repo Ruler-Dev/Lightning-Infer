@@ -88,7 +88,7 @@ void print(const char* name, const Stats& stats, std::size_t tokens, double page
 int main(int argc, char** argv) {
     try {
         if (argc < 2) {
-            std::cerr << "usage: " << argv[0] << " <artifact.ninfer> [tokens] [prefill]\n";
+            std::cerr << "usage: " << argv[0] << " <artifact.ninfer> [tokens] [prefill] [depths] [mmap] [extra] [raw_only]\n";
             return 77;
         }
         const std::size_t tokens  = argc > 2 ? std::stoul(argv[2]) : 160;
@@ -105,6 +105,10 @@ int main(int argc, char** argv) {
             }
         }
         const bool run_mmap = argc > 5 ? std::stoul(argv[5]) != 0 : true;
+        // extra=1: per depth also unsorted issue order, layer-1 rows only, and a demand read
+        // behind 3 candidates' speculative reads (FIFO vs speculative priority with SPEC_QD 4).
+        const bool extra = argc > 6 && std::stoul(argv[6]) != 0;
+        const bool only_raw = argc > 7 && std::stoul(argv[7]) != 0;
         infernix::artifact::Reader reader(argv[1]);
         const auto& text    = reader.directory().component("text");
         const auto config   = parse_text_config(text.config);
@@ -155,7 +159,85 @@ int main(int argc, char** argv) {
                         static_cast<unsigned long long>(counters.max_in_flight),
                         counters.issue_seconds * 1e3, counters.max_issue_seconds * 1e6,
                         counters.batch_seconds * 1e3);
+            if (!extra) { continue; }
+            const auto offsets_of = [&](const std::vector<std::vector<std::uint64_t>>& token,
+                                        std::size_t layer_count) {
+                std::vector<std::uint64_t> offsets;
+                for (std::size_t layer = 0; layer < layer_count; ++layer) {
+                    for (const auto row : token[layer]) {
+                        offsets.push_back(storage.engram_row(layers[layer], row).offset);
+                    }
+                }
+                return offsets;
+            };
+            // Unsorted: one batch per row, issued in hash order (FIFO across batches).
+            {
+                const auto unsorted = token_rows(hasher, config, tokens, seed++);
+                std::vector<double> took;
+                std::vector<std::byte> one(row_bytes);
+                for (const auto& token : unsorted) {
+                    const auto offsets = offsets_of(token, layers.size());
+                    std::vector<std::uint64_t> tickets;
+                    const auto started = Clock::now();
+                    for (const auto offset : offsets) {
+                        tickets.push_back(reader.submit({&offset, 1}, row_bytes));
+                    }
+                    for (const auto ticket : tickets) { reader.wait(ticket, one); }
+                    took.push_back(
+                        std::chrono::duration<double, std::micro>(Clock::now() - started).count());
+                }
+                const std::string label = "unsort QD" + std::to_string(depth);
+                print(label.c_str(), summarize(took), tokens, 0);
+            }
+            // Layer-1 rows only (the rows decode waits for first).
+            {
+                const auto first_rows = token_rows(hasher, config, tokens, seed++);
+                std::vector<double> took;
+                for (const auto& token : first_rows) {
+                    const auto offsets = offsets_of(token, 1);
+                    const auto started = Clock::now();
+                    std::vector<std::byte> first(offsets.size() * row_bytes);
+                    reader.wait(reader.submit(offsets, row_bytes), first);
+                    took.push_back(
+                        std::chrono::duration<double, std::micro>(Clock::now() - started).count());
+                }
+                const std::string label = "L1only QD" + std::to_string(depth);
+                print(label.c_str(), summarize(took), tokens, 0);
+            }
+            // Demand layer-1 read submitted right after 3 candidates' layer-1 reads.
+            for (const bool priority : {false, true}) {
+                reader.set_speculative_depth(4);
+                const auto demand_rows = token_rows(hasher, config, tokens, seed++);
+                std::vector<double> took;
+                const auto before = reader.counters();
+                for (const auto& token : demand_rows) {
+                    std::vector<std::uint64_t> spec;
+                    for (int candidate = 0; candidate < 3; ++candidate) {
+                        const auto guess = token_rows(hasher, config, 1, seed++);
+                        spec.push_back(
+                            reader.submit(offsets_of(guess[0], 1), row_bytes, priority));
+                    }
+                    const auto offsets = offsets_of(token, 1);
+                    const auto started = Clock::now();
+                    std::vector<std::byte> first(offsets.size() * row_bytes);
+                    reader.wait(reader.submit(offsets, row_bytes), first);
+                    took.push_back(
+                        std::chrono::duration<double, std::micro>(Clock::now() - started).count());
+                    for (const auto ticket : spec) { reader.discard(ticket); }
+                }
+                const auto after = reader.counters();
+                const std::string label =
+                    (priority ? "prio4 QD" : "fifo QD") + std::to_string(depth);
+                print(label.c_str(), summarize(took), tokens, 0);
+                std::printf("             spec_reads=%llu cancelled=%llu max_spec_qd=%llu\n",
+                            static_cast<unsigned long long>(after.speculative_reads -
+                                                            before.speculative_reads),
+                            static_cast<unsigned long long>(after.cancelled_reads -
+                                                            before.cancelled_reads),
+                            static_cast<unsigned long long>(after.max_speculative_in_flight));
+            }
         }
+        if (only_raw) { return 0; }
 
         const EngramRows mapped(storage, config.engram);
         const auto slot      = std::size_t(columns) * row_bytes;

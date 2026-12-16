@@ -1371,28 +1371,40 @@ int self_test() {
     values.erase("INFERNIX_DEEPSEEK_ENGRAM_CACHE_MIB");
     check(deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_ENGRAM_SPEC_LAYER") &&
               deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_ENGRAM_SPEC_TOPK") &&
+              deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_ENGRAM_SPEC_QD") &&
+              deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_ENGRAM_SPEC_FINAL") &&
               !deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_ENGRAM_STATE_FILE"),
           "Engram speculation switchable, state file construction-only");
     check(base.options.toggles.engram_spec_layer == 0 && base.options.toggles.engram_spec_topk == 3 &&
-              !base.options.toggles.engram_spec_all && base.options.engram_state_file.empty(),
+              !base.options.toggles.engram_spec_all && base.options.engram_state_file.empty() &&
+              base.options.toggles.engram_spec_qd == 4 && !base.options.toggles.engram_spec_final,
           "Engram speculation off by default");
     values["INFERNIX_DEEPSEEK_ENGRAM_SPEC_LAYER"] = "36";
     values["INFERNIX_DEEPSEEK_ENGRAM_SPEC_TOPK"]  = "2";
     values["INFERNIX_DEEPSEEK_ENGRAM_SPEC_ALL"]   = "1";
     values["INFERNIX_DEEPSEEK_ENGRAM_STATE_FILE"] = "engram.state";
+    values["INFERNIX_DEEPSEEK_ENGRAM_SPEC_QD"]    = "0";
+    values["INFERNIX_DEEPSEEK_ENGRAM_SPEC_FINAL"] = "1";
     {
         const auto parsed = runtime::parse_deepseek_v41_environment(engine, fake);
         check(parsed.options.toggles.engram_spec_layer == 36 &&
                   parsed.options.toggles.engram_spec_topk == 2 &&
                   parsed.options.toggles.engram_spec_all &&
-                  parsed.options.engram_state_file == "engram.state",
+                  parsed.options.engram_state_file == "engram.state" &&
+                  parsed.options.toggles.engram_spec_qd == 0 &&
+                  parsed.options.toggles.engram_spec_final,
               "Engram speculation and state file parsed");
     }
+    values["INFERNIX_DEEPSEEK_ENGRAM_SPEC_QD"] = "1025";
+    check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
+          "ENGRAM_SPEC_QD=1025 rejected");
+    values["INFERNIX_DEEPSEEK_ENGRAM_SPEC_QD"]   = "0";
     values["INFERNIX_DEEPSEEK_ENGRAM_SPEC_TOPK"] = "0";
     check(throws([&] { (void)runtime::parse_deepseek_v41_environment(engine, fake); }),
           "ENGRAM_SPEC_TOPK=0 rejected");
     for (const auto* key : {"INFERNIX_DEEPSEEK_ENGRAM_SPEC_LAYER", "INFERNIX_DEEPSEEK_ENGRAM_SPEC_TOPK",
-                            "INFERNIX_DEEPSEEK_ENGRAM_SPEC_ALL", "INFERNIX_DEEPSEEK_ENGRAM_STATE_FILE"}) {
+                            "INFERNIX_DEEPSEEK_ENGRAM_SPEC_ALL", "INFERNIX_DEEPSEEK_ENGRAM_STATE_FILE",
+                            "INFERNIX_DEEPSEEK_ENGRAM_SPEC_QD", "INFERNIX_DEEPSEEK_ENGRAM_SPEC_FINAL"}) {
         values.erase(key);
     }
     check(!base.options.toggles.verify_cpu_overlap && !base.dspark.batched,

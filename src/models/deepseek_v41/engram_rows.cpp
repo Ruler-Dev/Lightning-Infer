@@ -192,6 +192,7 @@ void EngramRows::set_direct(bool enabled, std::uint32_t queue_depth) {
             if (!source.direct) {
                 source.direct =
                     std::make_unique<EngramDirectReader>(source.path, source.bytes, queue_depth);
+                source.direct->set_speculative_depth(speculative_depth_);
             }
         }
     }
@@ -216,6 +217,11 @@ EngramDirectReader::Counters EngramRows::direct_counters() const {
         total.wait_seconds += part.wait_seconds;
         total.issue_seconds += part.issue_seconds;
         total.max_issue_seconds = std::max(total.max_issue_seconds, part.max_issue_seconds);
+        total.speculative_batches += part.speculative_batches;
+        total.speculative_reads += part.speculative_reads;
+        total.cancelled_reads += part.cancelled_reads;
+        total.max_speculative_in_flight =
+            std::max(total.max_speculative_in_flight, part.max_speculative_in_flight);
     }
     return total;
 }
@@ -296,7 +302,9 @@ void EngramRows::insert_hot(Workspace& workspace, std::uint32_t layer, std::uint
 }
 
 EngramRows::Gather EngramRows::begin(std::uint32_t layer, std::span<const std::uint64_t> rows,
-                                     std::span<std::byte> output, Workspace& workspace) const {
+                                     std::span<std::byte> output, Workspace& workspace,
+                                     const Gather* pending) const {
+    if (pending && (!pending->active || pending->layer != layer)) { pending = nullptr; }
     // A gather may hold any number of rows (a prompt pass gathers every column at once).
     const auto& table  = table_of(layer, rows, output.size(), workspace, false);
     const auto& source = sources_[table.source];
@@ -330,6 +338,12 @@ EngramRows::Gather EngramRows::begin(std::uint32_t layer, std::span<const std::u
             touch_hot(set, selected, layer, rows[index]);
             continue;
         }
+        if (pending && std::find(pending->miss_rows.begin(), pending->miss_rows.end(),
+                                 rows[index]) != pending->miss_rows.end()) {
+            gather.deferred.push_back(static_cast<std::uint32_t>(index));
+            gather.deferred_rows.push_back(rows[index]);
+            continue;
+        }
         const auto address = table.offset + rows[index] * row_bytes;
         gather.misses.push_back(static_cast<std::uint32_t>(index));
         gather.miss_rows.push_back(rows[index]);
@@ -352,6 +366,7 @@ void EngramRows::finish(Gather& gather, Workspace& workspace) const {
     const auto row_bytes = row_bytes_;
     const auto misses    = gather.misses.size();
     ++workspace.counters_.direct_gathers;
+    if (!gather.deferred.empty()) { finish_deferred(gather, workspace); }
     if (misses == 0) { return; }
     auto& buffer = workspace.direct_rows_;
     buffer.resize(misses * row_bytes);
@@ -373,6 +388,61 @@ void EngramRows::finish(Gather& gather, Workspace& workspace) const {
     workspace.counters_.blocks += gather.blocks;
 }
 
+// Deferred rows (read by a pending prefetch, harvested into the hot cache by now): copied from
+// the hot cache; a row it does not hold (prefetch dropped or not harvested, row evicted) is read.
+void EngramRows::finish_deferred(Gather& gather, Workspace& workspace) const {
+    const auto row_bytes = row_bytes_;
+    std::vector<std::uint32_t> missing;
+    std::vector<std::uint64_t> extents;
+    const auto& table = *std::find_if(tables_.begin(), tables_.end(),
+                                      [&](const Table& value) { return value.layer == gather.layer; });
+    for (std::size_t index = 0; index < gather.deferred.size(); ++index) {
+        std::span<Workspace::HotRow> set;
+        bool hit       = false;
+        auto* selected = lookup_hot(workspace, gather.layer, gather.deferred_rows[index], set, hit);
+        if (hit) {
+            std::memcpy(gather.output.data() + std::size_t(gather.deferred[index]) * row_bytes,
+                        workspace.bytes_of(selected), row_bytes);
+            touch_hot(set, selected, gather.layer, gather.deferred_rows[index]);
+        } else {
+            missing.push_back(static_cast<std::uint32_t>(index));
+            extents.push_back(table.offset + gather.deferred_rows[index] * row_bytes);
+        }
+    }
+    workspace.counters_.cache_misses += gather.deferred.size();
+    workspace.counters_.prefetch_used += gather.deferred.size() - missing.size();
+    if (!missing.empty()) {
+        auto& direct = *sources_[gather.source].direct;
+        std::vector<std::byte> bytes(missing.size() * row_bytes);
+        const auto seconds = direct.wait(direct.submit(extents, row_bytes), bytes);
+        workspace.counters_.direct_wait_seconds += seconds;
+        workspace.counters_.direct_rows += missing.size();
+        for (std::size_t miss = 0; miss < missing.size(); ++miss) {
+            const auto index = missing[miss];
+            std::memcpy(gather.output.data() + std::size_t(gather.deferred[index]) * row_bytes,
+                        bytes.data() + miss * row_bytes, row_bytes);
+            bool hit = false;
+            insert_hot(workspace, gather.layer, gather.deferred_rows[index],
+                       bytes.data() + miss * row_bytes, row_bytes, hit);
+        }
+    }
+    gather.deferred.clear();
+    gather.deferred_rows.clear();
+}
+
+void EngramRows::promote(const Gather& gather) const {
+    if (gather.active && !gather.misses.empty() && sources_[gather.source].direct) {
+        sources_[gather.source].direct->promote(gather.ticket);
+    }
+}
+
+void EngramRows::set_speculative_depth(std::uint32_t depth) {
+    speculative_depth_ = depth;
+    for (auto& source : sources_) {
+        if (source.direct) { source.direct->set_speculative_depth(depth); }
+    }
+}
+
 void EngramRows::discard(Gather& gather) const noexcept {
     if (!gather.active) { return; }
     gather.active = false;
@@ -384,7 +454,7 @@ void EngramRows::discard(Gather& gather) const noexcept {
 // ---- speculative prefetch ---------------------------------------------------------------------
 
 EngramRows::Gather EngramRows::prefetch(std::uint32_t layer, std::span<const std::uint64_t> rows,
-                                        Workspace& workspace) const {
+                                        Workspace& workspace, bool speculative) const {
     const auto& table  = table_of(layer, rows, rows.size() * row_bytes_, workspace, false);
     const auto& source = sources_[table.source];
     if (!direct_ || !source.direct) {
@@ -414,7 +484,9 @@ EngramRows::Gather EngramRows::prefetch(std::uint32_t layer, std::span<const std
     }
     gather.own.resize(gather.miss_rows.size() * row_bytes_);
     gather.output = gather.own;
-    if (!extents.empty()) { gather.ticket = source.direct->submit(extents, row_bytes_); }
+    if (!extents.empty()) {
+        gather.ticket = source.direct->submit(extents, row_bytes_, speculative);
+    }
     workspace.counters_.prefetch_rows += extents.size();
     gather.active = true;
     return gather;

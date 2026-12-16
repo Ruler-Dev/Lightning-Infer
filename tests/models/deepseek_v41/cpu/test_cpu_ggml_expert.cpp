@@ -628,6 +628,9 @@ void benchmark(int argc, char** argv) {
     std::size_t pool_mb     = 1100;
     std::size_t iterations  = 0;
     std::size_t tokens      = 1;
+    std::size_t experts     = 1;  // --experts: routes per layer call
+    std::size_t batched     = 0;  // --batched 1: one canonical_experts_avx2 call for all routes
+    std::size_t gap_us      = 0;  // --gap-us: idle gap between layer calls (busy wait)
     std::string classes_arg = "xxs_xxs_iq3xxs,xs_xs_mxfp4,s_s_iq3s,iq3xxs_iq3xxs_mxfp4,iq1m,"
                               "xxs_xxs_iq1m,xs_xs_iq1m,iq1m_iq1m_xxs";
     std::string kernels_arg = "fused,ggml";
@@ -642,6 +645,12 @@ void benchmark(int argc, char** argv) {
             iterations = parse_list(value).at(0);
         } else if (key == "--tokens") {
             tokens = parse_list(value).at(0);
+        } else if (key == "--experts") {
+            experts = parse_list(value).at(0);
+        } else if (key == "--batched") {
+            batched = parse_list(value).at(0);
+        } else if (key == "--gap-us") {
+            gap_us = parse_list(value).at(0);
         } else if (key == "--classes") {
             classes_arg = value;
         } else if (key == "--kernels") {
@@ -652,10 +661,10 @@ void benchmark(int argc, char** argv) {
     }
     const auto team = canonical_team_options();
     std::printf("cold-weight CPU expert benchmark K=5120 M=2304 T=%zu pool>=%zu MB pin=%d "
-                "spin_us=%u\n",
-                tokens, pool_mb, int(team.pin), team.spin_us);
+                "spin_us=%u experts/call=%zu batched=%zu gap_us=%zu\n",
+                tokens, pool_mb, int(team.pin), team.spin_us, experts, batched, gap_us);
     const auto input = realistic_input(5120, tokens, 0x1234);
-    std::vector<float> output(5120 * tokens);
+    std::vector<float> output(5120 * tokens * experts);
     for (const auto& expert_class : expert_classes()) {
         if (classes_arg != "all" &&
             ("," + classes_arg + ",").find(std::string(",") + expert_class.name + ",") ==
@@ -664,6 +673,33 @@ void benchmark(int argc, char** argv) {
         }
         const auto pool  = make_pool(expert_class.formats, pool_mb << 20);
         const auto count = pool.experts.size();
+        if (kernels_arg.find("prefetch") != std::string::npos) {
+            // Read-only streaming of the same cold experts (canonical_experts_prefetch): the
+            // memory bound of the team's access pattern.
+            for (const auto workers : worker_counts) {
+                const auto calls = iterations ? iterations : std::max<std::size_t>(2 * count, 16);
+                std::vector<double> samples;
+                std::size_t cursor = 0;
+                for (std::size_t call = 0; call < calls + 2; ++call) {
+                    std::vector<CanonicalExpertWeights> list;
+                    for (std::size_t e = 0; e < experts; ++e) {
+                        const auto& weights = pool.experts[cursor++ % count];
+                        list.push_back({weights[0], weights[1], weights[2]});
+                    }
+                    const auto start = std::chrono::steady_clock::now();
+                    (void)canonical_experts_prefetch(list, workers, nullptr);
+                    const auto end = std::chrono::steady_clock::now();
+                    if (call >= 2) {
+                        samples.push_back(std::chrono::duration<double, std::milli>(end - start).count() /
+                                          double(experts));
+                    }
+                }
+                const double mean =
+                    std::accumulate(samples.begin(), samples.end(), 0.0) / samples.size();
+                std::printf("class=%s kernel=prefetch workers=%u mean_ms=%.4f GB/s=%.2f\n",
+                            expert_class.name, workers, mean, pool.expert_bytes / (mean * 1e6));
+            }
+        }
         for (const auto kernel : {CanonicalCpuKernel::fused, CanonicalCpuKernel::ggml}) {
             const char* kernel_name = kernel == CanonicalCpuKernel::fused ? "fused" : "ggml";
             if (kernels_arg.find(kernel_name) == std::string::npos) { continue; }
@@ -672,13 +708,29 @@ void benchmark(int argc, char** argv) {
                 std::vector<double> samples;
                 std::size_t cursor = 0;
                 for (std::size_t call = 0; call < calls + 2; ++call) {
-                    const auto& weights = pool.experts[cursor++ % count];
-                    const CanonicalExpertJob job{weights[0], weights[1], weights[2], input, output};
+                    std::vector<CanonicalExpertJob> jobs;
+                    for (std::size_t e = 0; e < experts; ++e) {
+                        const auto& weights = pool.experts[cursor++ % count];
+                        jobs.push_back({weights[0], weights[1], weights[2], input,
+                                        std::span(output).subspan(e * 5120 * tokens, 5120 * tokens)});
+                    }
+                    if (gap_us) {
+                        const auto until = std::chrono::steady_clock::now() +
+                                           std::chrono::microseconds(gap_us);
+                        while (std::chrono::steady_clock::now() < until) {}
+                    }
                     const auto start = std::chrono::steady_clock::now();
-                    canonical_experts_avx2({&job, 1}, tokens, 10.0F, {workers, false, kernel});
+                    if (batched) {
+                        canonical_experts_avx2(jobs, tokens, 10.0F, {workers, false, kernel});
+                    } else {
+                        for (const auto& job : jobs) {
+                            canonical_experts_avx2({&job, 1}, tokens, 10.0F, {workers, false, kernel});
+                        }
+                    }
                     const auto end = std::chrono::steady_clock::now();
                     if (call >= 2) {
-                        samples.push_back(std::chrono::duration<double, std::milli>(end - start).count());
+                        samples.push_back(std::chrono::duration<double, std::milli>(end - start).count() /
+                                          double(experts));
                     }
                 }
                 std::sort(samples.begin(), samples.end());
