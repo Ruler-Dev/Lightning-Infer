@@ -740,6 +740,22 @@ struct SegmentExecution {
                 }
                 options.experts.device_bytes = (free - reserve - frame_headroom) / 256 * 256;
                 options.experts.device_auto  = false;
+                // INFERNIX_DEEPSEEK_EXPERT_VRAM_BYTES_<cuda device>: pin this device's expert
+                // pool (placement then no longer depends on the free VRAM at startup). Capped at
+                // the automatic budget so a busier GPU cannot run out of memory.
+                const auto pin_key =
+                    "INFERNIX_DEEPSEEK_EXPERT_VRAM_BYTES_" + std::to_string(device.device);
+                if (const char* pin = std::getenv(pin_key.c_str()); pin && *pin) {
+                    const auto pinned = std::strtoull(pin, nullptr, 10) / 256 * 256;
+                    if (pinned > options.experts.device_bytes) {
+                        std::fprintf(stderr,
+                                     "expert_tier_pin device=%d requested=%llu capped=%llu\n",
+                                     device.device, static_cast<unsigned long long>(pinned),
+                                     static_cast<unsigned long long>(options.experts.device_bytes));
+                    } else if (pinned) {
+                        options.experts.device_bytes = pinned;
+                    }
+                }
             }
             if (options.profile) {
                 std::fprintf(stderr,
