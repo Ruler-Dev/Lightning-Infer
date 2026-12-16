@@ -6,6 +6,7 @@
 #include "product/speculative_options.h"
 
 #include <nlohmann/json.hpp>
+#include <cuda_profiler_api.h>
 
 #include <algorithm>
 #include <charconv>
@@ -1008,7 +1009,14 @@ int run_benchmark(Runner& runner, const Options& options, const std::vector<Turn
             emit({{"event", "turn_begin"}, {"turn", index}, {"pass", pass.index},
                   {"variant", pass.variant}, {"name", turn.name}, {"warmup", warmup},
                   {"prompt_tokens", prompt.size()}, {"runtime_before", before}});
+            // INFERNIX_PROFILE_CAPTURE_TURN=<n>: cudaProfilerStart/Stop around turn n of the
+            // first pass (Nsight Systems --capture-range=cudaProfilerApi).
+            const char* capture_env = std::getenv("INFERNIX_PROFILE_CAPTURE_TURN");
+            const bool capture      = capture_env && !warmup && pass.index == 0 &&
+                                 std::strtoul(capture_env, nullptr, 10) == index;
+            if (capture) { cudaProfilerStart(); }
             auto outcome       = runner.generate(prompt, max_tokens, options.token_timeline);
+            if (capture) { cudaProfilerStop(); }
             const auto& result = outcome.result;
             boundary({{"event", "turn_end"}, {"turn", index}, {"pass", pass.index},
                       {"warmup", warmup}});
