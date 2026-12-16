@@ -515,6 +515,20 @@ contract::PrefillProgress DeepSeekV41Program::advance_prefill(contract::Sequence
         } catch (const native::ProgramStateCapacityError&) {}
     }
     if (progress.complete) {
+        // Prompt-adaptive expert placement (ProgramToggles::expert_replace_alpha); placement only.
+        const auto replaced = native_->replace_experts(state.base.facts.effective_output_tokens);
+        if (replaced.enabled) {
+            std::fprintf(stderr,
+                         "deepseek_expert_replace reason=%s prompt_tokens=%.0f max_tokens=%u "
+                         "before=%.1f cv_after=%.1f target_after=%.1f saving_ms=%.3f "
+                         "copy_ms_est=%.1f wanted=%u moved=%u failed=%u bytes=%llu seconds=%.3f\n",
+                         replaced.reason, replaced.prompt_tokens,
+                         static_cast<unsigned>(state.base.facts.effective_output_tokens),
+                         replaced.before, replaced.cv_after, replaced.target_after,
+                         replaced.saving_ms_per_token, replaced.copy_ms_estimate, replaced.wanted,
+                         replaced.moved, replaced.failed,
+                         static_cast<unsigned long long>(replaced.bytes), replaced.seconds);
+        }
         progress.pending.emplace(sample_pending(logits));
         if (profile_) { emit_deepseek_v41_profile(*native_, "prefill"); }
     }

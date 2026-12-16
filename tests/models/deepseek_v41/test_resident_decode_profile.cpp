@@ -1014,6 +1014,21 @@ int run_benchmark(Runner& runner, const Options& options, const std::vector<Turn
             const char* capture_env = std::getenv("INFERNIX_PROFILE_CAPTURE_TURN");
             const bool capture      = capture_env && !warmup && pass.index == 0 &&
                                  std::strtoul(capture_env, nullptr, 10) == index;
+            // INFERNIX_PROFILE_SLEEP_BEFORE_TURN=<turn>:<seconds>[,<turn>:<seconds>...]: idle sleep
+            // before measured turn <turn> of the first pass (drive-window timing experiments).
+            if (const char* sleeps = std::getenv("INFERNIX_PROFILE_SLEEP_BEFORE_TURN");
+                sleeps && !warmup && pass.index == 0) {
+                std::stringstream list(sleeps);
+                std::string item;
+                while (std::getline(list, item, ',')) {
+                    const auto colon = item.find(':');
+                    if (colon == std::string::npos) { continue; }
+                    if (std::stoul(item.substr(0, colon)) != index) { continue; }
+                    const auto seconds = std::stoul(item.substr(colon + 1));
+                    std::fprintf(stderr, "resident_decode_sleep turn=%zu seconds=%lu\n", index, seconds);
+                    std::this_thread::sleep_for(std::chrono::seconds(seconds));
+                }
+            }
             if (capture) { cudaProfilerStart(); }
             auto outcome       = runner.generate(prompt, max_tokens, options.token_timeline);
             if (capture) { cudaProfilerStop(); }
@@ -1394,8 +1409,12 @@ int self_test() {
           "Engram speculation off by default");
     check(!base.options.toggles.attention_graph && !base.options.toggles.index_score_int &&
               deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_ATTENTION_GRAPH") &&
-              deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_INDEX_SCORE_INT"),
-          "attention graph and integer index scores off by default, switchable");
+              deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_INDEX_SCORE_INT") &&
+              !base.options.toggles.routed_grouped &&
+              deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_ROUTED_GROUPED") &&
+              !base.options.toggles.prefill_columns_batched &&
+              deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_PREFILL_COLUMNS_BATCHED"),
+          "attention graph, integer index scores, grouped routes off by default, switchable");
     values["INFERNIX_DEEPSEEK_ENGRAM_SPEC_LAYER"] = "36";
     values["INFERNIX_DEEPSEEK_ENGRAM_SPEC_TOPK"]  = "2";
     values["INFERNIX_DEEPSEEK_ENGRAM_SPEC_ALL"]   = "1";

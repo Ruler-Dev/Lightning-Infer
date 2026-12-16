@@ -154,7 +154,11 @@ struct ExpertResidency::Impl {
     const GgufStorage& storage;
     DeviceContext& device;
     std::uint32_t begin, end, experts;
-    std::array<std::vector<std::atomic<std::uint32_t>>, 2> phase_counts; // route_counts()
+    // route_counts(): [0] prefill routes of even per-layer calls, [1] decode, [2] prefill routes
+    // of odd calls (a prefill touches each layer once per column in column order, so the halves
+    // are alternate prompt tokens); prefill_calls counts the prefill touches of each layer.
+    std::array<std::vector<std::atomic<std::uint32_t>>, 3> phase_counts;
+    std::vector<std::atomic<std::uint32_t>> prefill_calls;
     std::vector<std::uint64_t> sizes;
     std::vector<ExpertHostBlock> host;
     DeviceBuffer resident, staging;
@@ -994,6 +998,7 @@ ExpertResidency::ExpertResidency(const GgufStorage& storage, std::uint32_t begin
     for (auto& counts : impl_->phase_counts) {
         counts = std::vector<std::atomic<std::uint32_t>>(std::size_t(end - begin) * experts);
     }
+    impl_->prefill_calls = std::vector<std::atomic<std::uint32_t>>(end - begin);
 }
 
 void ExpertResidency::set_route_phase(int phase) noexcept {
@@ -1001,10 +1006,15 @@ void ExpertResidency::set_route_phase(int phase) noexcept {
 }
 
 std::vector<std::uint32_t> ExpertResidency::route_counts(int phase) const {
-    const auto& counts = impl_->phase_counts[phase ? 1 : 0];
-    std::vector<std::uint32_t> result(counts.size());
-    for (std::size_t key = 0; key < counts.size(); ++key) {
-        result[key] = counts[key].load(std::memory_order_relaxed);
+    const auto& counts = impl_->phase_counts;
+    std::vector<std::uint32_t> result(counts[0].size());
+    for (std::size_t key = 0; key < result.size(); ++key) {
+        const auto even = counts[0][key].load(std::memory_order_relaxed);
+        const auto odd  = counts[2][key].load(std::memory_order_relaxed);
+        result[key]     = phase == 1 ? counts[1][key].load(std::memory_order_relaxed)
+                          : phase == 2 ? even
+                          : phase == 3 ? odd
+                                       : even + odd;
     }
     return result;
 }
@@ -1031,7 +1041,13 @@ void ExpertResidency::touch(std::uint32_t layer, std::span<const std::int32_t> e
     }
     impl_->gpu_cache->touch(keys);
     impl_->host_cache->touch(keys);
-    auto& phase = impl_->phase_counts[g_route_phase.load(std::memory_order_relaxed)];
+    std::size_t slot = 1;
+    if (g_route_phase.load(std::memory_order_relaxed) == 0) {
+        const auto call =
+            impl_->prefill_calls[layer - impl_->begin].fetch_add(1, std::memory_order_relaxed);
+        slot = (call & 1U) ? 2 : 0;
+    }
+    auto& phase = impl_->phase_counts[slot];
     for (const auto key : keys) { phase[key].fetch_add(1, std::memory_order_relaxed); }
     impl_->routed_group = std::move(keys);
 }
@@ -1312,6 +1328,99 @@ void ExpertResidency::on_host(std::uint32_t layer, std::uint32_t expert,
             impl_->peers.retire(layer, expert, false);
         }
     }
+}
+
+std::uint64_t ExpertResidency::device_capacity_bytes() const {
+    return impl_->gpu_cache->capacity_bytes();
+}
+
+bool ExpertResidency::swap_into_device(std::uint32_t layer, std::uint32_t expert,
+                                       std::uint32_t victim_layer, std::uint32_t victim_expert) {
+    auto& state = *impl_;
+    state.device.bind_to_current_thread();
+    drain_prefetch();
+    state.settle();
+    state.device.synchronize();
+    const auto selected = state.key(layer, expert);
+    const auto victim   = state.key(victim_layer, victim_expert);
+    const auto bytes    = static_cast<std::size_t>(state.sizes[selected]);
+    if (state.sizes[victim] != state.sizes[selected] || !state.gpu_cache->absent(selected) ||
+        !state.gpu_cache->idle(victim)) {
+        return false;
+    }
+    auto* staging_bytes = static_cast<std::byte*>(state.staging.p);
+    auto* vram          = static_cast<std::byte*>(state.resident.p);
+    ExpertExchangeIo io;
+    io.upload = [&](std::span<const std::byte> source,
+                    const std::optional<ExpertClassCache::Lease>& frame) {
+        if (source.size() != bytes) {
+            throw std::runtime_error("DeepSeek replace: RAM frame size changed");
+        }
+        auto* target = frame ? vram + frame->offset : staging_bytes;
+        CUDA_CHECK(cudaMemcpyAsync(target, source.data(), bytes, cudaMemcpyHostToDevice,
+                                   state.device.stream));
+        state.device.synchronize();
+        state.counters.upload_bytes += bytes;
+    };
+    io.write_back = [&](const ExpertClassCache::Lease& planned, std::span<std::byte> target) {
+        if (planned.bytes != target.size()) {
+            throw std::runtime_error("DeepSeek replace: writeback frame size changed");
+        }
+        CUDA_CHECK(cudaMemcpyAsync(target.data(), vram + planned.offset, target.size(),
+                                   cudaMemcpyDeviceToHost, state.device.stream));
+        state.device.synchronize();
+        state.counters.demotion_bytes += target.size();
+        ++state.counters.demotions;
+    };
+    io.commit = [&](const ExpertClassCache::Lease& frame) {
+        CUDA_CHECK(cudaMemcpyAsync(vram + frame.offset, staging_bytes, bytes,
+                                   cudaMemcpyDeviceToDevice, state.device.stream));
+    };
+    io.restore = [&](std::span<std::byte> target) {
+        CUDA_CHECK(cudaMemcpyAsync(target.data(), staging_bytes, target.size(),
+                                   cudaMemcpyDeviceToHost, state.device.stream));
+        state.device.synchronize();
+    };
+    ExpertExchangePeers peer_tiers;
+    if (state.peers.execute_host && state.peers.retire) {
+        peer_tiers.read = [&](std::uint32_t key,
+                              const std::function<void(std::span<const std::byte>)>& use) {
+            const auto [peer_layer, peer_expert] = state.coordinates(key);
+            return state.peers.execute_host(peer_layer, peer_expert,
+                                            [&](const std::array<Weight, 3>& frame) {
+                use({static_cast<const std::byte*>(frame[0].payload), bytes});
+                state.counters.peer_host_dma_bytes += bytes;
+            });
+        };
+    }
+    if (state.peers.retire) {
+        peer_tiers.retire = [&](std::uint32_t key) {
+            const auto [peer_layer, peer_expert] = state.coordinates(key);
+            state.peers.retire(peer_layer, peer_expert, false);
+        };
+    }
+    if (state.peers.store_host) {
+        peer_tiers.store = [&](std::uint32_t key, const ExpertPrefetch::Writer& writer) {
+            const auto [peer_layer, peer_expert] = state.coordinates(key);
+            return state.peers.store_host(peer_layer, peer_expert, writer);
+        };
+    }
+    ExpertExchangeRequest request;
+    request.key     = selected;
+    request.promote = true;
+    request.victim  = victim;
+    ExpertExchangeResult result;
+    try {
+        result = exchange_expert(*state.gpu_cache, *state.host_cache, peer_tiers, request, io);
+    } catch (...) {
+        cudaStreamSynchronize(state.device.stream);
+        throw;
+    }
+    if (!result.frame) { return false; }
+    state.device.synchronize();
+    state.gpu_cache->release(*result.frame);
+    if (state.peers.retire) { state.peers.retire(layer, expert, true); }
+    return true;
 }
 
 ExpertClassCache::SavedState ExpertResidency::saved_state() const {

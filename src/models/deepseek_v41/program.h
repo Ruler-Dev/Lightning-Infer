@@ -211,6 +211,14 @@ struct ProgramToggles {
     // head's BF16 products exactly in integer fixed point when the FP64 path is provably exact
     // (bitwise the same scores), FP64 otherwise (ops::set_weighted_relu_scores_exact_integer).
     bool index_score_int = false;
+    // INFERNIX_DEEPSEEK_ROUTED_GROUPED=1 (default 0; needs GEMV v2): a decode layer's
+    // VRAM-resident GPU routes run as one grouped gate+up launch, one SwiGLU over their columns
+    // and one grouped down launch (GEMV v2 grouped results are bitwise the per-expert ones).
+    bool routed_grouped = false;
+    // INFERNIX_DEEPSEEK_PREFILL_COLUMNS_BATCHED=1 (default 0; needs PREFILL_ATTENTION_BATCHED):
+    // prefill's per-column FFN front (HC ffn coefficients, FFN norm, router, top-k) and HC post
+    // run over 128-column tiles, one launch per op (per-column independent kernels: bitwise).
+    bool prefill_columns_batched = false;
     // INFERNIX_DEEPSEEK_EXPERT_CPU_COST_RANK=0|1|2 (default 0, read at construction): the
     // initial tier fill (initialize_experts) ranks experts by routing count x their CPU cost
     // (1) or count x CPU cost / bytes (2) instead of count alone (rank_experts_by_cpu_cost,
@@ -254,6 +262,21 @@ struct ProgramToggles {
     // waits anyway, instead of at the start of engram_spec_layer. Changes only the guesses
     // (INFERNIX_DEEPSEEK_ENGRAM_SPEC_GATE).
     bool engram_spec_gate = false;
+    // Prompt-adaptive expert placement (Program::replace_experts, called by the engine after a
+    // turn's prefill). The VRAM tiers are re-ranked by alpha% of this turn's prefill route
+    // shares + (100 - alpha)% of the initial (frozen) profile's shares, and same-size swaps move
+    // the newly wanted RAM experts into VRAM (at most max_mib per turn), but only when the
+    // predicted saving pays for the copies: (routes/token before - cross-validated routes/token
+    // after) * transfer% * route_us * max_tokens > 2 * bytes / gbps. Placement only (CPU vs GPU
+    // rounding may change the tokens; the decision uses counts and constants only, so runs are
+    // reproducible). 0 = off (INFERNIX_DEEPSEEK_EXPERT_REPLACE_AFTER_PREFILL, _MAX_MIB,
+    // _ROUTE_US, _GBPS, _TRANSFER_PCT, _MIN_TOKENS).
+    std::uint32_t expert_replace_alpha        = 0;
+    std::uint32_t expert_replace_max_mib      = 8192;
+    std::uint32_t expert_replace_route_us     = 300;
+    std::uint32_t expert_replace_gbps         = 10;
+    std::uint32_t expert_replace_transfer_pct = 50;
+    std::uint32_t expert_replace_min_tokens   = 16;
     // Expert-major prefill MoE (Program::prefill without verification logits;
     // INFERNIX_DEEPSEEK_PREFILL_EXPERT_MAJOR, default 0). Per layer of a chunk: every routed
     // expert of the union is computed once over all its columns; a VRAM expert on the GPU that
@@ -347,6 +370,10 @@ struct ProgramStats {
     std::uint64_t engram_hedged_reads = 0, engram_hedge_wins = 0;
     // Engram layers projected early (engram_project_early).
     std::uint64_t engram_early_projections = 0;
+    // Direct reader: seconds inside ReadFile (issue; largest single issue) and issue ->
+    // completion summed over reads (read_ms / reads = mean device latency).
+    double engram_direct_issue_seconds = 0, engram_direct_max_issue_seconds = 0;
+    double engram_direct_read_seconds = 0;
     double attention_seconds = 0, shared_expert_seconds = 0, routed_compute_seconds = 0;
     double trace_seconds = 0, handoff_seconds = 0;
     std::uint64_t handoff_bytes = 0;
@@ -473,6 +500,19 @@ public:
     ExpertClassCache::SavedState profile_expert_routes(std::span<const std::int32_t> tokens);
     std::uint32_t initialize_experts(const ExpertClassCache::SavedState& profile = {},
                                      bool preserve_live_counts = false);
+    // Prompt-adaptive placement (ProgramToggles::expert_replace_alpha); call between a turn's
+    // prefill and its decode. Uses the prefill routes since the previous call.
+    struct ExpertReplaceReport {
+        bool enabled = false, applied = false;
+        const char* reason = "off";
+        double prompt_tokens = 0;
+        double before = 0, cv_after = 0, target_after = 0; // CPU routes/token
+        double saving_ms_per_token = 0, copy_ms_estimate = 0;
+        std::uint32_t wanted = 0, moved = 0, failed = 0;
+        std::uint64_t bytes = 0;
+        double seconds = 0;
+    };
+    ExpertReplaceReport replace_experts(std::uint32_t max_tokens);
     std::uint32_t warm_start_experts(const ExpertClassCache::SavedState& state,
                                      std::uint32_t count_cap, std::uint32_t max_keys);
     // ---- WP5 runtime option reload (between requests only) --------------------------------

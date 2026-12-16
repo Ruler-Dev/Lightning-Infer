@@ -201,9 +201,19 @@ public:
     ExpertClassCache::SavedState saved_state() const;
     // Route counts by phase (INFERNIX_DEEPSEEK_ROUTE_COUNTS): every touch() adds 1 per key to the
     // counts of the phase set with set_route_phase (process-wide; 0 prefill, 1 decode), keyed
-    // like saved_state() (segment-local keys from the residency's first layer).
+    // like saved_state() (segment-local keys from the residency's first layer). route_counts:
+    // 0 prefill, 1 decode, 2 / 3 the prefill routes of alternate per-layer touches (the even /
+    // odd prompt columns, a split for cross-validation).
     static void set_route_phase(int phase) noexcept;
     std::vector<std::uint32_t> route_counts(int phase) const;
+    // Prompt-adaptive placement (ProgramToggles::expert_replace_alpha): the VRAM tier's capacity,
+    // and a same-size swap that moves `incoming` (held by a RAM tier) into the VRAM frame of
+    // `victim` (VRAM resident, ready, no reader), writing the victim back to RAM through the
+    // transactional exchange. Placement only; returns false (nothing changed) when the swap is
+    // not possible. Only between steps (no work in flight on this residency).
+    std::uint64_t device_capacity_bytes() const;
+    bool swap_into_device(std::uint32_t layer, std::uint32_t expert, std::uint32_t victim_layer,
+                          std::uint32_t victim_expert);
     std::uint32_t warm_start(const ExpertClassCache::SavedState& state, std::uint32_t count_cap,
                              std::uint32_t max_keys, bool seed_counts = true);
     ExpertCacheStats stats() const;

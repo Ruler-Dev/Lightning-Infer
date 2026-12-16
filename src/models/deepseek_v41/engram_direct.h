@@ -59,6 +59,9 @@ public:
         // Seconds the I/O thread spent inside ReadFile (issue); close to batch_seconds means the
         // system completed the "asynchronous" reads synchronously (no device queue depth).
         double issue_seconds = 0, max_issue_seconds = 0;
+        // Issue -> completion of every read, summed (mean device latency = read_seconds / reads;
+        // with depth D in flight the drive serves ~D / latency reads per second).
+        double read_seconds = 0;
         // Speculative batches / reads issued / reads cancelled in flight (discard), and the
         // largest number of speculative reads in flight.
         std::uint64_t speculative_batches = 0, speculative_reads = 0, cancelled_reads = 0;

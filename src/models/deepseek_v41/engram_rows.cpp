@@ -217,6 +217,7 @@ EngramDirectReader::Counters EngramRows::direct_counters() const {
         total.blocked_waits += part.blocked_waits;
         total.wait_seconds += part.wait_seconds;
         total.issue_seconds += part.issue_seconds;
+        total.read_seconds += part.read_seconds;
         total.max_issue_seconds = std::max(total.max_issue_seconds, part.max_issue_seconds);
         total.speculative_batches += part.speculative_batches;
         total.speculative_reads += part.speculative_reads;

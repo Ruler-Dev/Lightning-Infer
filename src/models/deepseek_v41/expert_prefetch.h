@@ -129,6 +129,10 @@ struct ExpertExchangeRequest {
     double margin = 1;     // a victim's score times margin must be below key's
     // false: promote only into free VRAM (background promotions own the exchanges).
     bool allow_victim = true;
+    // An explicit victim (prompt-adaptive placement): when there is no free frame, exactly this
+    // resident of key's frame class is exchanged (ready and reader-free, regardless of scores),
+    // or nothing is.
+    std::optional<std::uint32_t> victim;
 };
 
 struct ExpertExchangeResult {

@@ -299,6 +299,7 @@ struct EngramDirectReader::Impl {
             }
         }
         std::lock_guard lock(mutex);
+        counters.read_seconds += std::chrono::duration<double>(finished - slot.issued).count();
         if (slot.speculative) { --spec_in_flight; }
         slot.speculative      = false;
         slot.cancel_requested = false;
@@ -437,6 +438,9 @@ struct EngramDirectReader::Impl {
     }
 
     void run() {
+        // The I/O thread only issues and harvests; it must not wait behind the CPU workers
+        // for a core while reads sit completed in the port (timing only).
+        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         std::vector<OVERLAPPED_ENTRY> entries(depth + 4);
         std::vector<std::uint32_t> issue;
         std::size_t in_flight    = 0;

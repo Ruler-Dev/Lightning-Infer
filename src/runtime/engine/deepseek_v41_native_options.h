@@ -463,6 +463,29 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         }
         toggles.engram_project_early = flag("INFERNIX_DEEPSEEK_ENGRAM_PROJECT_EARLY", false);
         toggles.engram_spec_gate     = flag("INFERNIX_DEEPSEEK_ENGRAM_SPEC_GATE", false);
+        // Prompt-adaptive expert placement after each turn's prefill (Program::replace_experts).
+        {
+            const auto bounded = [&](const char* name, std::uint64_t fallback, std::uint64_t low,
+                                     std::uint64_t high) {
+                const auto value = unsigned_value(name, fallback);
+                if (value < low || value > high) {
+                    throw std::invalid_argument(std::string(name) + " out of range");
+                }
+                return static_cast<std::uint32_t>(value);
+            };
+            toggles.expert_replace_alpha =
+                bounded("INFERNIX_DEEPSEEK_EXPERT_REPLACE_AFTER_PREFILL", 0, 0, 100);
+            toggles.expert_replace_max_mib =
+                bounded("INFERNIX_DEEPSEEK_EXPERT_REPLACE_MAX_MIB", 8192, 0, 1U << 20U);
+            toggles.expert_replace_route_us =
+                bounded("INFERNIX_DEEPSEEK_EXPERT_REPLACE_ROUTE_US", 300, 1, 100000);
+            toggles.expert_replace_gbps =
+                bounded("INFERNIX_DEEPSEEK_EXPERT_REPLACE_GBPS", 10, 1, 1000);
+            toggles.expert_replace_transfer_pct =
+                bounded("INFERNIX_DEEPSEEK_EXPERT_REPLACE_TRANSFER_PCT", 50, 0, 100);
+            toggles.expert_replace_min_tokens =
+                bounded("INFERNIX_DEEPSEEK_EXPERT_REPLACE_MIN_TOKENS", 16, 1, 1U << 24U);
+        }
         // Expert-major prefill MoE (ProgramToggles::prefill_expert_major) and its tunables.
         toggles.prefill_expert_major = flag("INFERNIX_DEEPSEEK_PREFILL_EXPERT_MAJOR", false);
         {
@@ -540,6 +563,8 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         toggles.cpu_layer_batch = flag("INFERNIX_DEEPSEEK_CPU_LAYER_BATCH", false);
         toggles.attention_graph = flag("INFERNIX_DEEPSEEK_ATTENTION_GRAPH", false);
         toggles.index_score_int = flag("INFERNIX_DEEPSEEK_INDEX_SCORE_INT", false);
+        toggles.routed_grouped  = flag("INFERNIX_DEEPSEEK_ROUTED_GROUPED", false);
+        toggles.prefill_columns_batched = flag("INFERNIX_DEEPSEEK_PREFILL_COLUMNS_BATCHED", false);
         toggles.expert_cpu_cost_rank = static_cast<std::uint32_t>(
             unsigned_value("INFERNIX_DEEPSEEK_EXPERT_CPU_COST_RANK", 0));
         if (toggles.expert_cpu_cost_rank > 2) {
@@ -661,19 +686,20 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "PREFILL_EM_GPU_ROW_US", "PREFILL_EM_LINK_GBPS"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 45> schedule{
+    static constexpr std::array<std::string_view, 53> schedule{
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
         "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
         "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64", "LEAN_DECODE",
         "DSPARK_VERIFY_OVERLAP", "SYNC_LEAN", "DSPARK_VERIFY_LEAN",
         "DSPARK_VERIFY_LEAN_COLUMN_ATTENTION", "LANE_PREFETCH", "FAST_LAYER",
         "FAST_LAYER_MASK", "ENGRAM_DIRECT", "ENGRAM_SPEC_LAYER", "ENGRAM_SPEC_TOPK",
-        "ENGRAM_SPEC_ALL", "ENGRAM_SPEC_QD", "ENGRAM_SPEC_FINAL", "ENGRAM_HEDGE_US", "ENGRAM_PROJECT_EARLY", "ENGRAM_SPEC_GATE", "FAST_LAYER_CHECK", "PREFILL_EXPERT_MAJOR",
+        "ENGRAM_SPEC_ALL", "ENGRAM_SPEC_QD", "ENGRAM_SPEC_FINAL", "ENGRAM_HEDGE_US", "ENGRAM_PROJECT_EARLY", "ENGRAM_SPEC_GATE", "EXPERT_REPLACE_AFTER_PREFILL", "EXPERT_REPLACE_MAX_MIB", "EXPERT_REPLACE_ROUTE_US", "EXPERT_REPLACE_GBPS", "EXPERT_REPLACE_TRANSFER_PCT", "EXPERT_REPLACE_MIN_TOKENS", "FAST_LAYER_CHECK", "PREFILL_EXPERT_MAJOR",
         "PREFILL_EM_CPU", "PREFILL_EM_CPU_ROW_US", "PREFILL_EM_REMOTE", "PREFILL_EM_REMOTE_ROWS",
         "PREFILL_EM_STAGING_MIB",
         "PREFILL_EM_TILE", "PREFILL_EM_DOWN_ROWS", "PREFILL_EM_KERNEL", "PREFILL_EM_SHARED",
         "PREFILL_EM_PROFILE", "PREFILL_ATTENTION_BATCHED", "PREFILL_ATTENTION_FAST",
-        "CPU_LAYER_BATCH", "ATTENTION_GRAPH", "INDEX_SCORE_INT"};
+        "CPU_LAYER_BATCH", "ATTENTION_GRAPH", "INDEX_SCORE_INT",
+        "ROUTED_GROUPED", "PREFILL_COLUMNS_BATCHED"};
     if (std::find(schedule.begin(), schedule.end(), key) != schedule.end()) { return true; }
     for (const auto name : per_segment) {
         if (key == name) { return true; }

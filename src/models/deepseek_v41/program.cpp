@@ -66,6 +66,8 @@
 #include <mutex>
 #include <new>
 #include <numbers>
+#include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -3279,8 +3281,72 @@ struct SegmentExecution {
         // one ds4 launch set (Q8_1 integer dots, not bitwise), each into its own column; the
         // route-order combine below is unchanged. Hit loads touch no landing frame, and the
         // kernels are issued before any later load of this layer can write a VRAM frame.
+        // ROUTED_GROUPED (ProgramToggles::routed_grouped, GEMV v2 on): the layer's not yet run
+        // VRAM-resident GPU routes run as three launches (one grouped GEMV v2 gate+up of all of
+        // them, one clamped SwiGLU over their columns, one grouped down projection) instead of
+        // three per route. GEMV v2 grouped outputs are bitwise the single-problem results and
+        // the SwiGLU is elementwise per column, so every route's column is bitwise what
+        // ExpertBlock::execute (T = 1, GEMV v2) writes; a launch GEMV v2 does not serve falls
+        // back to the per-route path before anything of that route was written.
+        const auto run_grouped_gpus = [&] {
+            if (!options.toggles.routed_grouped || options.gemv_v2_mode == 0 ||
+                input.ne[1] != 1) {
+                return;
+            }
+            std::vector<std::uint32_t> group;
+            for (std::uint32_t route = 0; route < top_k && group.size() < 8; ++route) {
+                if (kinds[route] == Kind::gpu && !done[route] &&
+                    residency->device_resident(layer, static_cast<std::uint32_t>(chosen[route]))) {
+                    group.push_back(route);
+                }
+            }
+            if (group.size() < 2) { return; }
+            const auto mode  = static_cast<ops::detail::GemvV2Mode>(options.gemv_v2_mode);
+            const int width  = int(c.moe_intermediate_size);
+            const int count  = int(group.size());
+            auto gate_up_all = workspace.alloc(DType::FP32, {2 * width, count});
+            auto active_all  = workspace.alloc(DType::BF16, {width, count});
+            std::vector<ExpertBlock> blocks;
+            std::vector<Tensor> gates, ups, actives, slots;
+            blocks.reserve(group.size());
+            for (int n = 0; n < count; ++n) {
+                blocks.push_back(expert(layer, static_cast<std::uint32_t>(chosen[group[n]]),
+                                        hold_decode_tiers()));
+                auto* projected = static_cast<float*>(gate_up_all.data) + std::size_t(n) * 2 * width;
+                gates.push_back(Tensor(projected, DType::FP32, {width, 1}));
+                ups.push_back(Tensor(projected + width, DType::FP32, {width, 1}));
+                actives.push_back(active_all.slice(1, n, 1));
+                slots.push_back(column(group[n]));
+            }
+            if (blocks.front().limit() != c.swiglu_limit) { return; }
+            std::vector<ops::detail::GgufGemvProblem> first, second;
+            for (int n = 0; n < count; ++n) {
+                first.push_back({&blocks[n].gate(), &input, &gates[n]});
+                first.push_back({&blocks[n].up(), &input, &ups[n]});
+                second.push_back({&blocks[n].down(), &actives[n], &slots[n]});
+            }
+            timed(counters.routed_compute_seconds, [&] {
+                if (!ops::detail::try_gguf_gemv_v2_grouped(first, stream(), mode)) { return; }
+                ops::clamped_swiglu(gate_up_all, c.swiglu_limit, nullptr, 1, active_all,
+                                    stream());
+                if (ops::detail::try_gguf_gemv_v2_grouped(second, stream(), mode)) {
+                    for (const auto route : group) { done[route] = 1; }
+                    return;
+                }
+                for (int n = 0; n < count; ++n) {
+                    if (ops::detail::try_gguf_gemv_v2(actives[n], blocks[n].down(), slots[n],
+                                                      stream(), mode)) {
+                        done[group[n]] = 1;
+                    }
+                }
+            });
+        };
         const auto run_resident_gpus = [&] {
-            if (!ds4_experts_enabled() || !residency) { return; }
+            if (!residency) { return; }
+            if (!ds4_experts_enabled()) {
+                run_grouped_gpus();
+                return;
+            }
             std::vector<std::uint32_t> group;
             for (std::uint32_t route = 0; route < top_k; ++route) {
                 if (kinds[route] == Kind::gpu && !done[route] &&
@@ -4688,6 +4754,131 @@ struct SegmentExecution {
     }
     // ---- end WP3 residency-aware prefill MoE ----------------------------------------------------
 
+    // PREFILL_COLUMNS_BATCHED (ProgramToggles::prefill_columns_batched): run_prompt's per-column
+    // FFN front (HC ffn coefficients, FFN input norm, router, top-k, MoE staging copies) and the
+    // per-column HC post after the MoE run over tiles of prefill_attention_tile_columns columns
+    // with one launch per op. Every op is per-column independent with the same arithmetic
+    // (projection_fp32 and manifold_hc_* as in attention_prompt_front_batched, the router kernel
+    // one block per column), so every column is bitwise the per-column loop. Needs the batched
+    // attention of the pass (its tile buffers and its attention pre of every column).
+    bool prompt_columns_batched(const PromptAttention* batch) const noexcept {
+        return options.toggles.prefill_columns_batched && batch && prompt_batched(*batch) &&
+               !audit && !trace && (!options.check_layer_finite || finite_armed) &&
+               batch->query_a.bytes >=
+                   std::size_t(c.num_experts) * prefill_attention_tile_columns * 4;
+    }
+
+    void prompt_ffn_front_batched(PromptFrame& frame, std::span<const std::int32_t> tokens,
+                                  std::uint32_t layer, const std::string& prefix,
+                                  PromptAttention& batch, PromptMoe& moe) {
+        const int streams          = static_cast<int>(c.hc_mult);
+        const auto hidden          = std::size_t(c.hidden_size);
+        const auto top_k           = std::size_t(c.top_k_experts);
+        const auto saved_width     = std::size_t(c.hc_mult) + std::size_t(c.hc_mult) * c.hc_mult;
+        const auto tile            = std::size_t(prefill_attention_tile_columns);
+        const auto previous_offset = static_cast<std::size_t>(
+            static_cast<std::byte*>(previous.data) - static_cast<std::byte*>(carry.p));
+        const auto site = prefix + "hc_ffn/";
+        for (std::uint32_t first = 0; first < frame.count;) {
+            const auto columns = std::min(prefill_attention_tile_columns, frame.count - first);
+            const int width    = static_cast<int>(columns);
+            workspace.reset();
+            auto residuals = prompt_residuals(frame, batch, first, columns, false);
+            auto* scratch  = static_cast<float*>(batch.hc_tile.p);
+            Tensor mixes(scratch, DType::FP32, {static_cast<int>(c.hc_mixes()), width});
+            Tensor pre(scratch + tile * c.hc_mixes(), DType::FP32, {streams, width});
+            Tensor post(scratch + tile * (c.hc_mixes() + c.hc_mult), DType::FP32, {streams, width});
+            Tensor comb(scratch + tile * (c.hc_mixes() + 2 * c.hc_mult), DType::FP32,
+                        {streams * streams, width});
+            Tensor attention_pre(static_cast<float*>(batch.pre.p) + std::size_t(first) * c.hc_mult,
+                                 DType::FP32, {streams, width});
+            ops::projection_fp32(residuals, model.weight(site + "fn"), mixes, stream());
+            ops::manifold_hc_coefficients(residuals, mixes, vector(site + "scale"),
+                                          vector(site + "base"), c.hc_mult, c.rms_norm_eps,
+                                          c.hc_eps, c.hc_sinkhorn_iters, pre, post, comb,
+                                          stream());
+            // the FFN input goes straight to the MoE staging (moe.input column order)
+            Tensor input(static_cast<std::uint16_t*>(moe.input.p) + std::size_t(first) * hidden,
+                         DType::BF16, {static_cast<int>(hidden), width});
+            Tensor input32(batch.input32.p, DType::FP32, {static_cast<int>(hidden), width});
+            ops::manifold_hc_pre_norm(residuals, &attention_pre, vector(prefix + "ffn_norm"),
+                                      c.hc_mult, c.rms_norm_eps, input, &input32, stream());
+            Tensor logits(batch.query_a.p, DType::FP32, {static_cast<int>(c.num_experts), width});
+            ops::projection_fp32(input32, model.weight(prefix + "moe/router"), logits, stream());
+            Tensor ids(static_cast<std::int32_t*>(moe.ids.p) + std::size_t(first) * top_k,
+                       DType::I32, {static_cast<int>(top_k), width});
+            Tensor weights(static_cast<float*>(moe.weights.p) + std::size_t(first) * top_k,
+                           DType::FP32, {static_cast<int>(top_k), width});
+            ops::sqrt_softplus_topk(logits, vector(prefix + "moe/router_bias"), c.top_k_experts,
+                                    c.routed_scaling_factor, ids, weights, stream());
+            // moe.coefficients per column [post | comb]; previous (the FFN pre) of every column
+            auto* saved = static_cast<float*>(moe.coefficients.p) + std::size_t(first) * saved_width;
+            CUDA_CHECK(cudaMemcpy2DAsync(saved, saved_width * 4, post.data,
+                                         std::size_t(c.hc_mult) * 4, std::size_t(c.hc_mult) * 4,
+                                         columns, cudaMemcpyDeviceToDevice, stream()));
+            CUDA_CHECK(cudaMemcpy2DAsync(saved + c.hc_mult, saved_width * 4, comb.data,
+                                         std::size_t(c.hc_mult) * c.hc_mult * 4,
+                                         std::size_t(c.hc_mult) * c.hc_mult * 4, columns,
+                                         cudaMemcpyDeviceToDevice, stream()));
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                static_cast<std::byte*>(frame.columns.p) + std::size_t(first) * carry.bytes +
+                    previous_offset,
+                carry.bytes, pre.data, std::size_t(c.hc_mult) * 4, std::size_t(c.hc_mult) * 4,
+                columns, cudaMemcpyDeviceToDevice, stream()));
+            first += columns;
+        }
+        // The per-column loop's final state: the last column (with its previous) in the carry.
+        const auto last = frame.count - 1;
+        workspace.reset();
+        next = frame.begin + last;
+        scalar(token, tokens[last]);
+        scalar(position, next);
+        hashes = frame.hashes[last];
+        prompt_column(frame, last, false);
+    }
+
+    void prompt_hc_post_batched(PromptFrame& frame, std::uint32_t layer, PromptAttention& batch,
+                                PromptMoe& moe) {
+        const int streams      = static_cast<int>(c.hc_mult);
+        const auto hidden      = std::size_t(c.hidden_size);
+        const auto saved_width = std::size_t(c.hc_mult) + std::size_t(c.hc_mult) * c.hc_mult;
+        const auto tile        = std::size_t(prefill_attention_tile_columns);
+        for (std::uint32_t first = 0; first < frame.count;) {
+            const auto columns = std::min(prefill_attention_tile_columns, frame.count - first);
+            const int width    = static_cast<int>(columns);
+            workspace.reset();
+            auto residuals = prompt_residuals(frame, batch, first, columns, false);
+            auto* scratch  = static_cast<float*>(batch.hc_tile.p);
+            Tensor post(scratch + tile * (c.hc_mixes() + c.hc_mult), DType::FP32, {streams, width});
+            Tensor comb(scratch + tile * (c.hc_mixes() + 2 * c.hc_mult), DType::FP32,
+                        {streams * streams, width});
+            const auto* saved =
+                static_cast<const float*>(moe.coefficients.p) + std::size_t(first) * saved_width;
+            CUDA_CHECK(cudaMemcpy2DAsync(post.data, std::size_t(c.hc_mult) * 4, saved,
+                                         saved_width * 4, std::size_t(c.hc_mult) * 4, columns,
+                                         cudaMemcpyDeviceToDevice, stream()));
+            CUDA_CHECK(cudaMemcpy2DAsync(comb.data, std::size_t(c.hc_mult) * c.hc_mult * 4,
+                                         saved + c.hc_mult, saved_width * 4,
+                                         std::size_t(c.hc_mult) * c.hc_mult * 4, columns,
+                                         cudaMemcpyDeviceToDevice, stream()));
+            Tensor result(static_cast<float*>(moe.result.p) + std::size_t(first) * hidden,
+                          DType::FP32, {static_cast<int>(hidden), width});
+            ops::manifold_hc_post(result, post, comb, c.hc_mult, residuals, stream());
+            if (options.check_layer_finite && finite_armed) {
+                // record_layer's device guard over the tile (an atomic minimum of the layer)
+                ops::detail::record_first_nonfinite(residuals, static_cast<std::int32_t>(layer),
+                                                    static_cast<std::int32_t*>(finite_word.p),
+                                                    stream());
+            }
+            prompt_residuals(frame, batch, first, columns, true);
+            first += columns;
+        }
+        const auto last = frame.count - 1;
+        workspace.reset();
+        next = frame.begin + last;
+        prompt_column(frame, last, false);
+    }
+
     template <typename Execute>
     void run_prompt(PromptFrame& frame, std::span<const std::int32_t> tokens, bool local_moe,
                     PromptExecutionPhase phase, Execute&& execute) {
@@ -4715,7 +4906,12 @@ struct SegmentExecution {
                 });
                 attention_ops.collect_after_sync();
             }
-            for (std::uint32_t column = 0; column < frame.count; ++column) {
+            const bool columns_batched =
+                frame.count != 0 && prompt_columns_batched(attention_batch.get());
+            if (columns_batched) {
+                prompt_ffn_front_batched(frame, tokens, layer, prefix, *attention_batch, moe);
+            }
+            for (std::uint32_t column = 0; !columns_batched && column < frame.count; ++column) {
                 workspace.reset();
                 next = frame.begin + column;
                 scalar(token, tokens[column]);
@@ -4773,7 +4969,8 @@ struct SegmentExecution {
                 cudaMemcpy(moe.chosen.data(), moe.ids.p, moe.ids.bytes, cudaMemcpyDeviceToHost));
             execute(layer, moe);
             device.bind_to_current_thread();
-            for (std::uint32_t column = 0; column < frame.count; ++column) {
+            if (columns_batched) { prompt_hc_post_batched(frame, layer, *attention_batch, moe); }
+            for (std::uint32_t column = 0; !columns_batched && column < frame.count; ++column) {
                 workspace.reset();
                 next = frame.begin + column;
                 prompt_column(frame, column, false);
@@ -5703,6 +5900,10 @@ struct Program::Impl {
     std::uint32_t capacity, next = 0;
     bool poisoned = false;
     bool local_profile_prefill = false;
+    // Prompt-adaptive placement (Program::replace_experts): the initial profile's route shares
+    // and the prefill route counts (even / odd columns) at the previous call.
+    std::vector<double> placement_prior;
+    std::array<std::vector<std::uint32_t>, 2> replace_snapshot;
     ProgramOptions options;
     std::vector<std::unique_ptr<SegmentExecution>> segments;
     std::vector<std::unique_ptr<HandoffChannel>> handoffs;
@@ -8742,6 +8943,9 @@ std::vector<ProgramStats> Program::segment_stats() const {
         counters.engram_direct_blocked    = engram.direct_blocked;
         counters.engram_direct_wait_seconds  = engram.direct_wait_seconds;
         counters.engram_direct_batch_seconds = direct.batch_seconds;
+        counters.engram_direct_issue_seconds = direct.issue_seconds;
+        counters.engram_direct_max_issue_seconds = direct.max_issue_seconds;
+        counters.engram_direct_read_seconds  = direct.read_seconds;
         counters.engram_spec_steps        = segment->engram_spec.steps;
         counters.engram_spec_hits         = segment->engram_spec.hits;
         counters.engram_spec_misses       = segment->engram_spec.misses;
@@ -8853,6 +9057,10 @@ ProgramStats Program::stats() const {
         result.engram_direct_blocked += counters.engram_direct_blocked;
         result.engram_direct_wait_seconds += counters.engram_direct_wait_seconds;
         result.engram_direct_batch_seconds += counters.engram_direct_batch_seconds;
+        result.engram_direct_issue_seconds += counters.engram_direct_issue_seconds;
+        result.engram_direct_max_issue_seconds =
+            std::max(result.engram_direct_max_issue_seconds, counters.engram_direct_max_issue_seconds);
+        result.engram_direct_read_seconds += counters.engram_direct_read_seconds;
         result.engram_spec_steps += counters.engram_spec_steps;
         result.engram_spec_hits += counters.engram_spec_hits;
         result.engram_spec_misses += counters.engram_spec_misses;
@@ -8974,6 +9182,178 @@ ExpertClassCache::SavedState Program::route_counts(int phase) const {
     return result;
 }
 
+Program::ExpertReplaceReport Program::replace_experts(std::uint32_t max_tokens) {
+    auto& impl        = *impl_;
+    const auto& tog   = impl.options.toggles;
+    const auto keys   = std::size_t(impl.c.num_hidden_layers) * impl.c.num_experts;
+    const auto experts = impl.c.num_experts;
+    ExpertReplaceReport report;
+    // The prompt's routes since the previous call, as two halves (alternate columns).
+    std::array<std::vector<double>, 2> half;
+    for (int parity = 0; parity < 2; ++parity) {
+        const auto now = route_counts(2 + parity).counts;
+        auto& last     = impl.replace_snapshot[parity];
+        half[parity].assign(keys, 0.0);
+        for (std::size_t key = 0; key < keys && key < now.size(); ++key) {
+            const auto before = key < last.size() ? last[key] : 0U;
+            half[parity][key] = double(now[key] - before);
+        }
+        last = now;
+    }
+    if (tog.expert_replace_alpha == 0) { return report; }
+    report.enabled = true;
+    if (impl.placement_prior.size() != keys ||
+        std::any_of(impl.segments.begin(), impl.segments.end(),
+                    [](const auto& segment) { return !segment->residency; })) {
+        report.reason = "no_profile";
+        return report;
+    }
+    const double per_token = double(impl.c.num_hidden_layers) * impl.c.top_k_experts;
+    std::vector<double> both(keys);
+    for (std::size_t key = 0; key < keys; ++key) { both[key] = half[0][key] + half[1][key]; }
+    const auto total_of = [](const std::vector<double>& counts) {
+        double total = 0;
+        for (const auto value : counts) { total += value; }
+        return total;
+    };
+    report.prompt_tokens = total_of(both) / per_token;
+    if (report.prompt_tokens < tog.expert_replace_min_tokens || total_of(half[0]) <= 0 ||
+        total_of(half[1]) <= 0) {
+        report.reason = "short_prompt";
+        return report;
+    }
+    const double alpha = std::min(tog.expert_replace_alpha, 100U) / 100.0;
+    const auto bytes_of = [&](std::uint32_t key) {
+        return impl.model.storage().expert(key / experts, key % experts).bytes();
+    };
+    // The keys of each segment, highest blended score first.
+    const auto ranking = [&](const std::vector<double>& counts) {
+        const double total = total_of(counts);
+        std::vector<double> score(keys);
+        for (std::size_t key = 0; key < keys; ++key) {
+            score[key] = alpha * counts[key] / total + (1 - alpha) * impl.placement_prior[key];
+        }
+        std::vector<std::uint32_t> order(keys);
+        std::iota(order.begin(), order.end(), 0U);
+        std::stable_sort(order.begin(), order.end(),
+                         [&](auto a, auto b) { return score[a] > score[b]; });
+        return order;
+    };
+    // The VRAM set a ranking fills: each segment's own layers up to its tier capacity.
+    const auto target_of = [&](const std::vector<std::uint32_t>& order) {
+        std::vector<std::uint8_t> device(keys);
+        std::vector<std::uint64_t> left;
+        for (const auto& segment : impl.segments) {
+            left.push_back(segment->residency->device_capacity_bytes());
+        }
+        for (const auto key : order) {
+            const auto layer = key / experts;
+            for (std::size_t index = 0; index < impl.segments.size(); ++index) {
+                const auto& own = impl.segments[index]->ownership;
+                if (layer < own.begin || layer >= own.end) { continue; }
+                const auto bytes = bytes_of(key);
+                if (bytes <= left[index]) {
+                    device[key] = 1;
+                    left[index] -= bytes;
+                }
+                break;
+            }
+        }
+        return device;
+    };
+    const auto cpu_routes = [&](const std::vector<double>& counts,
+                                const std::vector<std::uint8_t>& device) {
+        double off = 0;
+        for (std::size_t key = 0; key < keys; ++key) { off += device[key] ? 0 : counts[key]; }
+        return off / (total_of(counts) / per_token);
+    };
+    std::vector<std::uint8_t> current(keys);
+    for (std::size_t key = 0; key < keys; ++key) {
+        const auto layer = std::uint32_t(key / experts);
+        for (const auto& segment : impl.segments) {
+            if (layer >= segment->ownership.begin && layer < segment->ownership.end) {
+                current[key] = segment->residency->device_resident(
+                    layer, static_cast<std::uint32_t>(key % experts));
+                break;
+            }
+        }
+    }
+    report.before = cpu_routes(both, current);
+    // Cross-validated: a placement fitted on one half of the prompt, scored on the other.
+    report.cv_after = 0.5 * (cpu_routes(half[1], target_of(ranking(half[0]))) +
+                             cpu_routes(half[0], target_of(ranking(half[1]))));
+    const auto order  = ranking(both);
+    const auto target = target_of(order);
+    report.target_after = cpu_routes(both, target);
+    report.saving_ms_per_token = (report.before - report.cv_after) *
+                                 tog.expert_replace_transfer_pct / 100.0 *
+                                 tog.expert_replace_route_us / 1000.0;
+    // Incoming (wanted, in RAM) best first; outgoing (in VRAM, unwanted) worst first.
+    std::vector<std::uint32_t> incoming, outgoing;
+    for (const auto key : order) {
+        if (target[key] && !current[key]) { incoming.push_back(key); }
+    }
+    for (auto it = order.rbegin(); it != order.rend(); ++it) {
+        if (current[*it] && !target[*it]) { outgoing.push_back(*it); }
+    }
+    report.wanted = std::uint32_t(incoming.size());
+    const std::uint64_t max_bytes = std::uint64_t(tog.expert_replace_max_mib) << 20U;
+    std::uint64_t planned = 0;
+    for (const auto key : incoming) {
+        if (planned + bytes_of(key) > max_bytes) { break; }
+        planned += bytes_of(key);
+    }
+    report.copy_ms_estimate =
+        2.0 * double(planned) / (double(std::max(tog.expert_replace_gbps, 1U)) * 1e9) * 1e3;
+    if (incoming.empty() || report.saving_ms_per_token <= 0 ||
+        report.saving_ms_per_token * max_tokens <= report.copy_ms_estimate) {
+        report.reason = incoming.empty() ? "placed" : "not_worth";
+        return report;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    std::vector<std::uint8_t> used(keys);
+    for (const auto key : incoming) {
+        const auto bytes = bytes_of(key);
+        if (report.bytes + bytes > max_bytes) { break; }
+        const auto layer = std::uint32_t(key / experts);
+        auto owner       = std::find_if(impl.segments.begin(), impl.segments.end(),
+                                        [&](const auto& segment) {
+                                      return layer >= segment->ownership.begin &&
+                                             layer < segment->ownership.end;
+                                  });
+        if (owner == impl.segments.end()) { continue; }
+        // The least wanted VRAM expert of the same segment and frame size.
+        std::optional<std::uint32_t> victim;
+        for (const auto candidate : outgoing) {
+            const auto victim_layer = std::uint32_t(candidate / experts);
+            if (used[candidate] || victim_layer < (*owner)->ownership.begin ||
+                victim_layer >= (*owner)->ownership.end || bytes_of(candidate) != bytes) {
+                continue;
+            }
+            victim = candidate;
+            break;
+        }
+        if (!victim) {
+            ++report.failed;
+            continue;
+        }
+        used[*victim] = 1;
+        (*owner)->device.bind_to_current_thread();
+        if ((*owner)->residency->swap_into_device(layer, key % experts,
+                                                  std::uint32_t(*victim / experts),
+                                                  *victim % experts)) {
+            ++report.moved;
+            report.bytes += bytes;
+        } else {
+            ++report.failed;
+        }
+    }
+    report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    report.applied = report.moved != 0;
+    report.reason  = report.applied ? "applied" : "no_swap";
+    return report;
+}
+
 ExpertClassCache::SavedState
 Program::profile_expert_routes(std::span<const std::int32_t> tokens) {
     if (impl_->next != 0 || impl_->poisoned || tokens.empty()) {
@@ -8999,6 +9379,13 @@ std::uint32_t Program::initialize_experts(const ExpertClassCache::SavedState& pr
     }
     auto ranked =
         expert_initial_state(profile, impl_->c.num_hidden_layers, impl_->c.num_experts);
+    {
+        auto& prior = impl_->placement_prior;
+        prior.assign(ranked.counts.begin(), ranked.counts.end());
+        double total = 0;
+        for (const auto value : prior) { total += value; }
+        for (auto& value : prior) { value = total > 0 ? value / total : 0.0; }
+    }
     if (const auto mode = impl_->options.toggles.expert_cpu_cost_rank) {
         const auto experts = impl_->c.num_experts;
         const auto stored  = [&](std::uint32_t key) {

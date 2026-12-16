@@ -657,7 +657,11 @@ ExpertExchangeResult exchange_expert(ExpertClassCache& gpu, ExpertPrefetch& host
     std::optional<ExpertClassCache::Lease> frame, victim;
     if (request.promote) {
         if (gpu.fits_free(key)) { frame = gpu.reserve(key, request.protect, false); }
-        if (!frame && request.allow_victim) {
+        if (!frame && request.allow_victim && request.victim) {
+            if (gpu.frame_class(*request.victim) == gpu.frame_class(key)) {
+                victim = gpu.idle(*request.victim);
+            }
+        } else if (!frame && request.allow_victim) {
             victim = gpu.plan_victim(key, request.protect, request.margin);
         }
         result.denied = !frame && !victim && request.allow_victim;
