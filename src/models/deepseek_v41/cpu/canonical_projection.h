@@ -11,7 +11,7 @@ namespace infernix::models::deepseek_v41::cpu {
 
 // Workers per call, the calling thread included (INFERNIX_DEEPSEEK_CPU_WORKERS). A 12-core
 // Ryzen 9 5900X keeps one core for the CUDA host threads; results do not depend on the count.
-inline constexpr unsigned canonical_projection_max_workers = 24;
+inline constexpr unsigned canonical_projection_max_workers = 11;
 
 // Formats of the canonical CPU expert path: IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S
 // (256-value blocks) and MXFP4 (32-value blocks). K must be a multiple of 256 for all of them;

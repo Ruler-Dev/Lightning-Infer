@@ -645,6 +645,8 @@ void benchmark(int argc, char** argv) {
             iterations = parse_list(value).at(0);
         } else if (key == "--tokens") {
             tokens = parse_list(value).at(0);
+        } else if (key == "--fast-dot") {
+            detail::set_ggml_cpu_fast_dot(parse_list(value).at(0) != 0);
         } else if (key == "--experts") {
             experts = parse_list(value).at(0);
         } else if (key == "--batched") {
@@ -784,6 +786,33 @@ void affinity_and_prefetch_cases() {
     set_canonical_team_affinity(saved);
 }
 
+// INFERNIX_DEEPSEEK_CPU_GGML_FAST_DOT: every expert class, 1 and 3 tokens, several workers, the
+// fast row dots give bitwise the outputs of the llama.cpp row dots.
+void fast_dot_cases() {
+    std::size_t compared = 0;
+    for (const auto& expert_class : expert_classes()) {
+        for (unsigned seed = 0; seed < 3; ++seed) {
+            const auto gate = realistic_matrix(expert_class.formats[0], 2304, 5120, 31 + 7 * seed);
+            const auto up   = realistic_matrix(expert_class.formats[1], 2304, 5120, 32 + 7 * seed);
+            const auto down = realistic_matrix(expert_class.formats[2], 5120, 2304, 33 + 7 * seed);
+            for (const std::size_t tokens : {1, 3}) {
+                const auto input = realistic_input(5120, tokens, 0xFA57 + seed * 16 + tokens);
+                detail::set_ggml_cpu_fast_dot(false);
+                const auto reference =
+                    run_expert(gate, up, down, input, tokens, CanonicalCpuKernel::ggml, 11);
+                detail::set_ggml_cpu_fast_dot(true);
+                for (const unsigned workers : {1U, 11U}) {
+                    exact(run_expert(gate, up, down, input, tokens, CanonicalCpuKernel::ggml, workers),
+                          reference);
+                    compared += reference.size();
+                }
+                detail::set_ggml_cpu_fast_dot(false);
+            }
+        }
+    }
+    std::printf("fast dot: %zu outputs bitwise equal to the llama.cpp row dots\n", compared);
+}
+
 int main(int argc, char** argv) {
     if (!canonical_fused_avx2_available() || !ggml_cpu_available()) {
         std::cout << "SKIP: ggml CPU expert path requires AVX2, FMA, F16C, BMI2 and OS YMM state\n";
@@ -812,6 +841,7 @@ int main(int argc, char** argv) {
         if (selected("expert")) { expert_cases(); }
         if (selected("batch")) { batch_and_default_cases(); }
         if (selected("affinity")) { affinity_and_prefetch_cases(); }
+        if (selected("fastdot")) { fast_dot_cases(); }
         std::cout << "ggml CPU expert path agrees with the canonical path ("
                   << std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()
                   << " s)\n";

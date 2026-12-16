@@ -46,6 +46,12 @@ void set_ggml_cpu_rows(GgmlCpuRows rows);
 
 namespace detail {
 
+// INFERNIX_DEEPSEEK_CPU_GGML_FAST_DOT=1 (default 0, read once; the setter overrides it): row dot
+// kernels with a cheaper decode (IQ2_XXS: one signed-grid lookup per 8 weights) that produce the
+// same integer lane sums and FP32 operations as the llama.cpp kernels, i.e. bitwise equal results.
+[[nodiscard]] bool ggml_cpu_fast_dot();
+void set_ggml_cpu_fast_dot(bool enabled);
+
 inline constexpr std::size_t ggml_q8_k_block_bytes = 292; // block_q8_K: d, qs[256], bsums[16]
 inline constexpr std::size_t ggml_q8_0_block_bytes = 34;  // block_q8_0: fp16 d, qs[32]
 

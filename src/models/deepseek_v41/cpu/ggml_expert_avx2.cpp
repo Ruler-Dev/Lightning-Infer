@@ -13,6 +13,15 @@
 
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
+#define GGML_COMMON_IMPL_CPP
+#include "ggml-common.h"
+
+#include <atomic>
+#include <bit>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 #if !defined(__AVX2__)
 #    error Compile the ggml CPU expert kernels with AVX2.
@@ -27,7 +36,120 @@ static_assert(sizeof(block_q8_0) == ggml_q8_0_block_bytes);
 using DotFunction = void (*)(int, float*, std::size_t, const void*, std::size_t, const void*,
                              std::size_t, int);
 
+// ---- fast row dots (INFERNIX_DEEPSEEK_CPU_GGML_FAST_DOT, ggml_cpu_fast_dot) ----------------------
+// Same per-block integer lane sums and the same FP32 operations, in the same order, as the
+// llama.cpp kernels they replace, so the results are bitwise equal; only the decode differs.
+
+// IQ2_XXS: grid and sign of an 8-weight group from one 15-bit index (grid byte | sign7 << 8) into
+// a table of the signed grid (grid[g][k] * sign[s][k], sign[s][k] = -1 for bit k of s, k < 7,
+// and for k = 7 when s has odd parity: keven_signs_q2xs). |signed| is the grid (8, 25 or 43,
+// never 0), so maddubs(|w|, sign(q8, w)) == maddubs(grid, sign(q8, signs)) exactly.
+const std::uint64_t* iq2xxs_signed_grid() noexcept {
+    static const std::vector<std::uint64_t> table = [] {
+        std::vector<std::uint64_t> result(256 * 128);
+        for (unsigned sign = 0; sign < 128; ++sign) {
+            const unsigned parity = static_cast<unsigned>(std::popcount(sign)) & 1U;
+            for (unsigned grid = 0; grid < 256; ++grid) {
+                std::uint64_t packed = 0;
+                for (unsigned k = 0; k < 8; ++k) {
+                    const auto value = static_cast<int>((iq2xxs_grid[grid] >> (8 * k)) & 0xFF);
+                    const bool negative = k < 7 ? ((sign >> k) & 1U) != 0 : parity != 0;
+                    const auto signed_value = static_cast<std::int8_t>(negative ? -value : value);
+                    packed |= std::uint64_t(static_cast<std::uint8_t>(signed_value)) << (8 * k);
+                }
+                result[(std::size_t(sign) << 8) | grid] = packed;
+            }
+        }
+        return result;
+    }();
+    return table.data();
+}
+
+float hsum_float_8(__m256 x) noexcept { // ggml's hsum_float_8, same operation order
+    __m128 res = _mm256_extractf128_ps(x, 1);
+    res        = _mm_add_ps(res, _mm256_castps256_ps128(x));
+    res        = _mm_add_ps(res, _mm_movehl_ps(res, res));
+    res        = _mm_add_ss(res, _mm_movehdup_ps(res));
+    return _mm_cvtss_f32(res);
+}
+
+void fast_dot_iq2_xxs(int n, float* s, std::size_t, const void* vx, std::size_t, const void* vy,
+                      std::size_t, int) {
+    const auto* x       = static_cast<const block_iq2_xxs*>(vx);
+    const auto* y       = static_cast<const block_q8_K*>(vy);
+    const auto* table   = iq2xxs_signed_grid();
+    const int blocks    = n / QK_K;
+    __m256 accumf       = _mm256_setzero_ps();
+    for (int i = 0; i < blocks; ++i) {
+        const float d =
+            _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(x[i].d)))) * y[i].d;
+        const auto* q2 = reinterpret_cast<const std::uint8_t*>(x[i].qs);
+        const auto* q8 = y[i].qs;
+        __m256i sumi_a = _mm256_setzero_si256(), sumi_b = _mm256_setzero_si256();
+        for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
+            std::uint64_t w0, w1;
+            std::memcpy(&w0, q2 + ib32 * 8, 8);
+            std::memcpy(&w1, q2 + ib32 * 8 + 8, 8);
+            const auto lo0 = static_cast<std::uint32_t>(w0), hi0 = static_cast<std::uint32_t>(w0 >> 32);
+            const auto lo1 = static_cast<std::uint32_t>(w1), hi1 = static_cast<std::uint32_t>(w1 >> 32);
+            const std::uint64_t idx0 = _pdep_u64(lo0, 0x00FF00FF00FF00FFULL) |
+                                       _pdep_u64(hi0, 0x7F007F007F007F00ULL);
+            const std::uint64_t idx1 = _pdep_u64(lo1, 0x00FF00FF00FF00FFULL) |
+                                       _pdep_u64(hi1, 0x7F007F007F007F00ULL);
+            const __m256i w_1 = _mm256_set_epi64x(
+                static_cast<long long>(table[idx0 >> 48]),
+                static_cast<long long>(table[(idx0 >> 32) & 0xFFFF]),
+                static_cast<long long>(table[(idx0 >> 16) & 0xFFFF]),
+                static_cast<long long>(table[idx0 & 0xFFFF]));
+            const __m256i w_2 = _mm256_set_epi64x(
+                static_cast<long long>(table[idx1 >> 48]),
+                static_cast<long long>(table[(idx1 >> 32) & 0xFFFF]),
+                static_cast<long long>(table[(idx1 >> 16) & 0xFFFF]),
+                static_cast<long long>(table[idx1 & 0xFFFF]));
+            const __m256i q8_1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q8 + ib32 * 32));
+            const __m256i q8_2 =
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q8 + ib32 * 32 + 32));
+            const __m256i dot1 = _mm256_maddubs_epi16(_mm256_sign_epi8(w_1, w_1),
+                                                      _mm256_sign_epi8(q8_1, w_1));
+            const __m256i dot2 = _mm256_maddubs_epi16(_mm256_sign_epi8(w_2, w_2),
+                                                      _mm256_sign_epi8(q8_2, w_2));
+            const auto ls1 = static_cast<short>(2 * (hi0 >> 28) + 1);
+            const auto ls2 = static_cast<short>(2 * (hi1 >> 28) + 1);
+            sumi_a = _mm256_add_epi32(sumi_a, _mm256_madd_epi16(dot1, _mm256_set1_epi16(ls1)));
+            sumi_b = _mm256_add_epi32(sumi_b, _mm256_madd_epi16(dot2, _mm256_set1_epi16(ls2)));
+        }
+        accumf = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_add_epi32(sumi_a, sumi_b)),
+                                 accumf);
+    }
+    *s = 0.125F * hsum_float_8(accumf);
+}
+
+std::atomic<int>& fast_dot_state() {
+    static std::atomic<int> state{-1};
+    return state;
+}
+
+bool fast_dot_enabled() {
+    auto value = fast_dot_state().load(std::memory_order_acquire);
+    if (value < 0) {
+        const char* text = std::getenv("INFERNIX_DEEPSEEK_CPU_GGML_FAST_DOT");
+        value            = text && std::string(text) == "1" ? 1 : 0;
+        if (text && *text && std::string(text) != "0" && std::string(text) != "1") {
+            value = 0;
+        }
+        fast_dot_state().store(value, std::memory_order_release);
+        if (value) { (void)iq2xxs_signed_grid(); }
+    }
+    return value != 0;
+}
+
 DotFunction dot_function(QType format) noexcept {
+    if (fast_dot_enabled()) {
+        switch (format) {
+        case QType::GGUF_IQ2_XXS: return fast_dot_iq2_xxs;
+        default: break;
+        }
+    }
     switch (format) {
     case QType::GGUF_IQ2_XXS: return infernix_ggml_vec_dot_iq2_xxs_q8_K;
     case QType::GGUF_IQ2_XS: return infernix_ggml_vec_dot_iq2_xs_q8_K;
@@ -118,6 +240,13 @@ void quantize_q8_k(const float* x, block_q8_K* y) noexcept {
 }
 
 } // namespace
+
+bool ggml_cpu_fast_dot() { return fast_dot_enabled(); }
+
+void set_ggml_cpu_fast_dot(bool enabled) {
+    if (enabled) { (void)iq2xxs_signed_grid(); }
+    fast_dot_state().store(enabled ? 1 : 0, std::memory_order_release);
+}
 
 void ggml_quantize_block_avx2(const float* values, std::byte* q8k, std::byte* q80) noexcept {
     quantize_q8_k(values, reinterpret_cast<block_q8_K*>(q8k));
