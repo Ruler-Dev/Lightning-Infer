@@ -22,6 +22,17 @@
 // demand batch (its candidate came true); discard() of a speculative batch drops its queued reads
 // and cancels its reads in flight (CancelIoEx; a read the device already serves still finishes).
 //
+// Hedging (set_hedge_us, default off): a demand read still in flight after that many
+// microseconds gets one duplicate read of the same pages; whichever completes first delivers the
+// rows (the same file bytes), the other is cancelled and ignored.
+//
+// Trace (trace_open, INFERNIX_DEEPSEEK_ENGRAM_TRACE): one CSV line per completed read, process-wide,
+// buffered and written by a background thread (every 2 s or 1 MiB, and at trace_close / exit).
+// Columns: position (trace_mark), layer, kind (demand | spec | prefill, "+p" when promoted),
+// shard file, file offset, bytes, rows, submit / issue / complete times (us since trace_open),
+// latency (complete - issue), queue (issue - submit), hedge (0 | dup | lost), ok. Off: one
+// relaxed atomic load per read.
+//
 // Thread safety: submit / wait / discard / promote / counters may be called from any thread.
 
 #include <cstddef>
@@ -52,6 +63,8 @@ public:
         // largest number of speculative reads in flight.
         std::uint64_t speculative_batches = 0, speculative_reads = 0, cancelled_reads = 0;
         std::uint64_t max_speculative_in_flight = 0;
+        // Duplicate reads issued (hedging) / duplicates that completed first.
+        std::uint64_t hedged_reads = 0, hedge_wins = 0;
     };
 
     // `file_bytes`: size of the file (extents must lie inside it).
@@ -64,8 +77,9 @@ public:
 
     // Starts reading `row_bytes` bytes at each offset; returns a ticket for wait/discard. An empty
     // request is valid (its wait returns at once).
+    // `layer`: tag for the trace only.
     std::uint64_t submit(std::span<const std::uint64_t> offsets, std::size_t row_bytes,
-                         bool speculative = false);
+                         bool speculative = false, std::uint32_t layer = ~0U);
 
     // A speculative batch becomes a demand batch (no-op for demand or unknown tickets).
     void promote(std::uint64_t ticket);
@@ -73,6 +87,17 @@ public:
     // Cap of speculative reads in flight (default 4; 0 issues none until promoted).
     void set_speculative_depth(std::uint32_t depth);
     [[nodiscard]] std::uint32_t speculative_depth() const;
+
+    // Duplicate a demand read still in flight after `micros` (0: never).
+    void set_hedge_us(std::uint32_t micros);
+
+    // Process-wide read trace (see above). trace_open opens `path` unless a trace is open (then
+    // it is ignored); trace_mark: position and phase of the reads submitted from now
+    // on; trace_close: writes what is buffered and closes the file (a later trace_open opens a
+    // new one).
+    static void trace_open(const std::filesystem::path& path);
+    static void trace_mark(std::uint64_t position, bool prefill) noexcept;
+    static void trace_close() noexcept;
 
     // Blocks until every read of the batch completed, copies offsets.size() * row_bytes bytes into
     // `output` (request order) and forgets the ticket; rethrows a read failure. Returns the

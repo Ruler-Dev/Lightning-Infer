@@ -1,5 +1,6 @@
 #include "models/deepseek_v41/program.h"
 #include "models/deepseek_v41/gguf_relocation.h"
+#include "models/deepseek_v41/expert_cpu_cost.h"
 #include "models/deepseek_v41/expert_initial_state.h"
 #include "models/deepseek_v41/expert_reuse_policy.h"
 #include "models/deepseek_v41/finite_guard.h"
@@ -1588,6 +1589,10 @@ struct SegmentExecution {
                                           return layer >= ownership.begin && layer < ownership.end;
                                       });
         const bool want = options.toggles.engram_direct && owns;
+        if (engram_hedge != options.toggles.engram_hedge_us) {
+            engram_rows.set_hedge_us(options.toggles.engram_hedge_us);
+            engram_hedge = options.toggles.engram_hedge_us;
+        }
         if (engram_spec_depth != options.toggles.engram_spec_qd) {
             engram_rows.set_speculative_depth(options.toggles.engram_spec_qd);
             engram_spec_depth = options.toggles.engram_spec_qd;
@@ -1597,6 +1602,7 @@ struct SegmentExecution {
         }
     }
     std::uint32_t engram_spec_depth = ~0U; // speculative depth applied to engram_rows
+    std::uint32_t engram_hedge      = 0;   // hedge threshold applied to engram_rows
 
     void engram_direct_reset() noexcept {
         for (auto& gather : engram_direct.gathers) { engram_rows.discard(gather); }
@@ -1823,6 +1829,7 @@ struct SegmentExecution {
         engram_prompt = {};
         engram_direct_mode();
         if (!engram_rows.direct() || count == 0) { return; }
+        EngramDirectReader::trace_mark(begin, true);
         const auto columns = std::size_t(c.engram.columns());
         engram_prompt.begin = begin;
         engram_prompt.count = count;
@@ -5856,6 +5863,9 @@ struct Program::Impl {
     }
 
     void engram_setup() {
+        if (!options.engram_trace_file.empty()) {
+            EngramDirectReader::trace_open(options.engram_trace_file);
+        }
         if (!options.engram_state_file.empty()) {
             for (std::size_t index = 0; index < segments.size(); ++index) {
                 auto& segment = *segments[index];
@@ -5874,6 +5884,7 @@ struct Program::Impl {
     }
 
     void engram_save_state() noexcept {
+        if (!options.engram_trace_file.empty()) { EngramDirectReader::trace_close(); }
         if (options.engram_state_file.empty()) { return; }
         for (std::size_t index = 0; index < segments.size(); ++index) {
             auto& segment = *segments[index];
@@ -7584,6 +7595,7 @@ struct Program::Impl {
                 }
             }
         } lean_scope(segments, lean);
+        EngramDirectReader::trace_mark(next, false);
         auto result = guard_finite([&] {
             for (std::size_t index = 0; index < segments.size(); ++index) {
                 auto& segment = *segments[index];
@@ -8485,6 +8497,8 @@ std::vector<ProgramStats> Program::segment_stats() const {
         counters.engram_spec_used         = engram.prefetch_used;
         counters.engram_spec_cancelled    = direct.cancelled_reads;
         counters.engram_spec_max_depth    = direct.max_speculative_in_flight;
+        counters.engram_hedged_reads      = direct.hedged_reads;
+        counters.engram_hedge_wins        = direct.hedge_wins;
         counters.engram_loaded_rows       = engram.loaded_rows;
         if (segment->residency) {
             counters.experts = segment->residency->stats();
@@ -8595,6 +8609,8 @@ ProgramStats Program::stats() const {
         result.engram_spec_cancelled += counters.engram_spec_cancelled;
         result.engram_spec_max_depth =
             std::max(result.engram_spec_max_depth, counters.engram_spec_max_depth);
+        result.engram_hedged_reads += counters.engram_hedged_reads;
+        result.engram_hedge_wins += counters.engram_hedge_wins;
         result.attention_seconds += counters.attention_seconds;
         for (const auto& operation : counters.attention_ops) {
             auto found = std::find_if(result.attention_ops.begin(), result.attention_ops.end(),
@@ -8702,8 +8718,17 @@ std::uint32_t Program::initialize_experts(const ExpertClassCache::SavedState& pr
     if (impl_->next != 0 || impl_->poisoned) {
         throw std::logic_error("DeepSeek: initial expert fill requires an unused Program");
     }
-    const auto ranked =
+    auto ranked =
         expert_initial_state(profile, impl_->c.num_hidden_layers, impl_->c.num_experts);
+    if (const auto mode = impl_->options.toggles.expert_cpu_cost_rank) {
+        const auto experts = impl_->c.num_experts;
+        const auto stored  = [&](std::uint32_t key) {
+            return impl_->model.storage().expert(key / experts, key % experts);
+        };
+        rank_experts_by_cpu_cost(
+            ranked, mode, [&](std::uint32_t key) { return expert_cpu_seconds(stored(key)); },
+            [&](std::uint32_t key) { return stored(key).bytes(); });
+    }
     for (const auto& segment : impl_->segments) {
         if (!segment->residency) {
             throw std::logic_error("DeepSeek: initial expert fill requires residency");

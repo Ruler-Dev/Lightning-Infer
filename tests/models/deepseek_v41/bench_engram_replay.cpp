@@ -2,7 +2,12 @@
 // conversation requested from its token ids and simulates row caches on that stream.
 //
 //   infernix_deepseek_v41_engram_replay <artifact.ninfer> <conversation.json> <ids-out.json>
-//       [old_hot_bytes=46175616]
+//       [old_hot_bytes=46175616] [dump.csv turns=11,12]
+//
+// dump.csv: every Engram row of the listed turns' decode tokens (turn, stream index, layer,
+// column, row, shard, file offset, first = never requested earlier in the stream, i.e. an
+// unbounded-cache miss); followed by a layout report (row neighbourhoods per token and across
+// the stream at 4 KiB / 64 KiB / 1 MiB).
 //
 // conversation.json: the resident-decode fixture (turns[].prompt_ids, append_previous,
 // close_previous_with); ids-out.json: the run's --ids-out (turns[].generated_ids). The token
@@ -22,14 +27,18 @@
 #include "artifact/reader.h"
 #include "artifact/schema.h"
 #include "models/deepseek_v41/engram_hash.h"
+#include "models/deepseek_v41/gguf_storage.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <list>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -266,6 +275,101 @@ int main(int argc, char** argv) {
         }
         std::printf("lookup predictor (context n-gram, n<=4): next decode token top1=%.3f top3=%.3f over %llu steps\n",
                     lookup1.rate(), lookup3.rate(), static_cast<unsigned long long>(lookup1.rows));
+        if (argc > 5) {
+            std::vector<std::size_t> wanted{11, 12};
+            if (argc > 6) {
+                wanted.clear();
+                std::string list = argv[6];
+                for (std::size_t start = 0; start <= list.size();) {
+                    const auto comma = list.find(',', start);
+                    wanted.push_back(std::stoul(list.substr(start, comma - start)));
+                    if (comma == std::string::npos) { break; }
+                    start = comma + 1;
+                }
+            }
+            const auto bytes    = reader.read_object(text.resources.at("gguf_storage.json"));
+            const auto resource = infernix::artifact::parse_json(
+                std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
+                "GGUF storage");
+            const GgufStorage storage(resource, config);
+            std::FILE* dump = std::fopen(argv[5], "wb");
+            if (!dump) { throw std::runtime_error("cannot open dump"); }
+            std::fprintf(dump, "turn,index,layer,column,row,shard,offset,first\n");
+            std::unordered_set<std::uint64_t> requested;
+            // neighbourhoods: block -> count of distinct rows in the whole stream
+            const std::array<std::uint64_t, 3> blocks{4096, 65536, 1U << 20};
+            std::array<std::unordered_map<std::uint64_t, std::uint32_t>, 3> stream_blocks;
+            std::unordered_set<std::uint64_t> distinct_offsets;
+            for (std::size_t index = 0; index < stream.size(); ++index) {
+                for (std::size_t slot = 0; slot < stride; ++slot) {
+                    const auto layer  = config.engram.layers[slot / columns];
+                    const auto offset = storage.engram_row(layer, rows[index * stride + slot]).offset;
+                    if (!distinct_offsets.insert(offset).second) { continue; }
+                    for (std::size_t b = 0; b < blocks.size(); ++b) { ++stream_blocks[b][offset / blocks[b]]; }
+                }
+            }
+            std::array<Tally, 3> same_token, same_stream;
+            Tally pages_per_token;
+            std::uint64_t tokens_seen = 0, pages_total = 0, rows_dumped = 0, firsts = 0;
+            for (std::size_t index = 0; index < stream.size(); ++index) {
+                const bool listed = stream[index].phase == 1 &&
+                                    std::find(wanted.begin(), wanted.end(), stream[index].turn) != wanted.end();
+                std::set<std::uint64_t> pages;
+                std::array<std::map<std::uint64_t, int>, 3> token_blocks;
+                std::vector<std::uint64_t> offsets(stride);
+                for (std::size_t slot = 0; slot < stride; ++slot) {
+                    const auto layer  = config.engram.layers[slot / columns];
+                    const auto row    = rows[index * stride + slot];
+                    const auto extent = storage.engram_row(layer, row);
+                    offsets[slot]     = extent.offset;
+                    const bool first  = requested.insert(key_of(layer, row)).second;
+                    if (!listed) { continue; }
+                    pages.insert(extent.offset / 4096);
+                    pages.insert((extent.offset + extent.bytes - 1) / 4096);
+                    for (std::size_t b = 0; b < blocks.size(); ++b) { ++token_blocks[b][extent.offset / blocks[b]]; }
+                    std::fprintf(dump, "%zu,%zu,%u,%zu,%llu,%s,%llu,%d\n", stream[index].turn, index, layer,
+                                 slot % columns, static_cast<unsigned long long>(row),
+                                 storage.file_path(extent.file).filename().string().c_str(),
+                                 static_cast<unsigned long long>(extent.offset), first ? 1 : 0);
+                    ++rows_dumped;
+                    firsts += first;
+                }
+                if (!listed) { continue; }
+                ++tokens_seen;
+                pages_total += pages.size();
+                for (std::size_t slot = 0; slot < stride; ++slot) {
+                    for (std::size_t b = 0; b < blocks.size(); ++b) {
+                        const auto block = offsets[slot] / blocks[b];
+                        same_token[b].add(token_blocks[b][block] > 1);
+                        same_stream[b].add(stream_blocks[b][block] > 1);
+                    }
+                }
+            }
+            std::fclose(dump);
+            std::printf("dump %s: turns", argv[5]);
+            for (const auto turn : wanted) { std::printf(" %zu", turn); }
+            std::printf(" decode tokens=%llu rows=%llu first-seen=%llu (%.1f/token) pages/token=%.1f\n",
+                        static_cast<unsigned long long>(tokens_seen), static_cast<unsigned long long>(rows_dumped),
+                        static_cast<unsigned long long>(firsts), double(firsts) / double(std::max<std::uint64_t>(1, tokens_seen)),
+                        double(pages_total) / double(std::max<std::uint64_t>(1, tokens_seen)));
+            for (std::size_t b = 0; b < blocks.size(); ++b) {
+                std::printf("layout %7llu B blocks: rows sharing a block with another row of the same token=%.4f, "
+                            "with any other distinct row of the whole conversation=%.4f\n",
+                            static_cast<unsigned long long>(blocks[b]), same_token[b].rate(), same_stream[b].rate());
+            }
+            // column sub-table spans (rows of one column are a contiguous region)
+            for (std::size_t layer_index = 0; layer_index < config.engram.layers.size(); ++layer_index) {
+                const auto layer = config.engram.layers[layer_index];
+                const auto first = storage.engram_row(layer, 0);
+                const auto last  = storage.engram_row(layer, config.engram.layer_rows.at(layer_index) - 1);
+                std::printf("layer %u table: shard %s offset %llu..%llu (%.1f GB, %llu rows)\n", layer,
+                            storage.file_path(first.file).filename().string().c_str(),
+                            static_cast<unsigned long long>(first.offset),
+                            static_cast<unsigned long long>(last.offset + last.bytes),
+                            double(last.offset + last.bytes - first.offset) / 1e9,
+                            static_cast<unsigned long long>(config.engram.layer_rows.at(layer_index)));
+            }
+        }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

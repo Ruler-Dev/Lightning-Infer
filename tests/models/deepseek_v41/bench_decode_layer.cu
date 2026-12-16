@@ -1306,6 +1306,114 @@ int replay(const std::string& dir, int device) {
 
 }  // namespace
 
+// ---- L2 prefetch study (--l2 1) ---------------------------------------------------------------
+// Can the GPU use a lane-gate wait (device idle, waiting for the CPU experts) to pull the next
+// layer's first weights into L2? Per weight: T=1 GEMV (GEMV v2 fused, as the engine) cold (after
+// streaming a 512 MiB flush buffer), after an L2 prefetch of exactly its bytes, and hot (repeat);
+// then the decode-order chain hc_fn + q_a + kv + q_b cold vs prefetched as one group.
+__global__ void l2_prefetch_kernel(const char* base, std::size_t bytes) {
+    const std::size_t stride = std::size_t(gridDim.x) * blockDim.x * 128;
+    for (std::size_t offset = (std::size_t(blockIdx.x) * blockDim.x + threadIdx.x) * 128;
+         offset < bytes; offset += stride) {
+        asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(base + offset));
+    }
+}
+
+__global__ void flush_kernel(const float4* data, std::size_t count, float* sink) {
+    float4 sum{};
+    for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += std::size_t(gridDim.x) * blockDim.x) {
+        const auto v = data[i];
+        sum.x += v.x + v.y + v.z + v.w;
+    }
+    if (sum.x == 12345.678F) { *sink = sum.x; }
+}
+
+void l2_study(Bench& bench, int iterations) {
+    auto& w   = bench.sets[0];
+    auto& d   = bench.d;
+    auto st   = bench.stream;
+    const std::size_t flush_bytes = 512ULL << 20;
+    auto* flush = static_cast<const float4*>(d.get(flush_bytes));
+    check(cudaMemsetAsync(const_cast<float4*>(flush), 0, flush_bytes, st), "m");
+    auto* sink = static_cast<float*>(d.get(4));
+    const auto do_flush = [&] {
+        flush_kernel<<<1024, 256, 0, st>>>(flush, flush_bytes / 16, sink);
+        check(cudaGetLastError(), "flush");
+    };
+    const auto prefetch = [&](const Weight& weight) {
+        l2_prefetch_kernel<<<256, 256, 0, st>>>(static_cast<const char*>(weight.payload),
+                                                weight.payload_bytes);
+        check(cudaGetLastError(), "prefetch");
+    };
+    auto oa = w.o_a;
+    oa.n = oa.shape[0] = oa.padded_shape[0] = kOLora;
+    struct Item { const char* name; Weight* weight; };
+    std::vector<Item> list = {{"hc_attn_fn", &w.hc_attn_fn}, {"q_a", &w.q_a}, {"kv", &w.kv},
+                              {"q_b", &w.q_b}, {"o_a(group)", &oa}, {"o_b", &w.o_b},
+                              {"engram_kv", &w.engram_kv}, {"router", &w.router}};
+    cudaEvent_t e0, e1, e2;
+    check(cudaEventCreate(&e0), "e");
+    check(cudaEventCreate(&e1), "e");
+    check(cudaEventCreate(&e2), "e");
+    std::map<const Weight*, std::pair<Tensor, Tensor>> io;
+    for (auto& item : list) {
+        const auto& weight = *item.weight;
+        std::vector<std::uint16_t> in(std::size_t(weight.k), bf16(0.5F));
+        io.emplace(item.weight,
+                   std::pair{Tensor(upload(d, in.data(), in.size() * 2), DType::BF16, {weight.k, 1}),
+                             Tensor(d.get(std::size_t(weight.n) * 4), DType::FP32, {weight.n, 1})});
+    }
+    const auto gemv = [&](const Weight* weight) {
+        auto& [input, output] = io.at(weight);
+        if (!ops::detail::try_gguf_gemv_v2(input, *weight, output, st, ops::detail::GemvV2Mode::Fused)) {
+            ops::projection_fp32(input, *weight, output, st);
+        }
+    };
+    const auto elapsed = [&](cudaEvent_t a, cudaEvent_t b) {
+        float ms = 0;
+        check(cudaEventElapsedTime(&ms, a, b), "t");
+        return double(ms);
+    };
+    // Each case: flush, [prefetch], gemv list; events around the prefetch and the GEMVs.
+    const auto run = [&](const std::vector<const Weight*>& weights, int mode) {
+        // mode 0 cold, 1 prefetched, 2 hot (run twice, time the second)
+        double gemv_ms = 0, prefetch_ms = 0;
+        for (int it = 0; it < iterations; ++it) {
+            do_flush();
+            if (mode == 2) { for (auto* x : weights) { gemv(x); } }
+            check(cudaEventRecord(e0, st), "r");
+            if (mode == 1) { for (auto* x : weights) { prefetch(*x); } }
+            check(cudaEventRecord(e1, st), "r");
+            for (auto* x : weights) { gemv(x); }
+            check(cudaEventRecord(e2, st), "r");
+            check(cudaEventSynchronize(e2), "s");
+            prefetch_ms += elapsed(e0, e1);
+            gemv_ms += elapsed(e1, e2);
+        }
+        return std::pair{gemv_ms / iterations, prefetch_ms / iterations};
+    };
+    std::printf("l2 study (%d iterations, GEMV v2 fused, T=1): weight MB cold_ms prefetched_ms hot_ms prefetch_ms\n",
+                iterations);
+    for (auto& item : list) {
+        const auto cold = run({item.weight}, 0), pre = run({item.weight}, 1), hot = run({item.weight}, 2);
+        std::printf("  %-11s %7.2f MB  cold %.4f  prefetched %.4f  hot %.4f  prefetch %.4f ms\n", item.name,
+                    item.weight->payload_bytes / 1048576.0, cold.first, pre.first, hot.first, pre.second);
+    }
+    const std::vector<std::vector<const Weight*>> chains = {
+        {&w.hc_attn_fn, &w.q_a, &w.kv, &w.q_b},
+        {&w.hc_attn_fn, &w.q_a, &w.kv, &w.q_b, &oa},
+        {&w.engram_kv}};
+    for (const auto& chain : chains) {
+        double bytes = 0;
+        for (auto* x : chain) { bytes += x->payload_bytes; }
+        const auto cold = run(chain, 0), pre = run(chain, 1), hot = run(chain, 2);
+        std::printf("  chain of %zu (%.1f MB): cold %.4f  prefetched %.4f  hot %.4f  prefetch %.4f ms  saved %.4f ms\n",
+                    chain.size(), bytes / 1048576.0, cold.first, pre.first, hot.first, pre.second,
+                    cold.first - pre.first);
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         // Same CUDA ordinals as the engine (PCI bus order: 0 = RTX PRO 4000, 1 = RTX 5080).
@@ -1319,7 +1427,7 @@ int main(int argc, char** argv) {
         int iterations = 100;
         unsigned long long hold_ns = 3000000;
         std::string dump, compare, replay_dir;
-        int prefill_columns = 0, gemm_columns = 0;
+        int prefill_columns = 0, gemm_columns = 0, l2_mode = 0;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             auto next = [&]() -> std::string {
@@ -1358,6 +1466,8 @@ int main(int argc, char** argv) {
                 bench.realistic = std::stoi(next());
             } else if (a == "--weights") {
                 bench.weights_dir = next();
+            } else if (a == "--l2") {
+                l2_mode = std::stoi(next());
             } else {
                 throw std::invalid_argument("unknown argument " + a);
             }
@@ -1368,6 +1478,12 @@ int main(int argc, char** argv) {
         check(cudaGetDeviceProperties(&prop, bench.device), "props");
         std::printf("device %d: %s, %d SMs; position %d; fast=%d fused=%d\n", bench.device,
                     prop.name, prop.multiProcessorCount, bench.position, bench.fast, bench.fused);
+        if (l2_mode) {
+            std::printf("L2 %d MiB, persisting max %d MiB\n", prop.l2CacheSize >> 20,
+                        prop.persistingL2CacheMaxSize >> 20);
+            l2_study(bench, std::min(iterations, 20));
+            return 0;
+        }
 
         if (gemm_columns > 0) {
             // exact multi-column GGUF projection vs projection_fp32 (linear_dispatch)

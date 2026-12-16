@@ -141,6 +141,8 @@ public:
     // Speculative (prefetch) reads in flight per source file (EngramDirectReader); applied to the
     // readers now and to readers created later.
     void set_speculative_depth(std::uint32_t depth);
+    // Hedged demand reads (EngramDirectReader::set_hedge_us), now and for readers created later.
+    void set_hedge_us(std::uint32_t micros);
 
     // Hot-cache persistence (INFERNIX_DEEPSEEK_ENGRAM_STATE_FILE). save_hot writes every valid hot
     // row with an identity of the tables (format, row bytes, per table: layer, offset, rows,
@@ -186,6 +188,7 @@ private:
     std::vector<Table> tables_;
     bool direct_ = false;
     std::uint32_t speculative_depth_ = 4;
+    std::uint32_t hedge_us_          = 0;
     std::shared_ptr<const std::byte> owner_ = std::make_shared<const std::byte>();
 };
 

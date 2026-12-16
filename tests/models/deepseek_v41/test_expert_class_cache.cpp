@@ -65,6 +65,28 @@ void host_block_fallback() {
     rejects([&] { ExpertHostBlock invalid(256, pin, nullptr); });
 }
 
+void cpu_cost_rank() {
+    using infernix::models::deepseek_v41::rank_experts_by_cpu_cost;
+    ExpertClassCache::SavedState state;
+    state.counts = {10, 9, 8, 0, 4};
+    state.ranked = {0, 1, 2, 4, 3};
+    const auto cost  = [](std::uint32_t key) { return key == 1 ? 2.0 : 1.0; };
+    const auto bytes = [](std::uint32_t key) { return std::uint64_t(key == 2 ? 2 : 8); };
+    auto same = state;
+    rank_experts_by_cpu_cost(same, 0, cost, bytes);
+    require(same.ranked == state.ranked, "cost rank mode 0 reordered");
+    auto by_cost = state;
+    rank_experts_by_cpu_cost(by_cost, 1, cost, bytes);
+    require(by_cost.ranked == std::vector<std::uint32_t>({1, 0, 2, 4, 3}),
+            "cost rank mode 1: count x cost order");
+    auto per_byte = state;
+    rank_experts_by_cpu_cost(per_byte, 2, cost, bytes);
+    require(per_byte.ranked == std::vector<std::uint32_t>({2, 1, 0, 4, 3}),
+            "cost rank mode 2: count x cost / bytes order");
+    require(per_byte.counts == state.counts, "cost rank changed counts");
+    rejects([&] { rank_experts_by_cpu_cost(same, 3, cost, bytes); });
+}
+
 void initial_tier_fill() {
     using infernix::models::deepseek_v41::expert_initial_state;
     ExpertClassCache::SavedState profile;
@@ -562,6 +584,7 @@ int main() {
     try {
         host_block_fallback();
         initial_tier_fill();
+        cpu_cost_rank();
         initial_peer_tier_fill();
         budgets_and_lifetimes();
         failed_admission_is_atomic();

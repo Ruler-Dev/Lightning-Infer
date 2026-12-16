@@ -202,6 +202,12 @@ struct ProgramToggles {
     // quantized once, no per-expert round start/barriers) instead of one call per expert. Each
     // expert's arithmetic is unchanged (bitwise the same outputs).
     bool cpu_layer_batch = false;
+    // INFERNIX_DEEPSEEK_EXPERT_CPU_COST_RANK=0|1|2 (default 0, read at construction): the
+    // initial tier fill (initialize_experts) ranks experts by routing count x their CPU cost
+    // (1) or count x CPU cost / bytes (2) instead of count alone (rank_experts_by_cpu_cost,
+    // expert_cpu_seconds). Placement only: every expert's arithmetic is unchanged, but which
+    // experts run on the GPU vs the CPU changes, and those differ in rounding.
+    std::uint32_t expert_cpu_cost_rank = 0;
     // Engram rows that miss the hot-row cache are read with unbuffered reads of exactly their 4 KiB
     // pages at queue depth (EngramDirectReader) instead of page faults on the file mapping; in
     // decode the reads of every Engram layer start at step start and each layer waits for its own
@@ -227,6 +233,9 @@ struct ProgramToggles {
     // greedy decoding; with sampling a wrong guess costs reads only
     // (INFERNIX_DEEPSEEK_ENGRAM_SPEC_FINAL).
     bool engram_spec_final = false;
+    // A demand Engram read still in flight after this many microseconds gets one duplicate read;
+    // the first to complete delivers the rows (0: off) (INFERNIX_DEEPSEEK_ENGRAM_HEDGE_US).
+    std::uint32_t engram_hedge_us = 0;
     // Expert-major prefill MoE (Program::prefill without verification logits;
     // INFERNIX_DEEPSEEK_PREFILL_EXPERT_MAJOR, default 0). Per layer of a chunk: every routed
     // expert of the union is computed once over all its columns; a VRAM expert on the GPU that
@@ -260,6 +269,9 @@ struct ProgramOptions {
     // Engram hot-row cache state file: loaded at construction when it exists (checked against
     // the tables), written when the Program is destroyed (INFERNIX_DEEPSEEK_ENGRAM_STATE_FILE).
     std::string engram_state_file;
+    // Per-read Engram trace CSV (EngramDirectReader::trace_open), off when empty
+    // (INFERNIX_DEEPSEEK_ENGRAM_TRACE=<file>).
+    std::string engram_trace_file;
     std::uint64_t host_runtime_bytes     = 3ULL << 30;
     std::uint64_t prefill_scratch_bytes  = 0;
     std::uint64_t prefill_headroom_bytes = 1ULL << 30;
@@ -313,6 +325,8 @@ struct ProgramStats {
     std::uint64_t engram_spec_final_steps = 0, engram_spec_final_hits = 0;
     std::uint64_t engram_spec_dropped = 0, engram_spec_used = 0, engram_spec_cancelled = 0;
     std::uint64_t engram_spec_max_depth = 0;
+    // Hedged duplicate reads issued / duplicates that completed first.
+    std::uint64_t engram_hedged_reads = 0, engram_hedge_wins = 0;
     double attention_seconds = 0, shared_expert_seconds = 0, routed_compute_seconds = 0;
     double trace_seconds = 0, handoff_seconds = 0;
     std::uint64_t handoff_bytes = 0;

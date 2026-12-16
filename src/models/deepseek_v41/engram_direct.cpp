@@ -1,9 +1,11 @@
 #include "models/deepseek_v41/engram_direct.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -36,6 +38,82 @@ struct Op {
     std::uint32_t pages = 0, begin = 0, end = 0; // rows order[begin, end)
 };
 
+// Process-wide read trace (EngramDirectReader::trace_open).
+struct Trace {
+    std::atomic<bool> on{false};
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::string pending;
+    std::FILE* file = nullptr;
+    std::thread writer;
+    bool stop = false;
+    Clock::time_point origin;
+    std::atomic<std::uint64_t> position{0};
+    std::atomic<bool> prefill{false};
+
+    void open(const std::filesystem::path& path) {
+        std::lock_guard lock(mutex);
+        if (file) { return; }
+#ifdef _WIN32
+        file = ::_wfopen(path.c_str(), L"wb");
+#else
+        file = std::fopen(path.c_str(), "wb");
+#endif
+        if (!file) { throw std::runtime_error("Engram trace: cannot open " + path.string()); }
+        pending = "position,layer,kind,shard,offset,bytes,rows,submit_us,issue_us,complete_us,"
+                  "latency_us,queue_us,hedge,ok\n";
+        origin  = Clock::now();
+        writer  = std::thread([this] { loop(); });
+        on.store(true, std::memory_order_release);
+    }
+    double micros(Clock::time_point at) const {
+        return std::chrono::duration<double, std::micro>(at - origin).count();
+    }
+    void add(const char* text, std::size_t size) {
+        std::lock_guard lock(mutex);
+        pending.append(text, size);
+        if (pending.size() > (1U << 20)) { wake.notify_one(); }
+    }
+    void loop() {
+        std::unique_lock lock(mutex);
+        for (;;) {
+            wake.wait_for(lock, std::chrono::seconds(2),
+                          [&] { return stop || pending.size() > (1U << 20); });
+            std::string out;
+            out.swap(pending);
+            const bool last = stop;
+            lock.unlock();
+            if (!out.empty()) {
+                std::fwrite(out.data(), 1, out.size(), file);
+                std::fflush(file);
+            }
+            lock.lock();
+            if (last && pending.empty()) { return; }
+        }
+    }
+    void close() noexcept {
+        {
+            std::lock_guard lock(mutex);
+            if (!file || stop) { return; }
+            stop = true;
+            on.store(false, std::memory_order_release);
+        }
+        wake.notify_one();
+        if (writer.joinable()) { writer.join(); }
+        std::lock_guard lock(mutex);
+        std::fclose(file);
+        file = nullptr;
+        stop = false;
+        pending.clear();
+    }
+    ~Trace() { close(); }
+};
+
+Trace& trace() {
+    static Trace instance;
+    return instance;
+}
+
 struct Batch {
     std::size_t row_bytes = 0;
     std::vector<std::uint64_t> offsets;
@@ -46,12 +124,18 @@ struct Batch {
     bool done = false, discarded = false, speculative = false;
     std::string error;
     Clock::time_point submitted;
+    // trace tags
+    std::uint32_t layer   = ~0U;
+    std::uint64_t position = 0;
+    char kind             = 'd'; // d demand, s speculative, p prefill
+    bool promoted         = false;
 };
 
 } // namespace
 
 struct EngramDirectReader::Impl {
     std::filesystem::path path;
+    std::string shard; // file name (trace)
     std::uint64_t file_bytes = 0;
     std::uint32_t depth      = 0;
 
@@ -72,7 +156,12 @@ struct EngramDirectReader::Impl {
         std::uint32_t op      = 0;
         bool speculative      = false; // issued as a speculative read
         bool cancel_requested = false;
+        Clock::time_point issued;
+        std::int32_t twin = -1; // hedging: the other read of the same op, in flight
+        bool hedge        = false; // this read is the duplicate
+        bool orphan       = false; // its twin delivered: completion only frees the slot
     };
+    std::uint32_t hedge_us = 0;
     std::vector<Slot> slots;
     std::vector<std::uint32_t> free_slots;
     std::byte* pool = nullptr;
@@ -87,7 +176,8 @@ struct EngramDirectReader::Impl {
 #endif
 
     Impl(const std::filesystem::path& source, std::uint64_t bytes, std::uint32_t queue_depth)
-        : path(source), file_bytes(bytes), depth(std::clamp<std::uint32_t>(queue_depth, 1, 1024)) {
+        : path(source), shard(source.filename().string()), file_bytes(bytes),
+          depth(std::clamp<std::uint32_t>(queue_depth, 1, 1024)) {
         const auto pool_bytes = std::size_t(depth) * max_read_pages * page_bytes;
 #ifdef _WIN32
         file = ::CreateFileW(path.c_str(), GENERIC_READ,
@@ -160,7 +250,37 @@ struct EngramDirectReader::Impl {
     // Copies the rows of a completed read into its batch and retires the slot.
     // `failure`: system error code of a failed read (0: the read succeeded).
     void complete(std::uint32_t index, bool ok, std::size_t bytes, unsigned long failure) {
-        auto& slot        = slots[index];
+        auto& slot = slots[index];
+        const auto finished = Clock::now();
+        const bool traced   = trace().on.load(std::memory_order_relaxed);
+        std::int32_t cancel_twin = -1;
+        const char* hedge_tag = slot.hedge ? "dup" : "0";
+        {
+            std::lock_guard lock(mutex);
+            if (slot.orphan || (!ok && slot.twin >= 0)) {
+                // The twin delivered already, or this read failed while its twin may succeed.
+                if (slot.twin >= 0) { slots[slot.twin].twin = -1; }
+                if (traced) { trace_read(slot, finished, "lost", ok); }
+                slot.batch.reset();
+                slot.twin = -1;
+                slot.hedge = slot.orphan = false;
+                free_slots.push_back(index);
+                return;
+            }
+            if (slot.twin >= 0) {
+                auto& twin  = slots[slot.twin];
+                twin.orphan = true;
+                twin.twin   = -1;
+                cancel_twin = slot.twin;
+                slot.twin   = -1;
+                counters.hedge_wins += slot.hedge;
+            }
+        }
+#ifdef _WIN32
+        if (cancel_twin >= 0) { ::CancelIoEx(file, &overlapped[cancel_twin]); }
+#endif
+        if (traced) { trace_read(slot, finished, hedge_tag, ok); }
+        slot.hedge = false;
         auto batch        = std::move(slot.batch);
         const auto& op    = batch->ops[slot.op];
         std::string error =
@@ -190,6 +310,25 @@ struct EngramDirectReader::Impl {
             done.notify_all();
         }
         free_slots.push_back(index);
+    }
+
+    void trace_read(const Slot& slot, Clock::time_point finished, const char* hedge,
+                    bool ok) const {
+        auto& sink     = trace();
+        const auto& op = slot.batch->ops[slot.op];
+        const auto& b  = *slot.batch;
+        char line[320];
+        const double submit = sink.micros(b.submitted), issue = sink.micros(slot.issued),
+                     done_at = sink.micros(finished);
+        const int size = std::snprintf(
+            line, sizeof(line), "%llu,%d,%s%s,%s,%llu,%u,%u,%.1f,%.1f,%.1f,%.1f,%.1f,%s,%d\n",
+            static_cast<unsigned long long>(b.position),
+            b.layer == ~0U ? -1 : static_cast<int>(b.layer),
+            b.kind == 's' ? "spec" : b.kind == 'p' ? "prefill" : "demand", b.promoted ? "+p" : "",
+            shard.c_str(), static_cast<unsigned long long>(op.first_page * page_bytes),
+            static_cast<unsigned>(op.pages * page_bytes), static_cast<unsigned>(op.end - op.begin),
+            submit, issue, done_at, done_at - issue, issue - submit, hedge, ok ? 1 : 0);
+        if (size > 0) { sink.add(line, std::min<std::size_t>(std::size_t(size), sizeof(line) - 1)); }
     }
 
     // Retires the leading discarded batches of a queue (their unissued reads are skipped).
@@ -243,6 +382,60 @@ struct EngramDirectReader::Impl {
     }
 
 #ifdef _WIN32
+    bool hedging = false; // a demand read may need a duplicate (I/O thread only)
+
+    // Issues one duplicate for each demand read in flight longer than hedge_us (I/O thread).
+    void hedge(std::size_t& in_flight) {
+        std::vector<std::uint32_t> twins;
+        {
+            std::lock_guard lock(mutex);
+            hedging = false;
+            if (hedge_us == 0) { return; }
+            const auto now = Clock::now();
+            for (std::uint32_t index = 0; index < slots.size(); ++index) {
+                auto& slot = slots[index];
+                if (!slot.batch || slot.speculative || slot.hedge || slot.orphan ||
+                    slot.twin >= 0 || slot.batch->discarded) {
+                    continue;
+                }
+                hedging = true;
+                if (now - slot.issued < std::chrono::microseconds(hedge_us) || free_slots.empty()) {
+                    continue;
+                }
+                const auto dup = free_slots.back();
+                free_slots.pop_back();
+                auto& copy  = slots[dup];
+                copy.batch  = slot.batch;
+                copy.op     = slot.op;
+                copy.hedge  = true;
+                copy.twin   = static_cast<std::int32_t>(index);
+                copy.orphan = copy.speculative = copy.cancel_requested = false;
+                slot.twin   = static_cast<std::int32_t>(dup);
+                ++counters.hedged_reads;
+                twins.push_back(dup);
+            }
+        }
+        for (const auto index : twins) {
+            auto& slot         = slots[index];
+            const auto& op     = slot.batch->ops[slot.op];
+            const auto from    = op.first_page * page_bytes;
+            auto& request      = overlapped[index];
+            request            = OVERLAPPED{};
+            request.Offset     = static_cast<DWORD>(from & 0xffffffffULL);
+            request.OffsetHigh = static_cast<DWORD>(from >> 32U);
+            slot.issued        = Clock::now();
+            ++in_flight;
+            const bool started =
+                ::ReadFile(file, slot.buffer, static_cast<DWORD>(op.pages * page_bytes), nullptr,
+                           &request) != FALSE;
+            const auto error = started ? 0UL : ::GetLastError();
+            if (!started && error != ERROR_IO_PENDING) {
+                --in_flight;
+                complete(index, false, 0, error);
+            }
+        }
+    }
+
     void run() {
         std::vector<OVERLAPPED_ENTRY> entries(depth + 4);
         std::vector<std::uint32_t> issue;
@@ -268,6 +461,7 @@ struct EngramDirectReader::Impl {
                 request.OffsetHigh = static_cast<DWORD>(from >> 32U);
                 ++in_flight;
                 const auto issued = Clock::now();
+                slot.issued       = issued;
                 const bool started =
                     ::ReadFile(file, slot.buffer, static_cast<DWORD>(op.pages * page_bytes),
                                nullptr, &request) != FALSE;
@@ -316,9 +510,15 @@ struct EngramDirectReader::Impl {
                     cancelled = true;
                 }
             }
+            if (!stop) { hedge(in_flight); }
             ULONG count = 0;
+            DWORD timeout = INFINITE;
+            if (hedging) {
+                // poll for overdue demand reads at the hedge granularity (>= 1 ms)
+                timeout = std::max<DWORD>(1, static_cast<DWORD>((hedge_us + 999) / 1000));
+            }
             if (!::GetQueuedCompletionStatusEx(port, entries.data(),
-                                               static_cast<ULONG>(entries.size()), &count, INFINITE,
+                                               static_cast<ULONG>(entries.size()), &count, timeout,
                                                FALSE)) {
                 continue;
             }
@@ -351,6 +551,7 @@ struct EngramDirectReader::Impl {
             for (const auto index : issue) {
                 auto& slot     = slots[index];
                 const auto& op = slot.batch->ops[slot.op];
+                slot.issued    = Clock::now();
                 const auto got = ::pread(file, slot.buffer, op.pages * page_bytes,
                                          static_cast<off_t>(op.first_page * page_bytes));
                 complete(index, got >= 0, got < 0 ? 0 : std::size_t(got),
@@ -370,7 +571,8 @@ EngramDirectReader::~EngramDirectReader() = default;
 std::uint32_t EngramDirectReader::queue_depth() const noexcept { return impl_->depth; }
 
 std::uint64_t EngramDirectReader::submit(std::span<const std::uint64_t> offsets,
-                                         std::size_t row_bytes, bool speculative) {
+                                         std::size_t row_bytes, bool speculative,
+                                         std::uint32_t layer) {
     if (row_bytes == 0 || row_bytes > page_bytes ||
         offsets.size() > std::numeric_limits<std::uint32_t>::max()) {
         throw std::invalid_argument("Engram direct: invalid row request");
@@ -378,6 +580,12 @@ std::uint64_t EngramDirectReader::submit(std::span<const std::uint64_t> offsets,
     auto batch         = std::make_shared<Batch>();
     batch->row_bytes   = row_bytes;
     batch->speculative = speculative;
+    batch->layer       = layer;
+    {
+        auto& sink      = trace();
+        batch->position = sink.position.load(std::memory_order_relaxed);
+        batch->kind = speculative ? 's' : sink.prefill.load(std::memory_order_relaxed) ? 'p' : 'd';
+    }
     batch->offsets.assign(offsets.begin(), offsets.end());
     for (const auto offset : offsets) {
         if (offset > impl_->file_bytes || row_bytes > impl_->file_bytes - offset) {
@@ -484,6 +692,7 @@ void EngramDirectReader::promote(std::uint64_t ticket) {
         if (found == impl_->tickets.end() || !found->second->speculative) { return; }
         auto batch         = found->second;
         batch->speculative = false;
+        batch->promoted    = true;
         auto& spec         = impl_->spec_queue;
         const auto queued  = std::find(spec.begin(), spec.end(), batch);
         if (queued != spec.end()) {
@@ -501,6 +710,24 @@ void EngramDirectReader::set_speculative_depth(std::uint32_t depth) {
     }
     impl_->wake();
 }
+
+void EngramDirectReader::set_hedge_us(std::uint32_t micros) {
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->hedge_us = micros;
+    }
+    impl_->wake();
+}
+
+void EngramDirectReader::trace_open(const std::filesystem::path& path) { trace().open(path); }
+
+void EngramDirectReader::trace_mark(std::uint64_t position, bool prefill) noexcept {
+    auto& sink = trace();
+    sink.position.store(position, std::memory_order_relaxed);
+    sink.prefill.store(prefill, std::memory_order_relaxed);
+}
+
+void EngramDirectReader::trace_close() noexcept { trace().close(); }
 
 std::uint32_t EngramDirectReader::speculative_depth() const {
     std::lock_guard lock(impl_->mutex);

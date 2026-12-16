@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <iomanip>
@@ -456,9 +457,41 @@ void direct_mode() {
         require(direct.max_speculative_in_flight <= 2 && direct.speculative_batches == 3,
                 "speculative depth cap exceeded");
     }
+    // Hedged reads (a duplicate for every read in flight > 1 us) and the read trace.
+    {
+        const auto trace_path = fixture.path.string() + ".engram-trace.csv";
+        EngramDirectReader::trace_open(trace_path);
+        EngramDirectReader::trace_mark(77, false);
+        EngramRows service(storage, fixture.config.engram);
+        service.set_hedge_us(1);
+        service.set_direct(true, 16);
+        EngramRows::Workspace ws(64, 0, g_row);
+        for (int round = 0; round < 8; ++round) {
+            check(service, storage, 0, {std::uint64_t(round), 28, 316, 100 + std::uint64_t(round)}, ws);
+            check(service, storage, 1, {std::uint64_t(round), 52}, ws);
+        }
+        const auto direct = service.direct_counters();
+        require(direct.hedge_wins <= direct.hedged_reads, "hedge counters inconsistent");
+        EngramDirectReader::trace_close();
+        std::ifstream input(trace_path);
+        std::string line;
+        std::getline(input, line);
+        require(line.rfind("position,layer,kind,shard,offset", 0) == 0, "trace header missing");
+        std::size_t lines = 0;
+        bool tagged = false;
+        while (std::getline(input, line)) {
+            ++lines;
+            tagged |= line.rfind("77,0,demand,", 0) == 0;
+        }
+        require(lines >= direct.reads && tagged, "trace lines missing or untagged");
+        std::cout << "hedged reads=" << direct.hedged_reads << " wins=" << direct.hedge_wins
+                  << " trace lines=" << lines << "\n";
+        input.close();
+        std::filesystem::remove(trace_path);
+    }
     std::cout << "Engram direct rows: exact bytes at QD 1/3/64, asynchronous and oversized "
                  "gathers, discard, EOF tail, mode switch, compact rows, prefetch/harvest, state file, "
-                 "speculative priority: PASS\n";
+                 "speculative priority, hedged reads, trace: PASS\n";
 }
 
 void actual(const std::filesystem::path& artifact) {

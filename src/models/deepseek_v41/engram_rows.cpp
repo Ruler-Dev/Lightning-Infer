@@ -193,6 +193,7 @@ void EngramRows::set_direct(bool enabled, std::uint32_t queue_depth) {
                 source.direct =
                     std::make_unique<EngramDirectReader>(source.path, source.bytes, queue_depth);
                 source.direct->set_speculative_depth(speculative_depth_);
+                source.direct->set_hedge_us(hedge_us_);
             }
         }
     }
@@ -222,6 +223,8 @@ EngramDirectReader::Counters EngramRows::direct_counters() const {
         total.cancelled_reads += part.cancelled_reads;
         total.max_speculative_in_flight =
             std::max(total.max_speculative_in_flight, part.max_speculative_in_flight);
+        total.hedged_reads += part.hedged_reads;
+        total.hedge_wins += part.hedge_wins;
     }
     return total;
 }
@@ -355,7 +358,9 @@ EngramRows::Gather EngramRows::begin(std::uint32_t layer, std::span<const std::u
     gather.blocks = static_cast<std::uint64_t>(std::unique(offsets.begin(), offsets.end()) -
                                                offsets.begin());
     workspace.counters_.rows += rows.size();
-    if (!extents.empty()) { gather.ticket = source.direct->submit(extents, row_bytes); }
+    if (!extents.empty()) {
+        gather.ticket = source.direct->submit(extents, row_bytes, false, layer);
+    }
     gather.active = true;
     return gather;
 }
@@ -414,7 +419,7 @@ void EngramRows::finish_deferred(Gather& gather, Workspace& workspace) const {
     if (!missing.empty()) {
         auto& direct = *sources_[gather.source].direct;
         std::vector<std::byte> bytes(missing.size() * row_bytes);
-        const auto seconds = direct.wait(direct.submit(extents, row_bytes), bytes);
+        const auto seconds = direct.wait(direct.submit(extents, row_bytes, false, gather.layer), bytes);
         workspace.counters_.direct_wait_seconds += seconds;
         workspace.counters_.direct_rows += missing.size();
         for (std::size_t miss = 0; miss < missing.size(); ++miss) {
@@ -433,6 +438,13 @@ void EngramRows::finish_deferred(Gather& gather, Workspace& workspace) const {
 void EngramRows::promote(const Gather& gather) const {
     if (gather.active && !gather.misses.empty() && sources_[gather.source].direct) {
         sources_[gather.source].direct->promote(gather.ticket);
+    }
+}
+
+void EngramRows::set_hedge_us(std::uint32_t micros) {
+    hedge_us_ = micros;
+    for (auto& source : sources_) {
+        if (source.direct) { source.direct->set_hedge_us(micros); }
     }
 }
 
@@ -485,7 +497,7 @@ EngramRows::Gather EngramRows::prefetch(std::uint32_t layer, std::span<const std
     gather.own.resize(gather.miss_rows.size() * row_bytes_);
     gather.output = gather.own;
     if (!extents.empty()) {
-        gather.ticket = source.direct->submit(extents, row_bytes_, speculative);
+        gather.ticket = source.direct->submit(extents, row_bytes_, speculative, layer);
     }
     workspace.counters_.prefetch_rows += extents.size();
     gather.active = true;
