@@ -160,7 +160,7 @@ inline void emit_deepseek_v41_profile_records(
                              "spec_late=%llu spec_rows=%llu spec_inserted=%llu spec_wait_ms=%.3f "
                              "loaded_rows=%llu final_steps=%llu final_hits=%llu spec_dropped=%llu "
                              "spec_used=%llu spec_cancelled=%llu spec_max_qd=%llu hedged=%llu "
-                             "hedge_wins=%llu\n",
+                             "hedge_wins=%llu early=%llu\n",
                              index, static_cast<unsigned long long>(state.engram_direct_rows),
                              static_cast<unsigned long long>(state.engram_direct_pages),
                              static_cast<unsigned long long>(state.engram_direct_reads),
@@ -188,7 +188,8 @@ inline void emit_deepseek_v41_profile_records(
                              static_cast<unsigned long long>(state.engram_spec_cancelled),
                              static_cast<unsigned long long>(state.engram_spec_max_depth),
                              static_cast<unsigned long long>(state.engram_hedged_reads),
-                             static_cast<unsigned long long>(state.engram_hedge_wins));
+                             static_cast<unsigned long long>(state.engram_hedge_wins),
+                             static_cast<unsigned long long>(state.engram_early_projections));
             }
             std::fprintf(
                 stderr,

@@ -462,6 +462,13 @@ struct SegmentExecution {
     cudaEvent_t route_event = nullptr, cpu_out_event = nullptr, finite_event = nullptr;
     bool cpu_out_pending = false, finite_armed = false, finite_readback = false;
     DeviceBuffer finite_word;
+    // VRAM ledger (deepseek_vram_ledger, profile): free device bytes at construction start,
+    // before and after the expert pool, the frame headroom used, and once at the first decode step.
+    struct VramLedger {
+        std::uint64_t start = 0, before_pool = 0, after_pool = 0, frame_headroom = 1ULL << 30;
+        bool decode_logged = false;
+    };
+    mutable VramLedger vram;
     // ---- end WP3 state -------------------------------------------------------------------------
     // ---- source-miss staging and route lookahead (ExpertCacheOptions::miss_prefetch) -----------
     // The predicted routes of lookahead_layer land in lookahead_host (pinned) behind
@@ -494,8 +501,12 @@ struct SegmentExecution {
         bool laid_out = false, active = false, upload_pending = false;
         std::vector<EngramRows::Gather> gathers; // per slot of `layout`
         std::vector<std::uint8_t> uploaded;      // per slot, this token
+        // ENGRAM_PROJECT_EARLY: per slot, the rows were projected early into early_keys (this
+        // token); engram() of the layer then only gates.
+        std::vector<std::uint8_t> projected;
         std::unique_ptr<PinnedHostBuffer> host;
-        DeviceBuffer device;
+        DeviceBuffer device, early_vectors, early_keys;
+        std::uint64_t early = 0; // early projections (counter)
     } engram_direct;
     cudaEvent_t engram_direct_event = nullptr;
     std::chrono::steady_clock::time_point engram_direct_started{}; // engram_direct_start
@@ -520,6 +531,7 @@ struct SegmentExecution {
     cudaEvent_t engram_spec_event = nullptr;
     bool engram_spec_enqueued     = false;
     std::function<void(std::uint32_t)> engram_spec_hook; // called at each layer start (head)
+    std::function<void(std::uint32_t)> engram_spec_gate_hook; // at a layer's lane gate (head)
     // Prefill (direct): every column's rows of each Engram layer of the segment, read in one
     // batch per layer when the prompt pass starts; engram() takes a column's rows from here when
     // the column's hashes match.
@@ -663,6 +675,7 @@ struct SegmentExecution {
           engram_host(c.engram.columns() * engram_rows.row_bytes()), read_ring(65 * 4096) {
         options.profile = options.profile || options.profile_attention_ops;
         device.bind_to_current_thread();
+        vram.start          = device.free_bytes();
         auto* words         = static_cast<std::int32_t*>(metadata.p);
         token               = Tensor(words, DType::I32, {1});
         position            = Tensor(words + 1, DType::I32, {1});
@@ -729,11 +742,28 @@ struct SegmentExecution {
                 largest = std::max<std::size_t>(largest, model.storage().expert(layer, 0).bytes());
             }
         }
+        vram.before_pool = device.free_bytes();
         if (source_service) {
             if (options.experts.device_auto) {
                 std::size_t free = 0, total = 0;
                 CUDA_CHECK(cudaMemGetInfo(&free, &total));
-                constexpr std::uint64_t frame_headroom = 1ULL << 30;
+                // INFERNIX_DEEPSEEK_EXPERT_FRAME_HEADROOM_MIB (default 1024): VRAM left free
+                // beside prefill_headroom_bytes when the automatic expert pool is sized. Decode
+                // allocates little after construction; prefill sizes its chunks to the free
+                // VRAM (deepseek_prefill_plan), so a smaller headroom means a larger pool and
+                // smaller prefill chunks. Capacity only.
+                std::uint64_t frame_headroom = 1ULL << 30;
+                if (const char* text = std::getenv("INFERNIX_DEEPSEEK_EXPERT_FRAME_HEADROOM_MIB");
+                    text && *text) {
+                    char* end        = nullptr;
+                    const auto value = std::strtoull(text, &end, 10);
+                    if (*end || value > 8192) {
+                        throw std::invalid_argument(
+                            "DeepSeek EXPERT_FRAME_HEADROOM_MIB must be 0..8192");
+                    }
+                    frame_headroom = value << 20;
+                }
+                vram.frame_headroom = frame_headroom;
                 const auto reserve                     = options.prefill_headroom_bytes;
                 if (reserve > std::numeric_limits<std::uint64_t>::max() - frame_headroom ||
                     free <= reserve + frame_headroom) {
@@ -788,6 +818,7 @@ struct SegmentExecution {
             expert_device = DeviceBuffer(largest + 512);
             expert_host.resize(largest);
         }
+        vram.after_pool = device.free_bytes();
         if (options.cpu_miss.mode != CpuMissMode::disabled) {
             if (!cpu::canonical_projection_avx2_available()) {
                 throw std::runtime_error("DeepSeek CPU miss: canonical AVX2 is unavailable");
@@ -1637,6 +1668,7 @@ struct SegmentExecution {
             }
         }
         if (stage.layout.layers.empty()) { return; }
+        if (options.toggles.engram_project_early && !stage.early_keys.p) { engram_early_buffers(); }
         if (stage.upload_pending) {
             // The pinned block is rewritten only after the previous token's uploads completed.
             const auto started = SyncClock::now();
@@ -1659,6 +1691,7 @@ struct SegmentExecution {
                 engram_workspace, pending);
         }
         stage.uploaded.assign(stage.layout.layers.size(), 0);
+        stage.projected.assign(stage.layout.layers.size(), 0);
         stage.active = true;
         sync_profile.engram_read_seconds +=
             std::chrono::duration<double>(SyncClock::now() - reading).count();
@@ -1936,46 +1969,20 @@ struct SegmentExecution {
         if (index < 0) { return; }
         if (engram_direct.active && engram_column == 0 && engram_direct.layout.slot(layer) >= 0) {
             // Direct decode: this layer's rows were requested at step start; wait for them now.
-            auto& stage       = engram_direct;
-            const auto slot   = std::size_t(stage.layout.slot(layer));
-            const auto offset = stage.layout.offset(layer);
-            if (!stage.uploaded[slot]) {
-                const auto waiting = SyncClock::now();
-                if (slot == 0) {
-                    sync_profile.engram_slack_seconds +=
-                        std::chrono::duration<double>(waiting - engram_direct_started).count();
-                }
-                for (auto& matched : engram_spec.matched) {
-                    if (matched.layer != layer || !matched.active) { continue; }
-                    const auto harvesting = SyncClock::now();
-                    engram_rows.harvest(matched, engram_workspace); // the token's prefetch
-                    engram_spec.wait_seconds +=
-                        std::chrono::duration<double>(SyncClock::now() - harvesting).count();
-                }
-                engram_rows.finish(stage.gathers[slot], engram_workspace);
-                const auto waited =
-                    std::chrono::duration<double>(SyncClock::now() - waiting).count();
-                sync_profile.engram_wait_seconds += waited;
-                (slot == 0 ? sync_profile.engram_wait_first_seconds
-                           : sync_profile.engram_wait_rest_seconds) += waited;
-                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(stage.device.p) + offset,
-                                           static_cast<std::byte*>(stage.host->data()) + offset,
-                                           stage.layout.slot_bytes, cudaMemcpyHostToDevice,
-                                           stream()));
-                CUDA_CHECK(cudaEventRecord(engram_direct_event, stream()));
-                stage.upload_pending = true;
-                stage.uploaded[slot] = 1;
-            }
-            const StoredMatrix staged{0, 0, stage.layout.slot_bytes, engram_rows.format(),
-                                      {c.engram.columns(), c.engram.head_dim}};
-            const auto packed =
-                record_weight(staged, static_cast<std::byte*>(stage.device.p) + offset);
-            auto row_vectors = alloc(DType::BF16, c.engram.columns() * c.engram.head_dim);
-            auto keys_values = alloc(DType::FP32, (c.hc_mult + 1) * c.hidden_size);
+            auto& stage     = engram_direct;
+            const auto slot = std::size_t(stage.layout.slot(layer));
+            if (!stage.uploaded[slot]) { engram_direct_upload(layer, slot); }
             const EngramBlock block(model.weight(prefix + "projection"), vector(prefix + "gate"),
                                     c.hc_mult, c.rms_norm_eps);
-            block.execute(packed, row_ids, residual, row_vectors, keys_values, stream(),
-                          engram_gemv_mode());
+            if (stage.projected[slot]) {
+                // ENGRAM_PROJECT_EARLY: projected at the previous layer; the gate is all left.
+                block.gate(engram_early_keys(slot), residual, stream());
+                return;
+            }
+            auto row_vectors = alloc(DType::BF16, c.engram.columns() * c.engram.head_dim);
+            auto keys_values = alloc(DType::FP32, (c.hc_mult + 1) * c.hidden_size);
+            block.execute(engram_direct_packed(layer), row_ids, residual, row_vectors,
+                          keys_values, stream(), engram_gemv_mode());
             return;
         }
         if (engram_staged && engram_stage_layout.slot(layer) >= 0) {
@@ -2011,6 +2018,96 @@ struct SegmentExecution {
                                 c.hc_mult, c.rms_norm_eps);
         block.execute(packed, row_ids, residual, row_vectors, keys_values, stream(),
                       engram_gemv_mode());
+    }
+
+    // Direct decode: waits for the rows of `layer` (staging slot `slot`) and uploads them.
+    void engram_direct_upload(std::uint32_t layer, std::size_t slot) {
+        auto& stage        = engram_direct;
+        const auto offset  = stage.layout.offset(layer);
+        const auto waiting = SyncClock::now();
+        if (slot == 0) {
+            sync_profile.engram_slack_seconds +=
+                std::chrono::duration<double>(waiting - engram_direct_started).count();
+        }
+        for (auto& matched : engram_spec.matched) {
+            if (matched.layer != layer || !matched.active) { continue; }
+            const auto harvesting = SyncClock::now();
+            engram_rows.harvest(matched, engram_workspace); // the token's prefetch
+            engram_spec.wait_seconds +=
+                std::chrono::duration<double>(SyncClock::now() - harvesting).count();
+        }
+        engram_rows.finish(stage.gathers[slot], engram_workspace);
+        const auto waited = std::chrono::duration<double>(SyncClock::now() - waiting).count();
+        sync_profile.engram_wait_seconds += waited;
+        (slot == 0 ? sync_profile.engram_wait_first_seconds
+                   : sync_profile.engram_wait_rest_seconds) += waited;
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(stage.device.p) + offset,
+                                   static_cast<std::byte*>(stage.host->data()) + offset,
+                                   stage.layout.slot_bytes, cudaMemcpyHostToDevice, stream()));
+        CUDA_CHECK(cudaEventRecord(engram_direct_event, stream()));
+        stage.upload_pending = true;
+        stage.uploaded[slot] = 1;
+    }
+
+    Weight engram_direct_packed(std::uint32_t layer) {
+        const StoredMatrix staged{0, 0, engram_direct.layout.slot_bytes, engram_rows.format(),
+                                  {c.engram.columns(), c.engram.head_dim}};
+        return record_weight(staged, static_cast<std::byte*>(engram_direct.device.p) +
+                                         engram_direct.layout.offset(layer));
+    }
+
+    void engram_early_buffers() {
+        auto& stage        = engram_direct;
+        const auto slots   = stage.layout.layers.size();
+        const auto vectors = std::size_t(c.engram.columns()) * c.engram.head_dim;
+        const auto width   = std::size_t(c.hc_mult + 1) * c.hidden_size;
+        stage.early_vectors = DeviceBuffer(slots * vectors * 2);
+        stage.early_keys    = DeviceBuffer(slots * width * 4);
+    }
+
+    Tensor engram_early_keys(std::size_t slot) {
+        const auto width = int((c.hc_mult + 1) * c.hidden_size);
+        return Tensor(static_cast<std::byte*>(engram_direct.early_keys.p) +
+                          slot * std::size_t(width) * 4,
+                      DType::FP32, {width, 1});
+    }
+
+    // ENGRAM_PROJECT_EARLY (ProgramToggles::engram_project_early): called where the device
+    // would otherwise idle before `layer` (the previous layer's CPU-lane gate). When the direct
+    // rows of `layer` are complete (no host wait), they are uploaded and gathered + projected
+    // now (EngramBlock::project, which does not read the residual) into a step-scoped slot;
+    // engram(layer) then only runs the gate. The same kernels on the same inputs: bitwise.
+    void engram_project_early(std::uint32_t layer) {
+        auto& stage = engram_direct;
+        if (!options.toggles.engram_project_early || !lean_step || !stage.active ||
+            engram_column != 0 || layer >= ownership.end) {
+            return;
+        }
+        const auto index = stage.layout.slot(layer);
+        if (index < 0) { return; }
+        const auto slot = std::size_t(index);
+        if (stage.uploaded[slot] || stage.projected[slot] ||
+            !engram_rows.ready(stage.gathers[slot])) {
+            return;
+        }
+        for (const auto& matched : engram_spec.matched) {
+            if (matched.layer == layer && matched.active && !engram_rows.ready(matched)) {
+                return;
+            }
+        }
+        if (!stage.early_keys.p) { return; } // allocated at step start (engram_direct_start)
+        const auto vectors = std::size_t(c.engram.columns()) * c.engram.head_dim;
+        engram_direct_upload(layer, slot);
+        const auto prefix = "text/layers/" + std::to_string(layer) + "/engram/";
+        const EngramBlock block(model.weight(prefix + "projection"), vector(prefix + "gate"),
+                                c.hc_mult, c.rms_norm_eps);
+        Tensor row_vectors(static_cast<std::byte*>(stage.early_vectors.p) + slot * vectors * 2,
+                           DType::BF16, {int(vectors), 1});
+        auto keys_values = engram_early_keys(slot);
+        block.project(engram_direct_packed(layer), row_ids, 1, row_vectors, keys_values,
+                      stream(), engram_gemv_mode());
+        stage.projected[slot] = 1;
+        ++stage.early;
     }
 
     // Fast layer: the Engram projection runs on GEMV v2 (bitwise projection_fp32 at T=1).
@@ -3431,6 +3528,10 @@ struct SegmentExecution {
             publish_lane_prefetch();
         }
         if (gate_pending) {
+            // Engram work that does not need this layer's output runs in the device's gate wait
+            // (toggles): the next layer's projection, the early-exit head of speculation.
+            engram_project_early(layer + 1);
+            if (engram_spec_gate_hook) { engram_spec_gate_hook(layer); }
             // Sync-lean: the device waits here (not the host) until the lane published.
             gpu_scope(sync_profile.gpu_gate_seconds, [&] {
                 enqueue_lane_gate(gate_device, deferred_lane.sequence, lane_gate_timeout_ns,
@@ -5684,6 +5785,36 @@ struct Program::Impl {
             }
         }
         engram_setup();
+        if (options.profile) {
+            // deepseek_vram_ledger phase=init (MiB): per segment device, the free VRAM before
+            // and after the dense weights (Model), the segment's own buffers (KV/latents, window
+            // rings, carry, workspace, Engram), the expert pool, and what is left free after
+            // construction (frame headroom + prefill headroom + slack). total - free_before_model
+            // is the CUDA context, the driver reserve and other processes (desktop).
+            const auto mib = [](double bytes) { return bytes / 1048576.0; };
+            for (std::size_t index = 0; index < segments.size(); ++index) {
+                auto& segment     = *segments[index];
+                const auto& load  = model.vram_load(index);
+                const auto now    = segment.device.free_bytes();
+                const auto& vram  = segment.vram;
+                const auto pool   = segment.residency ? segment.residency->stats().device_capacity : 0;
+                std::fprintf(stderr,
+                             "deepseek_vram_ledger phase=init segment=%zu device=%d total_mib=%.1f "
+                             "free_before_model_mib=%.1f dense_mib=%.1f other_mib=%.1f "
+                             "segment_buffers_mib=%.1f pool_alloc_mib=%.1f pool_capacity_mib=%.1f "
+                             "free_after_init_mib=%.1f frame_headroom_mib=%.1f "
+                             "prefill_headroom_mib=%.1f capacity_tokens=%u\n",
+                             index, segment.device.device, mib(double(load.total)),
+                             mib(double(load.free_before)),
+                             mib(double(load.free_before) - double(load.free_after)),
+                             mib(double(load.free_after) - double(vram.start)),
+                             mib(double(vram.start) - double(vram.before_pool)),
+                             mib(double(vram.before_pool) - double(vram.after_pool)),
+                             mib(double(pool)), mib(double(now)), mib(double(vram.frame_headroom)),
+                             mib(double(segment.options.prefill_headroom_bytes)), context);
+            }
+            std::fflush(stderr);
+        }
         for (std::size_t index = 0; index < segments.size(); ++index) {
             if (!segments[index]->residency) { continue; }
             segments[index]->residency->set_host_reader([this, index](std::uint32_t layer,
@@ -5880,7 +6011,8 @@ struct Program::Impl {
             }
         }
         auto& head = *segments.back();
-        head.engram_spec_hook = [this](std::uint32_t layer) { engram_spec_layer(layer); };
+        head.engram_spec_hook = [this](std::uint32_t layer) { engram_spec_layer(layer, false); };
+        head.engram_spec_gate_hook = [this](std::uint32_t layer) { engram_spec_layer(layer, true); };
     }
 
     void engram_save_state() noexcept {
@@ -5899,18 +6031,27 @@ struct Program::Impl {
 
     // Head-segment layer start: enqueue the early-exit head at engram_spec_layer, then issue the
     // candidates' reads as soon as its logits reached the host.
-    void engram_spec_layer(std::uint32_t layer) {
+    // engram_spec_gate: the head is enqueued at the first lane gate of a layer >= spec_layer
+    // (the device idles there; the residual is then mid-layer, which only changes the guesses),
+    // or at the start of layer spec_layer + 4 when no gate came.
+    void engram_spec_layer(std::uint32_t layer, bool at_gate) {
         auto& head      = *segments.back();
         auto* owner     = engram_owner();
         const auto& tog = options.toggles;
         if (!owner || !tog.engram_spec_layer || !head.lean_step || !owner->engram_rows.direct()) {
             return;
         }
-        if (layer == tog.engram_spec_layer && layer > head.ownership.begin &&
+        if (layer >= tog.engram_spec_layer && layer > head.ownership.begin &&
             !head.engram_spec_enqueued) {
-            head.engram_spec_enqueue();
-            return;
+            const bool now = tog.engram_spec_gate
+                                 ? (at_gate || layer >= tog.engram_spec_layer + 4)
+                                 : (!at_gate && layer == tog.engram_spec_layer);
+            if (now) {
+                head.engram_spec_enqueue();
+                return;
+            }
         }
+        if (at_gate) { return; }
         if (head.engram_spec_ready()) {
             owner->engram_spec_issue(head.engram_spec_candidates(tog.engram_spec_topk));
         }
@@ -7289,6 +7430,16 @@ struct Program::Impl {
                              profile.gpu_combine_seconds * 1e3);
             }
             const auto& segment = *segments[index];
+            if (!segment.vram.decode_logged) {
+                // deepseek_vram_ledger phase=decode: free VRAM at the first profiled decode step
+                // (after the first prefill released its chunk buffers).
+                segment.vram.decode_logged = true;
+                std::fprintf(stderr,
+                             "deepseek_vram_ledger phase=decode position=%u segment=%zu device=%d "
+                             "free_mib=%.1f\n",
+                             position, index, segment.device.device,
+                             double(segment.device.free_bytes()) / 1048576.0);
+            }
             if (profile.split_routes || segment.options.cpu_miss.host_split_upload) {
                 std::fprintf(stderr, "deepseek_split_upload position=%u segment=%zu routes=%llu\n",
                              position, index,
@@ -8499,6 +8650,7 @@ std::vector<ProgramStats> Program::segment_stats() const {
         counters.engram_spec_max_depth    = direct.max_speculative_in_flight;
         counters.engram_hedged_reads      = direct.hedged_reads;
         counters.engram_hedge_wins        = direct.hedge_wins;
+        counters.engram_early_projections = segment->engram_direct.early;
         counters.engram_loaded_rows       = engram.loaded_rows;
         if (segment->residency) {
             counters.experts = segment->residency->stats();
@@ -8611,6 +8763,7 @@ ProgramStats Program::stats() const {
             std::max(result.engram_spec_max_depth, counters.engram_spec_max_depth);
         result.engram_hedged_reads += counters.engram_hedged_reads;
         result.engram_hedge_wins += counters.engram_hedge_wins;
+        result.engram_early_projections += counters.engram_early_projections;
         result.attention_seconds += counters.attention_seconds;
         for (const auto& operation : counters.attention_ops) {
             auto found = std::find_if(result.attention_ops.begin(), result.attention_ops.end(),

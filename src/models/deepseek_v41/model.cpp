@@ -2,8 +2,12 @@
 
 #include "core/device_guard.h"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <stdexcept>
 
 namespace infernix::models::deepseek_v41 {
@@ -53,9 +57,18 @@ Model::Model(const std::filesystem::path& path, std::span<DeviceContext* const> 
             widened.push_back({name, std::move(shape), segment});
             return;
         }
-        parameters.push_back(binder.parameter(name, std::move(shape), artifact::Residency::Device,
-                                              floating ? std::optional(QType::FP32) : std::nullopt,
-                                              segment));
+        // INFERNIX_DEEPSEEK_TOKEN_EMBEDDING_HOST=1 (default 0): the token embedding table
+        // (434 MiB Q5_K) stays in pinned host memory that the device reads in place (the same
+        // gather kernel over the same bytes: bitwise the same rows; one 3.5 KB row per decode
+        // token crosses the link). Its VRAM goes to the expert pool.
+        const bool host_table = name == "text/token_embedding" && [] {
+            const char* text = std::getenv("INFERNIX_DEEPSEEK_TOKEN_EMBEDDING_HOST");
+            return text && std::string_view(text) == "1";
+        }();
+        parameters.push_back(binder.parameter(
+            name, std::move(shape),
+            host_table ? artifact::Residency::HostPinned : artifact::Residency::Device,
+            floating ? std::optional(QType::FP32) : std::nullopt, segment));
         if (!input.empty() &&
             binder.use(name, input).activation_policy != artifact::ActivationPolicy::A16Only) {
             throw artifact::ArtifactError(name + ": DeepSeek requires original A16 operands");
@@ -146,11 +159,25 @@ Model::Model(const std::filesystem::path& path, std::span<DeviceContext* const> 
         }
         widened_values.push_back(std::move(values));
     }
+    const auto sample_free = [&](bool before) {
+        vram_load_.resize(devices.size());
+        for (std::size_t index = 0; index < devices.size(); ++index) {
+            const DeviceGuard guard(devices[index]->device);
+            std::size_t free = 0, total = 0;
+            if (cudaMemGetInfo(&free, &total) != cudaSuccess) { continue; }
+            vram_load_[index].total = total;
+            (before ? vram_load_[index].free_before : vram_load_[index].free_after) = free;
+        }
+    };
+    sample_free(true);
     backing_   = artifact::materialize(reader, std::move(binder).finish(), devices);
     for (const auto& parameter : parameters) {
         WeightView view{parameter.shape, {}};
         for (const auto& part : parameter.binding.parts) {
-            view.parts.push_back({&backing_.device_parent(part.object), part.begin, part.end});
+            const auto& parent = parameter.residency == artifact::Residency::HostPinned
+                                     ? backing_.pinned_parent(part.object)
+                                     : backing_.device_parent(part.object);
+            view.parts.push_back({&parent, part.begin, part.end});
         }
         const auto region = contiguous_weight_region(view);
         if (region.parent->geometry.format == QType::FP32) {
@@ -181,6 +208,7 @@ Model::Model(const std::filesystem::path& path, std::span<DeviceContext* const> 
                          weight_tensor(view, {static_cast<std::int32_t>(words.elements)}));
         if (item.shape.size() == 2) { weights_.emplace(item.name, native_weight(view)); }
     }
+    sample_free(false);
 }
 
 } // namespace infernix::models::deepseek_v41

@@ -461,6 +461,8 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
             }
             toggles.engram_hedge_us = static_cast<std::uint32_t>(hedge);
         }
+        toggles.engram_project_early = flag("INFERNIX_DEEPSEEK_ENGRAM_PROJECT_EARLY", false);
+        toggles.engram_spec_gate     = flag("INFERNIX_DEEPSEEK_ENGRAM_SPEC_GATE", false);
         // Expert-major prefill MoE (ProgramToggles::prefill_expert_major) and its tunables.
         toggles.prefill_expert_major = flag("INFERNIX_DEEPSEEK_PREFILL_EXPERT_MAJOR", false);
         {
@@ -657,14 +659,14 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "PREFILL_EM_GPU_ROW_US", "PREFILL_EM_LINK_GBPS"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 41> schedule{
+    static constexpr std::array<std::string_view, 43> schedule{
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
         "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
         "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64", "LEAN_DECODE",
         "DSPARK_VERIFY_OVERLAP", "SYNC_LEAN", "DSPARK_VERIFY_LEAN",
         "DSPARK_VERIFY_LEAN_COLUMN_ATTENTION", "LANE_PREFETCH", "FAST_LAYER",
         "FAST_LAYER_MASK", "ENGRAM_DIRECT", "ENGRAM_SPEC_LAYER", "ENGRAM_SPEC_TOPK",
-        "ENGRAM_SPEC_ALL", "ENGRAM_SPEC_QD", "ENGRAM_SPEC_FINAL", "ENGRAM_HEDGE_US", "FAST_LAYER_CHECK", "PREFILL_EXPERT_MAJOR",
+        "ENGRAM_SPEC_ALL", "ENGRAM_SPEC_QD", "ENGRAM_SPEC_FINAL", "ENGRAM_HEDGE_US", "ENGRAM_PROJECT_EARLY", "ENGRAM_SPEC_GATE", "FAST_LAYER_CHECK", "PREFILL_EXPERT_MAJOR",
         "PREFILL_EM_CPU", "PREFILL_EM_CPU_ROW_US", "PREFILL_EM_REMOTE", "PREFILL_EM_REMOTE_ROWS",
         "PREFILL_EM_STAGING_MIB",
         "PREFILL_EM_TILE", "PREFILL_EM_DOWN_ROWS", "PREFILL_EM_KERNEL", "PREFILL_EM_SHARED",

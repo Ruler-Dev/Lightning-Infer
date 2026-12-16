@@ -162,6 +162,22 @@ void qualify(const std::vector<std::byte>& projection_bytes, const WeightGeometr
         require(std::memcmp(column.data(), actual.data() + token * column.size(),
                             column.size() * 4) == 0,
                 "Engram batch/column residual mismatch");
+        // Split path (project early, gate later; ENGRAM_PROJECT_EARLY): bitwise execute()'s,
+        // also with the GEMV v2 projection at T=1.
+        for (const int mode : {0, 1}) {
+            device_residual.copy_from_host(initial.data(), initial.size() * 4);
+            block.execute(rows, column_ids, column_h, column_e, column_kv, nullptr, mode);
+            cuda_synchronize();
+            std::vector<float> whole(column.size()), split(column.size());
+            device_residual.copy_to_host(whole.data(), whole.size() * 4, token * whole.size() * 4);
+            device_residual.copy_from_host(initial.data(), initial.size() * 4);
+            block.project(rows, column_ids, 1, column_e, column_kv, nullptr, mode);
+            block.gate(column_kv, column_h, nullptr);
+            cuda_synchronize();
+            device_residual.copy_to_host(split.data(), split.size() * 4, token * split.size() * 4);
+            require(std::memcmp(whole.data(), split.data(), whole.size() * 4) == 0,
+                    "Engram project+gate differs from execute");
+        }
     }
     if (graph) {
         cudaStream_t stream = nullptr;

@@ -44,6 +44,14 @@ public:
 
     const std::string& tokenizer() const noexcept { return tokenizer_; }
 
+    // Free device bytes (cudaMemGetInfo) of segment `index`'s device just before the dense
+    // weights were materialized and just after (FP32 widenings included): the VRAM ledger's
+    // dense-weight and pre-load terms.
+    struct VramLoad {
+        std::uint64_t total = 0, free_before = 0, free_after = 0;
+    };
+    const VramLoad& vram_load(std::size_t index) const { return vram_load_.at(index); }
+
 private:
     TextConfig config_;
     std::vector<DeviceSegment> segments_;
@@ -56,6 +64,7 @@ private:
     std::unique_ptr<GgufStorage> storage_;
     std::unique_ptr<EngramHasher> hasher_;
     std::string tokenizer_;
+    std::vector<VramLoad> vram_load_;
 };
 
 } // namespace infernix::models::deepseek_v41

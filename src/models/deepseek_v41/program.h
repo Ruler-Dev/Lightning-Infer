@@ -236,6 +236,15 @@ struct ProgramToggles {
     // A demand Engram read still in flight after this many microseconds gets one duplicate read;
     // the first to complete delivers the rows (0: off) (INFERNIX_DEEPSEEK_ENGRAM_HEDGE_US).
     std::uint32_t engram_hedge_us = 0;
+    // Direct decode: the next Engram layer's row gather + projection run in the device's
+    // CPU-lane gate wait of the previous layer when its rows are complete by then; the Engram
+    // layer only gates (bitwise; INFERNIX_DEEPSEEK_ENGRAM_PROJECT_EARLY).
+    bool engram_project_early = false;
+    // Speculation's early-exit head (final norm + output head, ~1.4 ms on the device) is
+    // enqueued at the first CPU-lane gate of a layer >= engram_spec_layer, where the device
+    // waits anyway, instead of at the start of engram_spec_layer. Changes only the guesses
+    // (INFERNIX_DEEPSEEK_ENGRAM_SPEC_GATE).
+    bool engram_spec_gate = false;
     // Expert-major prefill MoE (Program::prefill without verification logits;
     // INFERNIX_DEEPSEEK_PREFILL_EXPERT_MAJOR, default 0). Per layer of a chunk: every routed
     // expert of the union is computed once over all its columns; a VRAM expert on the GPU that
@@ -327,6 +336,8 @@ struct ProgramStats {
     std::uint64_t engram_spec_max_depth = 0;
     // Hedged duplicate reads issued / duplicates that completed first.
     std::uint64_t engram_hedged_reads = 0, engram_hedge_wins = 0;
+    // Engram layers projected early (engram_project_early).
+    std::uint64_t engram_early_projections = 0;
     double attention_seconds = 0, shared_expert_seconds = 0, routed_compute_seconds = 0;
     double trace_seconds = 0, handoff_seconds = 0;
     std::uint64_t handoff_bytes = 0;

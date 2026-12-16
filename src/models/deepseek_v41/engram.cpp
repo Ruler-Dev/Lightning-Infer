@@ -37,6 +37,21 @@ EngramBlock::EngramBlock(Weight projection, Tensor gate, std::int32_t streams, f
 void EngramBlock::execute(const Weight& packed_rows, const Tensor& row_ids, Tensor& residual,
                           Tensor& row_vectors, Tensor& keys_values, cudaStream_t stream, int gemv_v2_mode) const {
     const int tokens = residual.ne[1];
+    matrix(residual, DType::FP32, streams_ * hidden_, tokens);
+    project(packed_rows, row_ids, tokens, row_vectors, keys_values, stream, gemv_v2_mode);
+    gate(keys_values, residual, stream);
+}
+
+void EngramBlock::gate(const Tensor& keys_values, Tensor& residual, cudaStream_t stream) const {
+    const int tokens = residual.ne[1];
+    matrix(residual, DType::FP32, streams_ * hidden_, tokens);
+    matrix(keys_values, DType::FP32, projection_.n, tokens);
+    ops::normalized_key_gate(keys_values, gate_, streams_, eps_, residual, stream);
+}
+
+void EngramBlock::project(const Weight& packed_rows, const Tensor& row_ids, int tokens,
+                          Tensor& row_vectors, Tensor& keys_values, cudaStream_t stream,
+                          int gemv_v2_mode) const {
     const auto count = std::int64_t(tokens) * rows_per_token();
     if (tokens <= 0 || count > std::numeric_limits<std::int32_t>::max() ||
         !EngramRowFormat::supported(packed_rows.qtype) || packed_rows.k != 256 ||
@@ -45,7 +60,6 @@ void EngramBlock::execute(const Weight& packed_rows, const Tensor& row_ids, Tens
         throw std::invalid_argument("DeepSeek Engram: invalid packed row table or token extent");
     }
     matrix(row_ids, DType::I32, static_cast<int>(count), 1);
-    matrix(residual, DType::FP32, streams_ * hidden_, tokens);
     matrix(row_vectors, DType::BF16, projection_.k, tokens);
     matrix(keys_values, DType::FP32, projection_.n, tokens);
     Tensor gathered = row_vectors.reshape({256, static_cast<int>(count)});
@@ -55,7 +69,6 @@ void EngramBlock::execute(const Weight& packed_rows, const Tensor& row_ids, Tens
                                        static_cast<ops::detail::GemvV2Mode>(gemv_v2_mode))) {
         ops::projection_fp32(row_vectors, projection_, keys_values, stream);
     }
-    ops::normalized_key_gate(keys_values, gate_, streams_, eps_, residual, stream);
 }
 
 }
