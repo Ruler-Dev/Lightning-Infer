@@ -162,6 +162,18 @@ void qualify(const std::vector<std::byte>& projection_bytes, const WeightGeometr
         require(std::memcmp(column.data(), actual.data() + token * column.size(),
                             column.size() * 4) == 0,
                 "Engram batch/column residual mismatch");
+        // Batched prefill tiles (engram_prompt_tile): the batch (T = tokens, projection_fp32) is
+        // bitwise the per-column GEMV v2 path (T = 1) that decode and per-column prefill run.
+        {
+            device_residual.copy_from_host(initial.data(), initial.size() * 4);
+            block.execute(rows, column_ids, column_h, column_e, column_kv, nullptr, 1);
+            cuda_synchronize();
+            std::vector<float> fast(column.size());
+            device_residual.copy_to_host(fast.data(), fast.size() * 4, token * fast.size() * 4);
+            require(std::memcmp(fast.data(), actual.data() + token * fast.size(),
+                                fast.size() * 4) == 0,
+                    "Engram batch differs from the per-column GEMV v2 path");
+        }
         // Split path (project early, gate later; ENGRAM_PROJECT_EARLY): bitwise execute()'s,
         // also with the GEMV v2 projection at T=1.
         for (const int mode : {0, 1}) {

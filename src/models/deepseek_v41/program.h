@@ -219,6 +219,21 @@ struct ProgramToggles {
     // prefill's per-column FFN front (HC ffn coefficients, FFN norm, router, top-k) and HC post
     // run over 128-column tiles, one launch per op (per-column independent kernels: bitwise).
     bool prefill_columns_batched = false;
+    // INFERNIX_DEEPSEEK_HC_TAIL_PARALLEL=1 (default 0; FAST_LAYER hc_pre): the fused HC pre's
+    // coefficient tail (softmax + Sinkhorn of the 4x4 comb) on 16 lanes instead of one thread,
+    // each element with the same operations in the same order (bitwise the same).
+    bool hc_tail_parallel = false;
+    // INFERNIX_DEEPSEEK_HEAD_GEMV_V2=1 (default 0; needs GEMV_V2): the decode vocabulary head
+    // projection (Q5_K, 129280 x 5120) on GEMV v2 instead of the generic GGUF linear kernel.
+    bool head_gemv_v2 = false;
+    // INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED=1 (default 0; needs PREFILL_ATTENTION_BATCHED):
+    // the prefill indexer (query rope/round, weighted ReLU scores, candidate blocks, top-k) runs
+    // per 32-column sub-tile after the tile's per-column compressor (bitwise per column).
+    bool prefill_indexer_batched = false;
+    // INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED=1 (default 0; needs PREFILL_ATTENTION_BATCHED):
+    // prefill attention runs front, sparse MQA and output per 128-column tile, so the chunk keeps
+    // no query/output of all its columns (-128 KiB per column: larger chunks fit; bitwise).
+    bool prefill_attention_tiled = false;
     // INFERNIX_DEEPSEEK_EXPERT_CPU_COST_RANK=0|1|2 (default 0, read at construction): the
     // initial tier fill (initialize_experts) ranks experts by routing count x their CPU cost
     // (1) or count x CPU cost / bytes (2) instead of count alone (rank_experts_by_cpu_cost,

@@ -1413,7 +1413,15 @@ int self_test() {
               !base.options.toggles.routed_grouped &&
               deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_ROUTED_GROUPED") &&
               !base.options.toggles.prefill_columns_batched &&
-              deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_PREFILL_COLUMNS_BATCHED"),
+              deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_PREFILL_COLUMNS_BATCHED") &&
+              !base.options.toggles.hc_tail_parallel &&
+              deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_HC_TAIL_PARALLEL") &&
+              !base.options.toggles.head_gemv_v2 &&
+              deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_HEAD_GEMV_V2") &&
+              !base.options.toggles.prefill_indexer_batched &&
+              deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED") &&
+              !base.options.toggles.prefill_attention_tiled &&
+              deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED"),
           "attention graph, integer index scores, grouped routes off by default, switchable");
     values["INFERNIX_DEEPSEEK_ENGRAM_SPEC_LAYER"] = "36";
     values["INFERNIX_DEEPSEEK_ENGRAM_SPEC_TOPK"]  = "2";

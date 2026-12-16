@@ -13,8 +13,10 @@
 #include <math_constants.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 namespace infernix::models::deepseek_v41::fast {
 namespace {
@@ -225,6 +227,7 @@ struct HcArgs {
     float* collapsed; // [hidden]
     int width, streams, iterations, mix_blocks, mix_count, hidden, norm_blocks;
     float norm_eps, hc_eps, rms_eps;
+    int parallel_tail; // HC_TAIL_PARALLEL: coefficients_parallel (streams == 4) on warp 0
 };
 
 // coefficients_kernel's thread-0 body (manifold_hyper_connection.cu), expression by expression,
@@ -295,6 +298,70 @@ __device__ void coefficients_body(const HcArgs& args, const float* mix, float su
             args.comb[row * streams + column] = combination[row][column];
         }
     }
+}
+
+// HC_TAIL_PARALLEL: coefficients_body<Streams> with one lane per matrix element (lanes
+// 0..S*S-1 of a warp; the others mirror lanes and write nothing). Every element goes through
+// exactly the operations of coefficients_body: the same expressions for the logits, pre and
+// post; the row maximum and every row / column total are recomputed by each lane from the
+// row's / column's values (exchanged exactly with shuffles) in the same sequential order, and
+// each element is divided by that total. Only the work of the other elements runs in parallel.
+template <int Streams>
+__device__ void coefficients_parallel(const HcArgs& args, const float* mix, float sum, int lane) {
+    constexpr int streams = Streams;
+    constexpr unsigned all = 0xFFFFFFFFU;
+    const float inverse = rsqrtf(sum / args.width + args.norm_eps);
+    if (lane < streams) {
+        const int stream = lane;
+        args.pre[stream] =
+            sigmoid(mix[stream] * inverse * args.scale[0] + args.base[stream]) + args.hc_eps;
+        args.post[stream] = 2.0F * sigmoid(mix[streams + stream] * inverse * args.scale[1] +
+                                           args.base[streams + stream]);
+    }
+    const int element = lane % (streams * streams);
+    const int row = element / streams, column = element % streams;
+    const int index = 2 * streams + row * streams + column;
+    float value     = mix[index] * inverse * args.scale[2] + args.base[index];
+    float gathered[streams];
+#pragma unroll
+    for (int other = 0; other < streams; ++other) {
+        gathered[other] = __shfl_sync(all, value, row * streams + other);
+    }
+    float largest = -INFINITY;
+#pragma unroll
+    for (int other = 0; other < streams; ++other) { largest = fmaxf(largest, gathered[other]); }
+    value = expf(value - largest);
+#pragma unroll
+    for (int other = 0; other < streams; ++other) {
+        gathered[other] = __shfl_sync(all, value, row * streams + other);
+    }
+    {
+        float total = 0;
+#pragma unroll
+        for (int other = 0; other < streams; ++other) { total += gathered[other]; }
+        value = value / total + args.hc_eps;
+    }
+    for (int iteration = 0; iteration < args.iterations; ++iteration) {
+        if (iteration) {
+#pragma unroll
+            for (int other = 0; other < streams; ++other) {
+                gathered[other] = __shfl_sync(all, value, row * streams + other);
+            }
+            float total = 0;
+#pragma unroll
+            for (int other = 0; other < streams; ++other) { total += gathered[other]; }
+            value /= total + args.hc_eps;
+        }
+#pragma unroll
+        for (int other = 0; other < streams; ++other) {
+            gathered[other] = __shfl_sync(all, value, other * streams + column);
+        }
+        float total = 0;
+#pragma unroll
+        for (int other = 0; other < streams; ++other) { total += gathered[other]; }
+        value /= total + args.hc_eps;
+    }
+    if (lane < streams * streams) { args.comb[row * streams + column] = value; }
 }
 
 __device__ void coefficients_dispatch(const HcArgs& args, const float* mix, float sum) {
@@ -398,7 +465,18 @@ __global__ void __launch_bounds__(kThreads) hc_pre_kernel(HcArgs args) {
     __syncthreads();
     if (t == 0) { last = atomicAdd(args.ticket, 1U) == unsigned(args.mix_blocks); }
     __syncthreads();
-    if (!last || t != 0) { return; }
+    if (!last) { return; }
+    if (args.parallel_tail && args.streams == 4) {
+        if (t >= 32) { return; }
+        __threadfence();
+        float mix[kMaxMixes];
+        for (int i = 0; i < args.mix_count; ++i) { mix[i] = __ldcg(args.mixes + i); }
+        const float sum = __ldcg(args.rms_sum);
+        coefficients_parallel<4>(args, mix, sum, t);
+        if (t == 0) { *args.ticket = 0; }
+        return;
+    }
+    if (t != 0) { return; }
     __threadfence();
     float mix[kMaxMixes];
     for (int i = 0; i < args.mix_count; ++i) { mix[i] = __ldcg(args.mixes + i); }
@@ -670,7 +748,21 @@ __global__ void combine_kernel(CombineArgs args) {
     }
 }
 
+std::atomic<bool>& hc_tail_flag() {
+    static std::atomic<bool> enabled{[] {
+        const char* value = std::getenv("INFERNIX_DEEPSEEK_HC_TAIL_PARALLEL");
+        return value != nullptr && value[0] == '1';
+    }()};
+    return enabled;
+}
+
 } // namespace
+
+void set_hc_tail_parallel(bool enabled) noexcept {
+    hc_tail_flag().store(enabled, std::memory_order_relaxed);
+}
+
+bool hc_tail_parallel() noexcept { return hc_tail_flag().load(std::memory_order_relaxed); }
 
 bool hc_pre(const Tensor& residual, const Weight& fn, const Tensor& scale, const Tensor& base,
             int streams, float norm_eps, float hc_eps, int iterations, Tensor& mixes, Tensor& pre,
@@ -724,7 +816,8 @@ bool hc_pre(const Tensor& residual, const Weight& fn, const Tensor& scale, const
                 norm_weight != nullptr ? (hidden + kThreads - 1) / kThreads : 0,
                 norm_eps,
                 hc_eps,
-                rms_eps};
+                rms_eps,
+                hc_tail_parallel() ? 1 : 0};
     const int blocks = args.mix_blocks + 1 + args.norm_blocks;
     hc_pre_kernel<<<blocks, kThreads, 0, stream>>>(args);
     CUDA_CHECK(cudaGetLastError());

@@ -57,6 +57,7 @@ struct Attention {
     std::int64_t query_pitch, chunk_pitch, selected_pitch, output_pitch, jobs;
     int width, heads, ring, window_size, begin, selected_count;
     float scale;
+    int first; // query column t is chunk column first + t (sparse_mqa_prefill_tile)
 };
 
 __device__ __forceinline__ const __nv_bfloat16* window_row(const Attention& args,
@@ -72,7 +73,7 @@ __global__ void attention_fp64_kernel(Attention args) {
     for (auto job = std::int64_t(blockIdx.x) * 4 + threadIdx.x / 32; job < args.jobs;
          job += std::int64_t(gridDim.x) * 4) {
         const auto token = job / args.heads, head = job % args.heads;
-        const auto position = std::int64_t(args.begin) + token;
+        const auto position = std::int64_t(args.begin) + args.first + token;
         const auto first = max(std::int64_t(0), position - args.window_size + 1);
         const int window_count = static_cast<int>(position - first + 1);
         const int selected_count = args.selected_counts == nullptr
@@ -133,7 +134,7 @@ __global__ void attention_partitioned_fp32_kernel(Attention args) {
     __shared__ float denominator;
     for (auto job = std::int64_t(blockIdx.x); job < args.jobs; job += gridDim.x) {
         const auto token = job / args.heads, head = job % args.heads;
-        const auto position = std::int64_t(args.begin) + token;
+        const auto position = std::int64_t(args.begin) + args.first + token;
         const auto first = max(std::int64_t(0), position - args.window_size + 1);
         const auto window_count = position - first + 1;
         const int selected_count = args.selected_counts == nullptr
@@ -221,7 +222,7 @@ __global__ void attention_partitioned_fp64_kernel(Attention args) {
     __shared__ Accumulation denominator;
     for (auto job = std::int64_t(blockIdx.x); job < args.jobs; job += gridDim.x) {
         const auto token = job / args.heads, head = job % args.heads;
-        const auto position = std::int64_t(args.begin) + token;
+        const auto position = std::int64_t(args.begin) + args.first + token;
         const auto first = max(std::int64_t(0), position - args.window_size + 1);
         const auto window_count = position - first + 1;
         const int selected_count = args.selected_counts == nullptr
@@ -310,13 +311,28 @@ void sparse_mqa_prefill(const Tensor& query, const Tensor& old_window, const Ten
                         const Tensor* compressed, const Tensor* selected,
                         const Tensor* selected_counts, float scale, Tensor& out,
                         cudaStream_t stream, SparseMqaPrecision precision, bool fp64_partitioned) {
+    sparse_mqa_prefill_tile(query, old_window, chunk_kv, begin, 0, sinks, window_size, compressed,
+                            selected, selected_counts, scale, out, stream, precision,
+                            fp64_partitioned);
+}
+
+void sparse_mqa_prefill_tile(const Tensor& query, const Tensor& old_window,
+                             const Tensor& chunk_kv, std::int32_t begin, std::int32_t first,
+                             const Tensor& sinks, std::int32_t window_size,
+                             const Tensor* compressed, const Tensor* selected,
+                             const Tensor* selected_counts, float scale, Tensor& out,
+                             cudaStream_t stream, SparseMqaPrecision precision,
+                             bool fp64_partitioned) {
     if (fp64_partitioned && precision != SparseMqaPrecision::fp64) {
         throw std::invalid_argument("sparse MQA prefill: partitioned FP64 requires FP64 precision");
     }
     const int width = query.ne[0], heads = query.ne[1], tokens = query.ne[2];
+    if (first < 0 || (tokens > 0 && first > std::numeric_limits<std::int32_t>::max() - tokens)) {
+        throw std::invalid_argument("sparse MQA prefill: invalid tile offset");
+    }
     if (width < 1 || width > 512 || heads <= 0 || tokens <= 0 || window_size <= 0 ||
         window_size > old_window.ne[1] || begin < 0 ||
-        (tokens > 0 && begin > std::numeric_limits<std::int32_t>::max() - (tokens - 1)) ||
+        (tokens > 0 && begin > std::numeric_limits<std::int32_t>::max() - (first + tokens - 1)) ||
         !std::isfinite(scale) || (compressed == nullptr) != (selected == nullptr) ||
         (selected_counts != nullptr && selected == nullptr) ||
         (precision != SparseMqaPrecision::fp64 && precision != SparseMqaPrecision::fp32)) {
@@ -325,7 +341,7 @@ void sparse_mqa_prefill(const Tensor& query, const Tensor& old_window, const Ten
     volume(query, width, heads, tokens);
     volume(out, width, heads, tokens);
     matrix(old_window, DType::BF16, width, old_window.ne[1], true);
-    matrix(chunk_kv, DType::BF16, width, tokens, false);
+    matrix(chunk_kv, DType::BF16, width, first + tokens, false);
     vector(sinks, DType::FP32, heads);
     if (compressed != nullptr) {
         matrix(*compressed, DType::BF16, width, compressed->ne[1], true);
@@ -354,7 +370,8 @@ void sparse_mqa_prefill(const Tensor& query, const Tensor& old_window, const Ten
                    window_size,
                    begin,
                    selected == nullptr ? 0 : selected->ne[0],
-                   scale};
+                   scale,
+                   first};
     if (precision == SparseMqaPrecision::fp32) {
         const auto blocks = static_cast<int>(std::min<std::int64_t>(jobs, 65535));
         attention_partitioned_fp32_kernel<8><<<blocks, 256, 0, stream>>>(args);

@@ -565,6 +565,12 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         toggles.index_score_int = flag("INFERNIX_DEEPSEEK_INDEX_SCORE_INT", false);
         toggles.routed_grouped  = flag("INFERNIX_DEEPSEEK_ROUTED_GROUPED", false);
         toggles.prefill_columns_batched = flag("INFERNIX_DEEPSEEK_PREFILL_COLUMNS_BATCHED", false);
+        toggles.hc_tail_parallel = flag("INFERNIX_DEEPSEEK_HC_TAIL_PARALLEL", false);
+        toggles.head_gemv_v2     = flag("INFERNIX_DEEPSEEK_HEAD_GEMV_V2", false);
+        toggles.prefill_indexer_batched =
+            flag("INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED", false);
+        toggles.prefill_attention_tiled =
+            flag("INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED", false);
         toggles.expert_cpu_cost_rank = static_cast<std::uint32_t>(
             unsigned_value("INFERNIX_DEEPSEEK_EXPERT_CPU_COST_RANK", 0));
         if (toggles.expert_cpu_cost_rank > 2) {
@@ -686,7 +692,7 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "PREFILL_EM_GPU_ROW_US", "PREFILL_EM_LINK_GBPS"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 53> schedule{
+    static constexpr std::array<std::string_view, 57> schedule{
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
         "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
         "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64", "LEAN_DECODE",
@@ -699,7 +705,9 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "PREFILL_EM_TILE", "PREFILL_EM_DOWN_ROWS", "PREFILL_EM_KERNEL", "PREFILL_EM_SHARED",
         "PREFILL_EM_PROFILE", "PREFILL_ATTENTION_BATCHED", "PREFILL_ATTENTION_FAST",
         "CPU_LAYER_BATCH", "ATTENTION_GRAPH", "INDEX_SCORE_INT",
-        "ROUTED_GROUPED", "PREFILL_COLUMNS_BATCHED"};
+        "ROUTED_GROUPED", "PREFILL_COLUMNS_BATCHED",
+        "HC_TAIL_PARALLEL", "HEAD_GEMV_V2", "PREFILL_INDEXER_BATCHED",
+        "PREFILL_ATTENTION_TILED"};
     if (std::find(schedule.begin(), schedule.end(), key) != schedule.end()) { return true; }
     for (const auto name : per_segment) {
         if (key == name) { return true; }

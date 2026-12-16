@@ -430,6 +430,8 @@ struct SegmentExecution {
     std::vector<LayerState> layers;
     DeviceArena workspace;
     DeviceBuffer metadata{64}, frequency_window, frequency_compressed, expert_device, engram_device;
+    // engram_prompt_tile: a tile's packed rows and the row ids 0..n-1 (grown on demand).
+    DeviceBuffer engram_tile_rows, engram_tile_ids;
     // Fast decode layer (ProgramToggles::fast_layer): zero-initialized scratch of the fused HC
     // kernel (tickets + collapsed norm values).
     DeviceBuffer fast_hc_scratch;
@@ -1490,9 +1492,12 @@ struct SegmentExecution {
             fast::projection_f32(input, weight, out, stream())) {
             return;
         }
+        // HEAD_GEMV_V2 (ProgramToggles::head_gemv_v2): the T=1 vocabulary head (Q5_K) on GEMV
+        // v2 too (bitwise projection_fp32 by its contract; multi-column calls fall through).
         if (options.gemv_v2_mode &&
             (name.ends_with("/attention/query_a") || name.ends_with("/attention/query_b") ||
-             name.ends_with("/attention/kv") || name.ends_with("/attention/output_b")) &&
+             name.ends_with("/attention/kv") || name.ends_with("/attention/output_b") ||
+             (options.toggles.head_gemv_v2 && name == "text/output_head")) &&
             ops::detail::try_gguf_gemv_v2(
                 input, weight, out, stream(),
                 static_cast<ops::detail::GemvV2Mode>(options.gemv_v2_mode))) {
@@ -1931,6 +1936,62 @@ struct SegmentExecution {
         std::memcpy(engram_host.data(),
                     engram_prompt.bytes[slot].data() + column * engram_host.size(),
                     engram_host.size());
+        return true;
+    }
+
+    // Batched prefill (the prefill front's tile path): the Engram update of `columns`
+    // consecutive prompt columns at once, from column `first` of the pass that starts at
+    // `frame_begin` (engram_prompt_start's gather). `residuals` is the tile's FP32
+    // [hc_mult * hidden, columns] residual, updated in place. Bitwise the per-column engram():
+    // the same rows, the gather and gate are column-independent, and the T = columns projection
+    // (projection_fp32) accumulates each column in the T = 1 order (test_engram checks the batch
+    // against the per-column GEMV v2 path). Returns false (nothing done) when the pass gather
+    // does not hold these columns (the caller then runs engram() per column).
+    bool engram_prompt_tile(std::uint32_t layer, std::uint32_t frame_begin, std::uint32_t first,
+                            std::uint32_t columns, Tensor& residuals, const std::string& prefix) {
+        const auto found =
+            std::find(engram_prompt.layers.begin(), engram_prompt.layers.end(), layer);
+        if (columns == 0 || found == engram_prompt.layers.end() ||
+            engram_prompt.begin != frame_begin || first + columns > engram_prompt.count ||
+            residuals.dtype != DType::FP32 || residuals.ne[1] != int(columns) ||
+            residuals.ne[0] != int(c.hc_mult * c.hidden_size)) {
+            return false;
+        }
+        const auto slot = std::size_t(found - engram_prompt.layers.begin());
+        if (engram_prompt.gathers[slot].active) {
+            const auto started = SyncClock::now();
+            engram_rows.finish(engram_prompt.gathers[slot], engram_workspace);
+            sync_profile.engram_wait_seconds +=
+                std::chrono::duration<double>(SyncClock::now() - started).count();
+        }
+        const auto per_column = engram_host.size(); // one column's packed rows
+        const auto bytes      = per_column * columns;
+        const auto rows       = std::size_t(c.engram.columns()) * columns;
+        if (engram_tile_rows.bytes < bytes) { engram_tile_rows = DeviceBuffer(bytes); }
+        if (engram_tile_ids.bytes < rows * 4) {
+            std::vector<std::int32_t> ids(rows);
+            std::iota(ids.begin(), ids.end(), 0);
+            engram_tile_ids = DeviceBuffer(rows * 4);
+            engram_tile_ids.copy_from_host(ids.data(), rows * 4);
+        }
+        // The pageable source is copied before cudaMemcpyAsync returns; stream-ordered after
+        // the kernels that read the previous tile.
+        CUDA_CHECK(cudaMemcpyAsync(engram_tile_rows.p,
+                                   engram_prompt.bytes[slot].data() + std::size_t(first) * per_column,
+                                   bytes, cudaMemcpyHostToDevice, stream()));
+        const StoredMatrix stored{0, 0, bytes, engram_rows.format(),
+                                  {std::uint64_t(rows), std::uint64_t(c.engram.head_dim)}};
+        const auto packed = record_weight(stored, engram_tile_rows.p);
+        const Tensor ids(engram_tile_ids.p, DType::I32, {int(rows), 1});
+        auto scope        = workspace.scope();
+        auto row_vectors  = workspace.alloc(DType::BF16, {int(rows * c.engram.head_dim / columns),
+                                                          int(columns)});
+        auto keys_values  = workspace.alloc(DType::FP32, {int((c.hc_mult + 1) * c.hidden_size),
+                                                          int(columns)});
+        const EngramBlock block(model.weight(prefix + "projection"), vector(prefix + "gate"),
+                                c.hc_mult, c.rms_norm_eps);
+        block.execute(packed, ids, residuals, row_vectors, keys_values, stream(),
+                      engram_gemv_mode());
         return true;
     }
 
@@ -3732,6 +3793,10 @@ struct SegmentExecution {
         DeviceBuffer residuals, hc_tile;
         // PREFILL_ATTENTION_BATCHED: compressor values | logits, indexer query | weights of a tile
         DeviceBuffer projected;
+        // PREFILL_INDEXER_BATCHED (allocated on first use), per sub-tile of
+        // prefill_indexer_columns: BF16 indexer query, FP32 scores [capacity], block maxima
+        // scratch and the I32 visible key counts.
+        DeviceBuffer index_query, index_scores, index_blocks, index_counts;
 
         static std::size_t bytes(std::uint64_t width, std::uint64_t columns,
                                  std::uint64_t element_bytes) {
@@ -3749,9 +3814,14 @@ struct SegmentExecution {
         std::int32_t* metadata_view = nullptr;
         bool verify_lean = false;
 
+        // PREFILL_ATTENTION_TILED: query and output hold one tile (front, sparse MQA and output
+        // run tile by tile); otherwise every column of the chunk.
+        bool tiled = false;
+
         PromptAttention(const TextConfig& config, std::uint32_t columns,
-                        std::uint32_t tile = prefill_attention_tile_columns)
-            : query(bytes(std::uint64_t(config.head_dim) * config.num_attention_heads, columns, 2)),
+                        std::uint32_t tile = prefill_attention_tile_columns, bool tiles = false)
+            : query(bytes(std::uint64_t(config.head_dim) * config.num_attention_heads,
+                          tiles ? (std::min)(columns, tile) : columns, 2)),
               kv(bytes(config.head_dim, columns, 2)), output(query.bytes),
               coefficients(bytes(2 * std::uint64_t(config.hc_mult) +
                                      std::uint64_t(config.hc_mult) * config.hc_mult, columns, 4)),
@@ -3769,6 +3839,7 @@ struct SegmentExecution {
                 (tile < prefill_attention_tile_columns && columns > tile)) {
                 throw std::invalid_argument("DeepSeek prompt attention: tile extent");
             }
+            tiled = tiles;
         }
     };
 
@@ -3794,6 +3865,11 @@ struct SegmentExecution {
     static std::int32_t* prompt_metadata(PromptAttention& batch) {
         return batch.metadata_view ? batch.metadata_view
                                    : static_cast<std::int32_t*>(batch.metadata.p);
+    }
+
+    // PREFILL_ATTENTION_TILED needs the batched front (its tile loop and tile buffers).
+    bool prompt_tiled() const noexcept {
+        return options.toggles.prefill_attention_tiled && options.toggles.prefill_attention_batched;
     }
 
     bool prompt_batched(const PromptAttention& batch) const noexcept {
@@ -3927,7 +4003,7 @@ struct SegmentExecution {
         auto kv = Tensor(static_cast<std::uint16_t*>(batch.kv.p) + std::size_t(first) * c.head_dim,
                          DType::BF16, {static_cast<int>(c.head_dim), static_cast<int>(columns)});
         auto query = Tensor(static_cast<std::uint16_t*>(batch.query.p) +
-                                std::size_t(first) * query_width,
+                                std::size_t(batch.tiled ? 0 : first) * query_width,
                             DType::BF16, {static_cast<int>(query_width), static_cast<int>(columns)});
         Tensor positions(prompt_metadata(batch) + first, DType::I32, {static_cast<int>(columns)});
         if (prompt_batched(batch)) {
@@ -4031,6 +4107,11 @@ struct SegmentExecution {
                 }
             });
         }
+        // PREFILL_INDEXER_BATCHED: the loop below runs only the (stateful) compressor per column;
+        // the indexer of the whole tile follows in prompt_index_batched.
+        const bool index_batched = options.toggles.prefill_indexer_batched &&
+                                   batched_projections && c.index_source[layer] &&
+                                   prompt_batched(batch);
         for (std::uint32_t local = 0; local < columns; ++local) {
             const auto column = first + local;
             workspace.reset();
@@ -4052,7 +4133,7 @@ struct SegmentExecution {
                     }
                 });
             }
-            if (c.index_source[layer]) {
+            if (c.index_source[layer] && !index_batched) {
                 const auto qr32_column = qr32.slice(1, local, 1);
                 const auto input32_column = input32.slice(1, local, 1);
                 attention_ops.measure("indexer_total", stream(), [&] {
@@ -4069,6 +4150,96 @@ struct SegmentExecution {
             }
             prompt_column(frame, column, true);
         }
+        if (index_batched) {
+            prompt_index_batched(frame, layer, attention, freq, batch, first, columns,
+                                 indexer_query, indexer_weights);
+        }
+    }
+
+    // PREFILL_INDEXER_BATCHED (ProgramToggles::prefill_indexer_batched): index() of every
+    // column of a tile, in sub-tiles of prefill_indexer_columns, after the tile's compressor ran
+    // per column (an indexer column only reads compressed keys of rows < (position + 1) / ratio,
+    // which are final once written). Per sub-tile: the query cast + rope + E2M1 rounding,
+    // weighted_relu_scores with per-column visible counts (batch/column bit-identical by its
+    // contract), prefix_block_candidates on the candidate source layer and prefix_topk (both
+    // exact selections over the same scores), writing straight into every column's topk /
+    // candidate words of the frame. Each column gets exactly its per-column index() results.
+    static constexpr std::uint32_t prefill_indexer_columns = 32;
+
+    void prompt_index_batched(PromptFrame& frame, std::uint32_t layer, const std::string& prefix,
+                              const Tensor& freq, PromptAttention& batch, std::uint32_t first,
+                              std::uint32_t columns, const Tensor& projected_query,
+                              const Tensor& projected_weights) {
+        const auto source = c.kv_source_of(layer);
+        if (source < 0) { throw std::runtime_error("DeepSeek: missing compressed cache owner"); }
+        const auto ratio       = c.compress_ratios[layer];
+        const auto sub         = std::size_t(prefill_indexer_columns);
+        const auto index_width = std::size_t(c.index_heads) * c.index_head_dim;
+        const auto blocks = (std::size_t(capacity) + c.candidate_block_size - 1) / c.candidate_block_size;
+        if (!batch.index_query.p) {
+            batch.index_query  = DeviceBuffer(index_width * sub * 2);
+            batch.index_scores = DeviceBuffer(std::size_t(capacity) * sub * 4);
+            batch.index_blocks = DeviceBuffer(blocks * sub * 4);
+            batch.index_counts = DeviceBuffer(sub * 4);
+        }
+        const auto topk_offset = static_cast<std::size_t>(static_cast<std::byte*>(topk.data) -
+                                                          static_cast<std::byte*>(carry.p));
+        const auto candidates_offset = static_cast<std::size_t>(
+            static_cast<std::byte*>(candidates.data) - static_cast<std::byte*>(carry.p));
+        const auto keys = bank(layers[source].keys, c.index_head_dim, capacity);
+        const bool masked = static_cast<int>(layer) > c.candidate_source && c.candidate_source >= 0;
+        const auto words  = static_cast<int>(candidates.ne[0]);
+        const float scale = 1 / std::sqrt(float(c.index_head_dim)) / std::sqrt(float(c.index_heads));
+        std::vector<std::int32_t> counts_host(sub);
+        std::int32_t last_count = 0;
+        for (std::uint32_t offset = 0; offset < columns;) {
+            const auto n      = std::min<std::uint32_t>(prefill_indexer_columns, columns - offset);
+            const auto column = first + offset;
+            const int width   = static_cast<int>(n);
+            for (std::uint32_t j = 0; j < n; ++j) {
+                counts_host[j] = static_cast<std::int32_t>((frame.begin + column + j + 1) / ratio);
+            }
+            last_count = counts_host[n - 1];
+            // pageable source: staged before the call returns (the vector is reused afterwards)
+            CUDA_CHECK(cudaMemcpyAsync(batch.index_counts.p, counts_host.data(),
+                                       std::size_t(n) * 4, cudaMemcpyHostToDevice, stream()));
+            Tensor counts(batch.index_counts.p, DType::I32, {width});
+            Tensor positions(prompt_metadata(batch) + column, DType::I32, {width});
+            Tensor sequences(prompt_metadata(batch) + 2 * std::size_t(frame.count) + column,
+                             DType::I32, {width});
+            const auto query_raw = projected_query.slice(1, static_cast<int>(offset), width);
+            const auto weights   = projected_weights.slice(1, static_cast<int>(offset), width);
+            Tensor query(batch.index_query.p, DType::BF16, {static_cast<int>(index_width), width});
+            auto* stored = static_cast<std::byte*>(frame.columns.p) + std::size_t(column) * carry.bytes;
+            Tensor topk_out(stored + topk_offset, DType::I32, {static_cast<int>(c.index_topk), width});
+            topk_out.nb[1] = static_cast<std::int64_t>(carry.bytes);
+            Tensor mask(stored + candidates_offset, DType::I32, {words, width});
+            mask.nb[1] = static_cast<std::int64_t>(carry.bytes);
+            Tensor scores(batch.index_scores.p, DType::FP32, {static_cast<int>(capacity), width});
+            attention_ops.measure("indexer_batched", stream(), [&] {
+                ops::cast_fp32_to_bf16(query_raw, query, stream());
+                auto shaped = query.reshape({static_cast<int>(c.index_head_dim),
+                                             static_cast<int>(c.index_heads), width});
+                ops::rotary_tail(shaped, positions, freq, c.rope_dim, false, shaped, stream());
+                round(query, ops::BlockFloatRounding::E2M1_E8M0);
+                ops::weighted_relu_scores(shaped, weights, keys, counts, sequences, scale,
+                                          masked ? &mask : nullptr, c.candidate_block_size, scores,
+                                          stream(), last_count);
+                if (static_cast<int>(layer) == c.candidate_source) {
+                    Tensor scratch(batch.index_blocks.p, DType::FP32,
+                                   {static_cast<int>(blocks), width});
+                    ops::prefix_block_candidates(scores, counts, c.candidate_block_size,
+                                                 c.candidate_blocks, mask, scratch, stream());
+                }
+                ops::prefix_topk(scores, counts, topk_out, stream());
+            });
+            offset += n;
+        }
+        (void)prefix;
+        // The per-column loop's final state: the last column (its new topk / candidates) in the
+        // carry and its visible key count in `count`.
+        prompt_column(frame, first + columns - 1, false);
+        scalar(count, last_count);
     }
 
     void attention_prompt_output(PromptFrame& frame, std::uint32_t layer,
@@ -4084,7 +4255,7 @@ struct SegmentExecution {
             throw std::logic_error("DeepSeek prefill attention: output tile exceeds arena");
         }
         Tensor output(static_cast<std::uint16_t*>(batch.output.p) +
-                          std::size_t(first) * query_width,
+                          std::size_t(batch.tiled ? 0 : first) * query_width,
                       DType::BF16, {static_cast<int>(query_width), static_cast<int>(columns)});
         Tensor positions(prompt_metadata(batch) + first, DType::I32, {static_cast<int>(columns)});
         attention_ops.measure("output_rope_round", stream(), [&] {
@@ -4174,6 +4345,72 @@ struct SegmentExecution {
         }
     }
 
+    // PREFILL_ATTENTION_TILED (ProgramToggles::prefill_attention_tiled): attention_prompt tile
+    // by tile: the front of a tile, then the sparse MQA of that tile's columns
+    // (sparse_mqa_prefill_tile: the chunk's kv rows written so far, every column bitwise its
+    // whole-chunk result, since a column only attends rows at or before it and compressed rows
+    // below its visible count), then the tile's output. Only the window write waits for the
+    // whole chunk (the ring keeps the rows before the chunk until then). Query and output need
+    // one tile instead of the whole chunk, which bounds the per-column VRAM of a chunk.
+    void attention_prompt_tiled(PromptFrame& frame, std::span<const std::int32_t> tokens,
+                                std::uint32_t layer, const std::string& prefix,
+                                PromptAttention& batch) {
+        const auto columns = frame.count;
+        auto window        = bank(layers[layer].window, c.head_dim, c.sliding_window);
+        const auto topk_offset =
+            static_cast<std::byte*>(topk.data) - static_cast<std::byte*>(carry.p);
+        Tensor latents;
+        if (c.compress_ratios[layer]) {
+            latents = bank(layers[c.kv_source_of(layer)].latents, c.head_dim, capacity);
+        }
+        for (std::uint32_t first = 0; first < columns;) {
+            const auto tile_columns = std::min(prefill_attention_tile_columns, columns - first);
+            const int n             = static_cast<int>(tile_columns);
+            attention_prompt_front(frame, tokens, layer, prefix, batch, first, tile_columns);
+            auto query  = Tensor(batch.query.p, DType::BF16,
+                                 {static_cast<int>(c.head_dim),
+                                  static_cast<int>(c.num_attention_heads), n});
+            auto output = Tensor(batch.output.p, DType::BF16,
+                                 {static_cast<int>(c.head_dim),
+                                  static_cast<int>(c.num_attention_heads), n});
+            auto chunk_kv = Tensor(batch.kv.p, DType::BF16,
+                                   {static_cast<int>(c.head_dim),
+                                    static_cast<int>(first + tile_columns)});
+            Tensor selected(static_cast<std::byte*>(frame.columns.p) +
+                                std::size_t(first) * carry.bytes + topk_offset,
+                            DType::I32, {static_cast<int>(c.index_topk), n});
+            selected.nb[1] = static_cast<std::int64_t>(carry.bytes);
+            Tensor counts(prompt_metadata(batch) + columns + first, DType::I32, {n});
+            attention_ops.measure("sparse_mqa", stream(), [&] {
+                ops::sparse_mqa_prefill_tile(query, window, chunk_kv, frame.begin,
+                    static_cast<std::int32_t>(first), vector(prefix + "attention/sinks"),
+                    c.sliding_window, c.compress_ratios[layer] ? &latents : nullptr,
+                    c.compress_ratios[layer] ? &selected : nullptr,
+                    c.compress_ratios[layer] ? &counts : nullptr,
+                    1 / std::sqrt(float(c.head_dim)), output, stream(),
+                    options.attention_fp32 ? ops::SparseMqaPrecision::fp32
+                                           : ops::SparseMqaPrecision::fp64,
+                    batch.verify_lean ? options.attention_fp64_partitioned
+                                      : options.toggles.attention_batch_fp64);
+            });
+            attention_prompt_output(frame, layer, prefix, batch, first, tile_columns);
+            first += tile_columns;
+        }
+        auto chunk_kv = Tensor(batch.kv.p, DType::BF16,
+                               {static_cast<int>(c.head_dim), static_cast<int>(columns)});
+        const auto retained = std::min(columns, c.sliding_window);
+        const auto first    = columns - retained;
+        auto suffix         = chunk_kv.slice(1, first, retained);
+        Tensor positions(prompt_metadata(batch) + first, DType::I32, {static_cast<int>(retained)});
+        Tensor sequences(prompt_metadata(batch) + 2 * columns, DType::I32,
+                         {static_cast<int>(retained)});
+        attention_ops.measure("window_write", stream(), [&] {
+            ops::mqa_ring_write(suffix, positions, sequences, window, stream());
+        });
+        next = frame.begin;
+        workspace.reset();
+    }
+
     void attention_prompt(PromptFrame& frame, std::span<const std::int32_t> tokens,
                           std::uint32_t layer, const std::string& prefix,
                           PromptAttention& batch) {
@@ -4188,6 +4425,10 @@ struct SegmentExecution {
                         (at + 1) / c.compress_ratios[layer])) : 0;
             }
             batch.metadata.copy_from_host(host_metadata.data(), batch.metadata.bytes);
+        }
+        if (batch.tiled) {
+            attention_prompt_tiled(frame, tokens, layer, prefix, batch);
+            return;
         }
         for (std::uint32_t first = 0; first < columns;) {
             const auto tile_columns = std::min(prefill_attention_tile_columns, columns - first);
@@ -4890,7 +5131,9 @@ struct SegmentExecution {
         if (options.attention_prefill_batch &&
             (phase == PromptExecutionPhase::Prefill || options.toggles.attention_batch_fp64) &&
             !audit) {
-            attention_batch = std::make_unique<PromptAttention>(c, frame.count);
+            attention_batch = std::make_unique<PromptAttention>(
+                c, frame.count, prefill_attention_tile_columns,
+                prompt_tiled() && phase == PromptExecutionPhase::Prefill);
         }
         for (auto layer = ownership.begin; layer < ownership.end; ++layer) {
             const auto prefix = "text/layers/" + std::to_string(layer) + "/";
@@ -6391,6 +6634,7 @@ struct Program::Impl {
         options.toggles = toggles;
         cpu::set_canonical_cpu_default_batch_reuse(toggles.cpu_batch_reuse);
         ops::set_weighted_relu_scores_exact_integer(toggles.index_score_int);
+        fast::set_hc_tail_parallel(toggles.hc_tail_parallel);
     }
 
     BulkHandoff& bulk(std::size_t sender, std::size_t receiver) {
@@ -8147,6 +8391,7 @@ Program::Program(const Model& model, DeviceContext& device, std::uint32_t contex
                                    std::move(trace), std::move(audit), std::move(options));
     cpu::set_canonical_cpu_default_batch_reuse(impl_->options.toggles.cpu_batch_reuse);
     ops::set_weighted_relu_scores_exact_integer(impl_->options.toggles.index_score_int);
+    fast::set_hc_tail_parallel(impl_->options.toggles.hc_tail_parallel);
 }
 
 Program::Program(const Model& model, std::span<DeviceContext* const> devices, std::uint32_t context,
@@ -8155,6 +8400,7 @@ Program::Program(const Model& model, std::span<DeviceContext* const> devices, st
                                    std::move(options))) {
     cpu::set_canonical_cpu_default_batch_reuse(impl_->options.toggles.cpu_batch_reuse);
     ops::set_weighted_relu_scores_exact_integer(impl_->options.toggles.index_score_int);
+    fast::set_hc_tail_parallel(impl_->options.toggles.hc_tail_parallel);
 }
 
 Program::~Program() = default;
@@ -8421,6 +8667,15 @@ std::vector<float> Program::prefill_impl(std::span<const std::int32_t> tokens,
                 config.head_dim, config.num_attention_heads, config.hc_mult);
             geometry.attention_tile_scratch_bytes = prefill_attention_tile_scratch_bytes(
                 config.hidden_size, config.q_lora_rank, config.head_dim, config.num_attention_heads);
+            if (!all_logits && impl_->segments.front()->prompt_tiled()) {
+                // PREFILL_ATTENTION_TILED: query + output (BF16 [head_dim * heads]) per tile
+                const auto query_output = std::uint64_t(config.head_dim) *
+                                          config.num_attention_heads * 4;
+                geometry.attention_scratch_bytes_per_column -= query_output;
+                geometry.attention_tile_scratch_bytes = prefill_memory_detail::add(
+                    geometry.attention_tile_scratch_bytes,
+                    prefill_memory_detail::multiply(query_output, prefill_attention_tile_columns));
+            }
         }
         if (all_logits) {
             const auto readout_bytes = prefill_memory_detail::add(

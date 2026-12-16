@@ -40,6 +40,13 @@ inline constexpr std::size_t kHcScratchBytes = 16 + 8192 * 4;
                           Tensor* norm_out, Tensor* norm_out_f32, void* scratch,
                           cudaStream_t stream);
 
+// HC_TAIL_PARALLEL (ProgramToggles::hc_tail_parallel, process-wide, read at launch; initial
+// value from INFERNIX_DEEPSEEK_HC_TAIL_PARALLEL=1 for standalone users): hc_pre's coefficient
+// tail (logits, softmax, Sinkhorn) runs with one lane per comb element instead of one thread,
+// every element through the same operations in the same order (bitwise the same).
+void set_hc_tail_parallel(bool enabled) noexcept;
+[[nodiscard]] bool hc_tail_parallel() noexcept;
+
 // ops::manifold_hc_pre_norm with streams=1 and no mix (query_a and kv norms) for the query
 // latent, and for the kv row the following chain, all in one launch:
 //   kv = pre_norm(kv_raw); rotary_tail(kv, position, freq, rope_dim) in place;

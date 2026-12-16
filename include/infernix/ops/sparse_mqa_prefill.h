@@ -48,4 +48,20 @@ void sparse_mqa_prefill(const Tensor& query, const Tensor& old_window, const Ten
                         cudaStream_t stream, SparseMqaPrecision precision = SparseMqaPrecision::fp64,
                         bool fp64_partitioned = false);
 
+/**
+ * sparse_mqa_prefill for query columns first..first+T-1 of a chunk: query/out [D,H,T],
+ * selected [K,T] and selected_counts [T] hold only those columns, chunk_kv [D,first+T] holds
+ * the chunk's columns 0..first+T-1 (at least every one a tile column attends). Column t has
+ * global position begin+first+t; every other rule, and every column's arithmetic, is that of
+ * sparse_mqa_prefill over the whole chunk (bitwise the same output column).
+ */
+void sparse_mqa_prefill_tile(const Tensor& query, const Tensor& old_window,
+                             const Tensor& chunk_kv, std::int32_t begin, std::int32_t first,
+                             const Tensor& sinks, std::int32_t window_size,
+                             const Tensor* compressed, const Tensor* selected,
+                             const Tensor* selected_counts, float scale, Tensor& out,
+                             cudaStream_t stream,
+                             SparseMqaPrecision precision = SparseMqaPrecision::fp64,
+                             bool fp64_partitioned = false);
+
 }
