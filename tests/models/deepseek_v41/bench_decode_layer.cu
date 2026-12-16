@@ -1394,6 +1394,8 @@ int main(int argc, char** argv) {
                 check(cudaEventRecord(e1, bench.stream), "r");
                 check(cudaEventSynchronize(e1), "s");
                 check(cudaEventElapsedTime(&ref_ms, e0, e1), "t");
+                Tensor ref2(bench.d.get(std::size_t(weight->n) * T * 4), DType::FP32, {weight->n, T});
+                ops::projection_fp32(input, *weight, ref2, bench.stream);
                 if (!prefill::gguf_gemm(input, *weight, got, bench.stream)) { throw std::runtime_error("gemm not served"); }
                 check(cudaEventRecord(e0, bench.stream), "r");
                 for (int rep = 0; rep < 5; ++rep) { (void)prefill::gguf_gemm(input, *weight, got, bench.stream); }
@@ -1404,8 +1406,21 @@ int main(int argc, char** argv) {
                 std::vector<float> a(std::size_t(weight->n) * T), b(a.size());
                 check(cudaMemcpy(a.data(), ref.data, a.size() * 4, cudaMemcpyDeviceToHost), "d");
                 check(cudaMemcpy(b.data(), got.data, b.size() * 4, cudaMemcpyDeviceToHost), "d");
-                std::size_t differ = 0;
-                for (std::size_t i = 0; i < a.size(); ++i) { differ += std::memcmp(&a[i], &b[i], 4) != 0; }
+                std::size_t differ = 0, unstable = 0, first_bad = SIZE_MAX;
+                std::vector<float> a2(a.size());
+                check(cudaMemcpy(a2.data(), ref2.data, a2.size() * 4, cudaMemcpyDeviceToHost), "d");
+                for (std::size_t i = 0; i < a.size(); ++i) {
+                    const bool bad = std::memcmp(&a[i], &b[i], 4) != 0;
+                    differ += bad;
+                    if (bad && first_bad == SIZE_MAX) { first_bad = i; }
+                    unstable += std::memcmp(&a[i], &a2[i], 4) != 0;
+                }
+                std::printf("   ref-vs-ref2 unstable=%zu", unstable);
+                if (first_bad != SIZE_MAX) {
+                    std::printf(" first diff #%zu (token %zu row %zu): ref %.9g ref2 %.9g got %.9g", first_bad,
+                                first_bad / weight->n, first_bad % weight->n, a[first_bad], a2[first_bad], b[first_bad]);
+                }
+                std::printf("\n");
                 std::printf("gemm %-11s N=%6d K=%6d T=%d  differ=%zu  linear_dispatch %.3f ms  gemm %.3f ms (%.1f us/col)\n",
                             name, weight->n, weight->k, T, differ, ref_ms, got_ms, got_ms * 1e3 / T);
             }
@@ -1434,6 +1449,8 @@ int main(int argc, char** argv) {
                 check(cudaEventRecord(e1, bench.stream), "r");
                 check(cudaEventSynchronize(e1), "s");
                 check(cudaEventElapsedTime(&ref_ms, e0, e1), "t");
+                Tensor ref2(bench.d.get(std::size_t(weight->n) * T * 4), DType::FP32, {weight->n, T});
+                ops::projection_fp32(input, *weight, ref2, bench.stream);
                 if (!prefill::direct_gemm(input, *weight, got, bench.stream)) {
                     std::printf("direct %-11s not served (qtype %d)\n", name, int(weight->qtype));
                     continue;
@@ -1447,8 +1464,21 @@ int main(int argc, char** argv) {
                 std::vector<float> a(std::size_t(weight->n) * T), b(a.size());
                 check(cudaMemcpy(a.data(), ref.data, a.size() * 4, cudaMemcpyDeviceToHost), "d");
                 check(cudaMemcpy(b.data(), got.data, b.size() * 4, cudaMemcpyDeviceToHost), "d");
-                std::size_t differ = 0;
-                for (std::size_t i = 0; i < a.size(); ++i) { differ += std::memcmp(&a[i], &b[i], 4) != 0; }
+                std::size_t differ = 0, unstable = 0, first_bad = SIZE_MAX;
+                std::vector<float> a2(a.size());
+                check(cudaMemcpy(a2.data(), ref2.data, a2.size() * 4, cudaMemcpyDeviceToHost), "d");
+                for (std::size_t i = 0; i < a.size(); ++i) {
+                    const bool bad = std::memcmp(&a[i], &b[i], 4) != 0;
+                    differ += bad;
+                    if (bad && first_bad == SIZE_MAX) { first_bad = i; }
+                    unstable += std::memcmp(&a[i], &a2[i], 4) != 0;
+                }
+                std::printf("   ref-vs-ref2 unstable=%zu", unstable);
+                if (first_bad != SIZE_MAX) {
+                    std::printf(" first diff #%zu (token %zu row %zu): ref %.9g ref2 %.9g got %.9g", first_bad,
+                                first_bad / weight->n, first_bad % weight->n, a[first_bad], a2[first_bad], b[first_bad]);
+                }
+                std::printf("\n");
                 std::printf("direct %-11s N=%6d K=%6d T=%d in=%s differ=%zu  direct %.3f ms  gemm %.3f ms (%.1f us/col)\n",
                             name, weight->n, weight->k, T, dtype == DType::FP32 ? "f32" : "bf16", differ,
                             ref_ms, got_ms, got_ms * 1e3 / T);

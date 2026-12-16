@@ -213,6 +213,9 @@ Options parse_options(int argc, char** argv) {
             options.engine.expert_state_path = std::string(value);
         } else if (key == "--ram-reserve-mib") {
             options.engine.ram_headroom_bytes = std::uint64_t(positive(value)) << 20;
+        } else if (key == "--vram-headroom-mib") {
+            // Per-device VRAM kept free beyond the expert pool (prefill scratch); default 1024.
+            options.engine.vram_headroom_bytes = std::uint64_t(positive(value)) << 20;
         } else if (key == "--output") {
             options.output = std::string(value);
         } else if (key == "--max-tokens") {

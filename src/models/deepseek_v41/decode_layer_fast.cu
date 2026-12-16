@@ -548,7 +548,7 @@ __global__ void __launch_bounds__(kMqaWarps * 32, 1) mqa_kernel(MqaArgs args) {
 #pragma unroll
             for (int part = 0; part < 16; ++part) {
                 const float value = __bfloat162float(values[b][part]);
-                dot += query[part] * value;
+                dot = __fmaf_rn(query[part], value, dot); // reference: FFMA chain from 0
             }
             score[b] = __shfl_sync(0xffffffffu, warp_sum(dot), 0) * args.scale;
         }
@@ -558,12 +558,17 @@ __global__ void __launch_bounds__(kMqaWarps * 32, 1) mqa_kernel(MqaArgs args) {
             const float next_maximum = fmaxf(maximum, score[b]);
             const float old_mass     = expf(maximum - next_maximum);
             const float new_mass     = expf(score[b] - next_maximum);
-            mass                     = mass * old_mass + new_mass;
+            mass                     = __fmaf_rn(mass, old_mass, new_mass);
             maximum                  = next_maximum;
+            // The reference's compiled contraction (attention_partitioned_fp32_kernel<8> SASS):
+            // FMUL new_mass * value, then FFMA accumulator * old_mass + that product. Left to
+            // nvcc, this kernel contracted it the other way (FMUL accumulator * old_mass, FFMA
+            // value * new_mass + that), a 1-ulp difference on real data.
 #pragma unroll
             for (int part = 0; part < 16; ++part) {
                 const float value = __bfloat162float(values[b][part]);
-                accumulator[part] = accumulator[part] * old_mass + new_mass * value;
+                accumulator[part] =
+                    __fmaf_rn(accumulator[part], old_mass, __fmul_rn(new_mass, value));
             }
         }
     }
@@ -580,7 +585,7 @@ __global__ void __launch_bounds__(kMqaWarps * 32, 1) mqa_kernel(MqaArgs args) {
         float mass_all = 0;
         for (int part = 0; part < kMqaWarps; ++part) {
             weights[part] = expf(maxima[part] - maximum_all);
-            mass_all += denominators[part] * weights[part];
+            mass_all = __fmaf_rn(denominators[part], weights[part], mass_all);
         }
         denominator = mass_all;
     }
@@ -588,7 +593,7 @@ __global__ void __launch_bounds__(kMqaWarps * 32, 1) mqa_kernel(MqaArgs args) {
     for (int feature = t; feature < kMqaWidth; feature += kMqaWarps * 32) {
         float numerator = 0;
         for (int part = 0; part < kMqaWarps; ++part) {
-            numerator += partial[part][feature] * weights[part];
+            numerator = __fmaf_rn(partial[part][feature], weights[part], numerator);
         }
         const auto value = __float2bfloat16_rn(numerator / denominator);
         if constexpr (Epilogue) {
