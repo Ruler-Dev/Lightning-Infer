@@ -443,7 +443,29 @@ void conversation(Program& program, MtpHead& head, const frontend::Tekken& tekke
         const auto start = Clock::now();
         if (!suffix.empty()) { program.prefill(suffix); }
         const double prefill = std::chrono::duration<double>(Clock::now()-start).count();
-        if (live < 0) { program.save_prefix(); }
+        // Audit the first hot window against serial for all policies. The
+        // live reply below still runs to natural EOS or the task limit.
+        // Rotate trial order across turns to avoid a fixed thermal advantage.
+        std::vector<int> audit_ids;
+        if (live < 0 || all) { program.save_prefix(); }
+        if (live >= 0 && all) {
+            std::vector<int> modes;
+            for (int j=0; j<=bench::HybridGate; ++j) {
+                if (j != bench::Spin) { modes.push_back(j); }
+            }
+            std::rotate(modes.begin(), modes.begin() + (turn-1)%modes.size(), modes.end());
+            for (const int j : modes) {
+                const auto probe = generate(program, j ? &head : nullptr, history, eos, std::min(limit,128),
+                                            1, static_cast<bench::Policy>(j), true);
+                if (audit_ids.empty()) { audit_ids = probe.ids; }
+                const bool equal = probe.ids==audit_ids;
+                std::cout << artifact::Json{{"turn",turn},{"probe",bench::names[j]},{"n",probe.ids.size()},
+                    {"seconds",probe.seconds},{"accepted",probe.accepted},{"pairs",probe.pairs},
+                    {"join_ms",probe.join_ms},{"match",equal},{"ids",probe.ids}}.dump() << std::endl;
+                if (!equal) { throw std::runtime_error("warm policy probe mismatch"); }
+            }
+            program.restore_prefix();
+        }
         std::vector<int> expected;
         std::vector<std::uint32_t> routes;
         for (int i = 0; i <= bench::HybridGate; ++i) {
@@ -453,7 +475,8 @@ void conversation(Program& program, MtpHead& head, const frontend::Tekken& tekke
             const auto& c = program.counters();
             const auto counts = program.route_counts();
             if (!i || live >= 0) { expected = trial.ids; routes.assign(counts.begin(),counts.end()); }
-            const bool match = expected == trial.ids;
+            const bool match = expected == trial.ids && trial.ids.size() >= audit_ids.size() &&
+                std::equal(audit_ids.begin(), audit_ids.end(), trial.ids.begin());
             // Accepted EOS may already be in the speculative KV. It is
             // otherwise consumed as part of the next incremental prefill.
             const auto last = history.size() + trial.ids.size();
@@ -464,7 +487,7 @@ void conversation(Program& program, MtpHead& head, const frontend::Tekken& tekke
             const bool thinking = low || trial.ids.front() == tekken.special_id("[THINK]");
             const auto answer = !thinking ? trial.ids.begin() : closed == trial.ids.end() ? closed : closed+1;
             const auto answer_tokens = std::count_if(answer, trial.ids.end(), [&](int id) { return id != eos; });
-            artifact::Json row{{"turn",turn},{"answer_tokens",answer_tokens},{"reasoning_closed",!thinking || closed!=trial.ids.end()},{"mode",bench::names[i]},{"prompt",history.size()},
+            artifact::Json row{{"turn",turn},{"audit_tokens",audit_ids.size()},{"answer_tokens",answer_tokens},{"reasoning_closed",!thinking || closed!=trial.ids.end()},{"mode",bench::names[i]},{"prompt",history.size()},
                 {"delta",suffix.size()},{"prefill_s",prefill},{"tokens",trial.ids.size()},{"seconds",trial.seconds},
                 {"tps",trial.ids.size()/trial.seconds},{"match",live >= 0 || !i ? artifact::Json(nullptr) : artifact::Json(match)},{"accepted",trial.accepted},{"pairs",trial.pairs},
                 {"lookup_hits",trial.lookup_hits},{"cpu_ms",trial.cpu_ms},{"join_ms",trial.join_ms},{"router_ms",trial.router_ms},
