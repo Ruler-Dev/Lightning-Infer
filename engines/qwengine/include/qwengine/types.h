@@ -98,6 +98,7 @@ struct EngineOptions {
     int drafter_device                 = -1;
     int vision_device                  = -1;
     std::uint32_t max_context          = 131072;  // 0 = auto-size from free VRAM
+    std::uint32_t max_running = 1;  // independent CUDA runtimes sharing target weights
     std::uint32_t max_pending_requests = 8;
     std::uint32_t pending_timeout_ms   = 30000;
     std::uint32_t prefill_chunk        = 4096;

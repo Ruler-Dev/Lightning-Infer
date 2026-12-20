@@ -220,3 +220,26 @@ QWENGINE_LOOP_DIR=/path/to/loop-adapter QWENGINE_LOOP_DEPTH=3 qwengine restart
 - **Community Contributors:** [@SSHdotCodes](https://github.com/SSHdotCodes) (PR #1 Vision, PR #17 GDN), [@patp](https://github.com/patp) (PR #2 DGX Spark), [@monsterlag](https://github.com/monsterlag) (PR #4 Prefill), [@saddestmartian](https://github.com/saddestmartian) (PRs #8, #9, #10 DMTP, #11, #12, #15), [@challi1337](https://github.com/challi1337) (PR #20), [@vrijsinghani](https://github.com/vrijsinghani) (PR #22 Tool-call recovery)
 
 Released under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for third-party attributions.
+
+## Windows fork · concurrent text streams
+
+The default is one worker. For independent text generation, start the server with
+`--max-running 10 --ctx 32768 --prefill-chunk 64 --spec none --no-vision --snapshots 1 --max-pending 16 --kv k8v4`.
+Omit draft, loop and disk KV paths. On a 24 GiB GPU set `QWENGINE_EMBED_VRAM=0`
+and `QWENGINE_PLE_PREWARM=0` for the tested profile. The queue is shared. Each
+worker owns CUDA streams, graphs, sampling, recurrent state, KV and prefix history.
+Target weights are loaded once. Follow-up requests may land on a different worker
+and recompute the prefix. This is concurrent execution with independent kernel
+launches. It does not fuse requests into a single matrix multiply.
+
+Context is **per worker**. KV grows on demand on the target GPU. Check memory
+before scaling up. Ten short requests do not validate ten full windows.
+On the PRO 4000, ten 256-token completions with short coding prompts reached
+188.95 aggregate output tokens/s at 32k configured per worker. All ten decoded
+texts and lengths matched isolated greedy requests. Speculative single-stream
+decode can still win on aggregate throughput.
+
+With the server running, use `python tests/parallel_streams.py --clients 10`
+to compare serial and simultaneous responses, including reasoning text. The
+overlap check uses first and last streamed text times and requires usage events.
+It measures client-visible concurrency, not simultaneous kernel residency.

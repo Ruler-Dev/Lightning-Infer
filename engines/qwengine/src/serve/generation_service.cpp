@@ -101,7 +101,7 @@ private:
 GenerationService::GenerationService(ServeOptions options) : options_(std::move(options)) {
     engine_           = std::make_unique<qwengine::Engine>(options_.engine);
     request_capacity_ = std::make_shared<RequestCapacity>(
-        1U + static_cast<std::size_t>(options_.engine.max_pending_requests));
+        options_.engine.max_running + static_cast<std::size_t>(options_.engine.max_pending_requests));
 }
 
 std::shared_ptr<RequestLifetime>

@@ -18,7 +18,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --port N                  port (default 8002)\n"
            "  --api-key KEY             require 'Authorization: Bearer KEY' (or 'x-api-key: KEY')\n"
            "  --model-id ID             public model id (default qwen4-35b-a3b)\n"
-           "  --max-pending N           queued requests besides the active one (default 8)\n"
+           "  --max-running N           independent text streams (1-10, default 1, explicit ctx, no vision/spec, one snapshot)\n"
+           "  --max-pending N           additional queued requests (default 8)\n"
            "  --pending-timeout-ms N    queue wait limit (default 30000)\n"
            "  --max-request-mib N       request body limit (default 64)\n"
            "  --default-max-tokens N    output limit when the client omits one (default " +
@@ -73,6 +74,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             if (options.model_id.empty()) {
                 throw std::invalid_argument("--model-id must not be empty");
             }
+        } else if (arg == "--max-running") {
+            options.engine.max_running = static_cast<std::uint32_t>(
+                parse_nonnegative_int(value("--max-running"), "max-running"));
         } else if (arg == "--max-pending") {
             options.engine.max_pending_requests =
                 static_cast<std::uint32_t>(parse_nonnegative_int(value("--max-pending"),
