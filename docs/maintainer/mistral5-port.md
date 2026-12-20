@@ -1273,3 +1273,36 @@ from 25.42 to 22.80 ms/token. Host join stayed at 22.92 ms/token.
 Both counters are host wall intervals. This leaves 58.80 ms/token total
 against the 25 ms target. Even eliminating the entire measured host join
 in isolation would leave 35.88 ms/token with all other costs unchanged.
+
+### Full serial quality check and longer history proposals
+
+Ran the same binary and fixed-placement profile with --live serial. The
+head remains allocated so the serial run has the same target capacity.
+The serial generator never asks it for proposals. All 15 turns, prompt
+boundaries and 47,756 greedy IDs matched hybridgate with paired load 1.
+This verifies exact greedy output on this fixture, including reasoning
+and EOS. It says nothing about code correctness, sampling or 256k quality.
+
+| mode | seconds with swaps | tok/s | turns 6-15 | with prefill |
+|---|---:|---:|---:|---:|
+| serial | 3656.54 | 13.060 | 13.045 | 12.961 |
+| hybridgate load 0 | 2946.72 | 16.206 | 16.345 | 16.049 |
+| hybridgate load 1 | 2807.94 | 17.007 | 17.168 | 16.836 |
+
+The full hybrid path won all 15 turns versus serial, saving 848.60 s
+(+30.22% throughput). Serial router wait and host join were 37.75 and
+23.65 ms per token. This is one full session per mode. Repetition and
+thermal variance remain open. The hybrid combines MTP and history lookup.
+
+Replayed serial IDs using bench/replay-suffix.py with minimum suffixes
+1, 2, 3, 4, 6, 8 and widths 2, 3, 4, 6, 8, 16 including the bonus token.
+Only committed assistant tokens are visible, including reasoning. No
+user text, MTP or future target tokens enter proposals. Truncate at the
+128-token swap boundary. The minimum length of one won on tokens per
+pass at every width, with 1.347, 1.492, 1.571, 1.649, 1.686 and 1.734.
+At width 16 the replay accepted 20,215 out of 329,247 proposed IDs.
+Even pricing a wide verification at one average serial step gives only
+22.644 tok/s under this cost model. This is a projection, not a GPU
+measurement or a bound on learned drafts. Defer a history-only wide
+verifier. A 40 tok/s result at the same per-pass cost would require
+over 3.06 tokens per pass, or a substantial reduction in pass latency.

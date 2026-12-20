@@ -91,3 +91,8 @@ turn counts, warm records, reasoning closure, answer presence and EOS.
 Matching IDs and prompt lengths cannot detect a change of fixture with
 the same token lengths. Keep the fixture and initial placement fixed.
 Omit --complete to inspect unfinished runs.
+
+After validating a full serial session, run
+`python replay-suffix.py serial.jsonl` for a causal history-only sweep.
+The ideal rate assumes constant serial pass cost regardless of width.
+Use it to screen proposals before implementing a GPU verifier.
