@@ -20,6 +20,8 @@ namespace infernix::models::mistral5::kernels {
 void matvec_q8_0(const void* weight, int rows, int cols, const float* x, float* out, cudaStream_t stream);
 // Two contiguous input vectors and two contiguous outputs, sharing one weight matrix.
 void matvec_q8_0_pair(const void* weight, int rows, int cols, const float* x, float* out, cudaStream_t stream);
+void matvec_q8_0_pair_variant(const void* weight, int rows, int cols, const float* x, float* out, cudaStream_t stream,
+                              int variant);
 // Benchmark only. Contiguous int8 codes followed by the original FP16 scales.
 void matvec_q8_0_pair_planes(const void* weight, int rows, int cols, const float* x, float* out, cudaStream_t stream);
 void matvec_q8_0_candidate(const void* weight, int rows, int cols, const float* x, float* out, cudaStream_t stream);

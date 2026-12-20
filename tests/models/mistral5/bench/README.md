@@ -10,7 +10,7 @@ comparison. Check the context budget before interpreting partial runs.
 ```text
 infernix_mistral5_mtp_test FLASH --placement ROUTES --conversation jobqueue-extended.json --live hybridgate --turn-warm 48
 infernix_mistral5_mtp_test FLASH --placement ROUTES --conversation jobqueue-extended.json --live serial --turn-warm 48
-python analyze-session.py serial.jsonl hybridgate.jsonl
+python analyze-session.py --complete jobqueue-extended.json serial.jsonl hybridgate.jsonl
 ```
 
 Redirect stdout to the named JSONL files and stderr to separate logs.
@@ -53,6 +53,7 @@ environment variables for the tested configuration before model load.
 
 ```text
 INFERNIX_M5_BATCH_WARM=1
+INFERNIX_M5_PAIR_LOAD=1
 INFERNIX_M5_FUSE_UP=1
 INFERNIX_M5_IQ2_GATHER=2
 INFERNIX_M5_Q2_WIDE=5
@@ -77,3 +78,16 @@ strategies with the original schedule. Analyze stderr with fence-sweep.py.
 The default is 0. Modes 1 and 2 query and synchronize the stream. Modes
 3 to 6 record a CUDA event, optionally query, synchronize or poll it.
 Only complete groups of seven windows enter the comparison.
+
+Set INFERNIX_M5_PAIR_LOAD to 0 for the original paired Q8_0 kernel.
+Mode 1 reads activations as float4. Mode 2 reads aligned 16-byte weight
+vectors. Modes 3 through 6 combine both changes with 8, 4, 12 and 16
+rows per block. The scalar path handles misaligned inputs and widths
+outside the vectorized layout. Use the same binary for the serial run,
+changing only --live hybridgate to --live serial.
+
+Use --complete with the original fixture for final comparisons. It checks
+turn counts, warm records, reasoning closure, answer presence and EOS.
+Matching IDs and prompt lengths cannot detect a change of fixture with
+the same token lengths. Keep the fixture and initial placement fixed.
+Omit --complete to inspect unfinished runs.

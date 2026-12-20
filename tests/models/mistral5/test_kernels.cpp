@@ -104,6 +104,28 @@ bool check(const Format& f, int rows, int cols, std::mt19937_64& rng) {
             throw std::runtime_error(std::string(f.name) + " differs from serial Q8_0");
         }
     }
+    if (f.run == kernels::matvec_q8_0_pair && cols%256==0) {
+        std::vector<float> trial(got.size());
+        for (int mode=0; mode<=6; ++mode) {
+            const auto run = [&] {
+                kernels::matvec_q8_0_pair_variant(weight,rows,cols,static_cast<float*>(dx),static_cast<float*>(dout),nullptr,mode);
+            };
+            run();
+            CUDA_CHECK(cudaMemcpy(trial.data(),dout,trial.size()*sizeof(float),cudaMemcpyDeviceToHost));
+            if (std::memcmp(trial.data(),got.data(),trial.size()*sizeof(float))) {
+                throw std::runtime_error("Q8 pair vector load differs from verified reference");
+            }
+            double timing[5];
+            for (double& value : timing) {
+                const auto start = std::chrono::steady_clock::now();
+                for (int i=0; i<20; ++i) { run(); }
+                CUDA_CHECK(cudaStreamSynchronize(nullptr));
+                value = std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count()/20;
+            }
+            std::sort(std::begin(timing),std::end(timing));
+            std::cout << "pair load " << mode << " " << rows << "x" << cols << " us " << timing[2] << '\n';
+        }
+    }
     if (planes) { CUDA_CHECK(cudaMemcpy(weight, packed.data(), bytes, cudaMemcpyHostToDevice)); }
     double best = 1e9;
     for (int repeat = 0; repeat < 5; ++repeat) {

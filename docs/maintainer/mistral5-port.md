@@ -1231,3 +1231,45 @@ the original, query, stream wait, record, record/query, event wait and
 poll modes gave 16.614, 16.550, 16.152, 16.162, 16.252, 16.442, 16.288
 tok/s respectively excluding warm transfers. Keep the original schedule.
 Waiting early moves cost between counters and does not improve throughput.
+
+### Paired Q8_0 decode loads (2026-12-20)
+
+Keep the FP32 accumulation order, warp tree and group order. Compare
+six aligned load schedules with the scalar kernel. Each entry below is
+the geometric mean of per-shape elapsed time divided by the control.
+Ten shapes per GPU, including a partial row tile and a 22528-wide input,
+five batches of 20 calls per shape, median elapsed time. All variants
+matched the verified control bitwise on both cards. The control checks
+serial Q8_0 and the independent FP64 reference.
+
+| INFERNIX_M5_PAIR_LOAD | vector reads | rows | PRO 4000 | 5080 |
+|---|---|---:|---:|---:|
+| 0 | neither | 8 | 1.000 | 1.000 |
+| 1 | activations | 8 | 0.714 | 0.692 |
+| 2 | weights | 8 | 1.093 | 1.079 |
+| 3 | both | 8 | 0.740 | 0.740 |
+| 4 | both | 4 | 0.808 | 0.787 |
+| 5 | both | 12 | 0.732 | 0.693 |
+| 6 | both | 16 | 0.755 | 0.734 |
+
+Select mode 1 in the fixed-placement profile. The combined loads were
+less consistent. Weight vectorization alone regressed on average. Keep
+the original fallback for other layouts and the environment switch for
+other GPUs.
+
+One full 15-turn comparison per configuration, same 1875/791 placement,
+32 MTP slots, 128-token prefill chunk, hybridgate, 48 promotions per
+boundary and original CPU join. Mode 1 won on every turn. Including
+promotions, elapsed time fell from 2946.72 to 2807.94 seconds, or 16.206
+to 17.007 tok/s (+4.94%). Turns 6 through 15 reached 17.168 tok/s and
+the full conversation including incremental prefill reached 16.836.
+The 366 complete 128-token windows exclude the following swaps. Of these
+41 reached 20 tok/s versus two previously. Peak 21.337 tok/s.
+
+All 47,756 greedy IDs (18,719 answer tokens), predictor routes and upload
+counts matched. Each turn emitted EOS. The hybrid accepted 19,031 of
+24,165 proposals. Router wait including outstanding device work fell
+from 25.42 to 22.80 ms/token. Host join stayed at 22.92 ms/token.
+Both counters are host wall intervals. This leaves 58.80 ms/token total
+against the 25 ms target. Even eliminating the entire measured host join
+in isolation would leave 35.88 ms/token with all other costs unchanged.
