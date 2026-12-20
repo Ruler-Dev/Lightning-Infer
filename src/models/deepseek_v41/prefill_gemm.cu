@@ -15,7 +15,7 @@
 namespace infernix::models::deepseek_v41::prefill {
 namespace {
 
-constexpr int kRows = 16, kTokens = 16, kThreads = 256, kRowsPerGroup = kRows / 4;
+constexpr int kRows = 16, kTokens = 16, kThreads = 256;
 
 template <class Input>
 __device__ __forceinline__ float activation(Input value) {
@@ -26,56 +26,67 @@ __device__ __forceinline__ float activation(Input value) {
     }
 }
 
-// CTA: 4 groups of 64 virtual lanes; group g owns rows 4g..4g+3 of the 16-row tile for all 16
-// tokens of the tile; lane v of a group accumulates exactly what lane v of linear_kernel does.
-template <class Input>
+// Four groups of 64 lanes. Trading rows for tokens keeps 64 accumulators
+// per lane and doubles Q5_K reuse without changing any lane chain.
+template <class Input, int Rows = kRows, int Tokens = kTokens, bool Q5 = false>
 __global__ void __launch_bounds__(kThreads)
     gemm_kernel(QType format, const unsigned char* __restrict__ encoded, const Input* __restrict__ input,
-                float* __restrict__ out, int rows, int columns, int tokens, int block_bytes,
-                int block_elements) {
-    __shared__ float decoded[kRows][256];
-    __shared__ float x[kTokens][256];
-    __shared__ float halves[2][kRows][kTokens]; // [warp half][row][token]
+                float* __restrict__ out, int rows, int columns, int tokens, int bytes,
+                int elements) {
+    constexpr int rows_per_group = Rows / 4;
+    static_assert(Rows * Tokens == kThreads && Rows % 4 == 0);
+    const int block_elements = Q5 ? 256 : elements;
+    const int block_bytes = Q5 ? int(sizeof(block_q5_K)) : bytes;
+    // Each z slice owns contiguous weight rows and a slice of each token.
+    const auto input_pitch = std::size_t(columns) * (Q5 ? gridDim.z : 1);
+    const auto output_pitch = std::size_t(rows) * (Q5 ? gridDim.z : 1);
+    input += std::size_t(Q5 ? blockIdx.z : 0) * columns;
+    out += std::size_t(Q5 ? blockIdx.z : 0) * rows;
+    __shared__ float decoded[Rows][256];
+    __shared__ float x[Tokens][256];
+    __shared__ float halves[2][Rows][Tokens]; // [warp half][row][token]
     const int t = threadIdx.x, lane = t % 64, group = t / 64;
-    const int row0 = blockIdx.x * kRows, token0 = blockIdx.y * kTokens;
+    const int row0 = blockIdx.x * Rows, token0 = blockIdx.y * Tokens;
     const auto row_bytes = static_cast<std::size_t>(columns / block_elements) * block_bytes;
-    float acc[kRowsPerGroup][kTokens];
+    encoded += std::size_t(Q5 ? blockIdx.z : 0) * rows * row_bytes;
+    float acc[rows_per_group][Tokens];
 #pragma unroll
-    for (int r = 0; r < kRowsPerGroup; ++r) {
+    for (int r = 0; r < rows_per_group; ++r) {
 #pragma unroll
-        for (int k = 0; k < kTokens; ++k) { acc[r][k] = 0.0F; }
+        for (int k = 0; k < Tokens; ++k) { acc[r][k] = 0.0F; }
     }
     for (int start = 0; start < columns; start += block_elements) {
         // decode the 16 rows' blocks (4 per group, decode_lane with this lane index)
 #pragma unroll
-        for (int r = 0; r < kRowsPerGroup; ++r) {
-            const int local = group * kRowsPerGroup + r, row = row0 + local;
+        for (int r = 0; r < rows_per_group; ++r) {
+            const int local = group * rows_per_group + r, row = row0 + local;
             if (row < rows) {
                 const auto* source = encoded + std::size_t(row) * row_bytes +
                                      std::size_t(start / block_elements) * block_bytes;
-                ::infernix::ops::gguf::device::decode_lane(format, source, decoded[local], lane);
+                ::infernix::ops::gguf::device::decode_lane(
+                    Q5 ? QType::GGUF_Q5_K : format, source, decoded[local], lane);
             } else if (lane < block_elements) {
                 for (int value = lane; value < block_elements; value += 64) {
                     decoded[local][value] = 0.0F;
                 }
             }
         }
-        for (int i = t; i < kTokens * block_elements; i += kThreads) {
+        for (int i = t; i < Tokens * block_elements; i += kThreads) {
             const int k = i / block_elements, value = i % block_elements, token = token0 + k;
             x[k][value] = token < tokens
-                              ? activation(input[std::size_t(token) * columns + start + value])
+                              ? activation(input[std::size_t(token) * input_pitch + start + value])
                               : 0.0F;
         }
         __syncthreads();
         for (int value = lane; value < block_elements; value += 64) {
-            float xv[kTokens];
+            float xv[Tokens];
 #pragma unroll
-            for (int k = 0; k < kTokens; ++k) { xv[k] = x[k][value]; }
+            for (int k = 0; k < Tokens; ++k) { xv[k] = x[k][value]; }
 #pragma unroll
-            for (int r = 0; r < kRowsPerGroup; ++r) {
-                const float w = decoded[group * kRowsPerGroup + r][value];
+            for (int r = 0; r < rows_per_group; ++r) {
+                const float w = decoded[group * rows_per_group + r][value];
 #pragma unroll
-                for (int k = 0; k < kTokens; ++k) {
+                for (int k = 0; k < Tokens; ++k) {
                     acc[r][k] = __fadd_rn(acc[r][k], __fmul_rn(w, xv[k]));
                 }
             }
@@ -85,28 +96,40 @@ __global__ void __launch_bounds__(kThreads)
     // linear_kernel's reduction: shfl_down 16..1 inside each 32-lane half, then half0 + half1
     const int half = lane / 32, in_half = lane % 32;
 #pragma unroll
-    for (int r = 0; r < kRowsPerGroup; ++r) {
+    for (int r = 0; r < rows_per_group; ++r) {
 #pragma unroll
-        for (int k = 0; k < kTokens; ++k) {
+        for (int k = 0; k < Tokens; ++k) {
             float sum = acc[r][k];
             for (int offset = 16; offset; offset >>= 1) {
                 sum += __shfl_down_sync(0xFFFFFFFFU, sum, offset);
             }
-            if (in_half == 0) { halves[half][group * kRowsPerGroup + r][k] = sum; }
+            if (in_half == 0) { halves[half][group * rows_per_group + r][k] = sum; }
         }
     }
     __syncthreads();
-    for (int i = t; i < kRows * kTokens; i += kThreads) {
-        const int local = i / kTokens, k = i % kTokens, row = row0 + local, token = token0 + k;
+    for (int i = t; i < Rows * Tokens; i += kThreads) {
+        const int local = i / Tokens, k = i % Tokens, row = row0 + local, token = token0 + k;
         if (row < rows && token < tokens) {
-            out[std::size_t(token) * rows + row] = halves[0][local][k] + halves[1][local][k];
+            out[std::size_t(token) * output_pitch + row] = halves[0][local][k] + halves[1][local][k];
         }
     }
 }
 
+void launch_q5(const Tensor& input, const Weight& weight, Tensor& out, int groups,
+               cudaStream_t stream) {
+    constexpr int rows = 8, tokens = 32;
+    const int n = weight.n / groups;
+    const dim3 grid((n - 1) / rows + 1, (input.ne[1] - 1) / tokens + 1, groups);
+    gemm_kernel<__nv_bfloat16, rows, tokens, true><<<grid, kThreads, 0, stream>>>(
+        weight.qtype, static_cast<const unsigned char*>(weight.qdata),
+        static_cast<const __nv_bfloat16*>(input.data), static_cast<float*>(out.data),
+        n, weight.k, input.ne[1], sizeof(block_q5_K), 256);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace
 
-bool gguf_gemm(const Tensor& input, const Weight& weight, Tensor& out, cudaStream_t stream) {
+bool gguf_gemm(const Tensor& input, const Weight& weight, Tensor& out, cudaStream_t stream, bool wide_q5) {
     const auto block = gguf_block_shape(weight.qtype);
     if (!block.elements || block.elements > 256 || weight.layout != QuantLayout::GgufBlocks ||
         !weight.qdata || weight.scales || weight.qhigh || weight.n <= 0 || weight.k <= 0 ||
@@ -121,6 +144,11 @@ bool gguf_gemm(const Tensor& input, const Weight& weight, Tensor& out, cudaStrea
     const int tokens = input.ne[1];
     const dim3 grid((weight.n + kRows - 1) / kRows, (tokens + kTokens - 1) / kTokens);
     if (grid.y > 65535) { return false; }
+    if (wide_q5 && input.dtype == DType::BF16 && weight.qtype == QType::GGUF_Q5_K &&
+        tokens >= 32 && tokens % 32 == 0) {
+        launch_q5(input, weight, out, 1, stream);
+        return true;
+    }
     const auto* encoded = static_cast<const unsigned char*>(weight.qdata);
     if (input.dtype == DType::BF16) {
         gemm_kernel<<<grid, kThreads, 0, stream>>>(
@@ -134,6 +162,25 @@ bool gguf_gemm(const Tensor& input, const Weight& weight, Tensor& out, cudaStrea
             block.elements);
     }
     CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool grouped_output_a(const Tensor& input, const Weight& weight, Tensor& out,
+                      cudaStream_t stream) {
+    constexpr int groups = 8, rank = 1024, width = 4096;
+    constexpr auto bytes = std::size_t(groups) * rank * (width / 256) * sizeof(block_q5_K);
+    if (weight.qtype != QType::GGUF_Q5_K || weight.layout != QuantLayout::GgufBlocks ||
+        weight.n != groups * rank || weight.k != width || weight.payload_bytes != bytes ||
+        !weight.qdata || weight.scales || weight.qhigh ||
+        reinterpret_cast<std::uintptr_t>(weight.qdata) % 4 ||
+        !input.data || input.dtype != DType::BF16 || !input.is_contiguous() ||
+        input.ne[0] != groups * width || input.ne[1] <= 0 || input.ne[1] > 128 ||
+        input.ne[2] != 1 || input.ne[3] != 1 || !out.data || out.dtype != DType::FP32 ||
+        !out.is_contiguous() || out.ne[0] != groups * rank || out.ne[1] != input.ne[1] ||
+        out.ne[2] != 1 || out.ne[3] != 1) {
+        return false;
+    }
+    launch_q5(input, weight, out, groups, stream);
     return true;
 }
 

@@ -1,4 +1,5 @@
 #include "core/decode_graph.h"
+#include "infernix/ops/rotary_tail.h"
 #include "infernix/ops/sparse_mqa_prefill.h"
 #include "ops/op_tester.h"
 #include "ops/sparse_mqa/candidate.h"
@@ -471,6 +472,34 @@ void attention(const Case& config) {
         graph_replay(launch);
         require(actual == from_device<std::uint16_t>(device_out.data(), elements),
                 "prefill graph replay differs bitwise");
+        if (precision == ops::SparseMqaPrecision::fp32 && width == 512 && heads % 2 == 0 &&
+            tokens == 3) {
+            std::vector<float> frequencies(32);
+            for (int i = 0; i < 32; ++i) { frequencies[i] = 1.0F / (i + 1); }
+            auto device_frequency = to_device(frequencies);
+            Tensor frequency(device_frequency.p, DType::FP32, {32});
+            Tensor pos(device_positions.p, DType::I32, {tokens});
+            ops::rotary_tail(output, pos, frequency, 64, true, output, nullptr);
+            cuda_synchronize();
+            const auto rotated = from_device<std::uint16_t>(device_out.data(), elements);
+            cuda_check(cudaMemset(device_out.data(), 0xa5, elements * 2), "reset fused output");
+            graph_replay([&](cudaStream_t stream) {
+                for (int first : {0, 1}) {
+                    const int n = first == 0 ? 1 : tokens - 1;
+                    auto q = input.slice(2, first, n);
+                    auto result = output.slice(2, first, n);
+                    auto prefix = rows.slice(1, 0, first + n);
+                    auto selected = list.slice(1, first, n);
+                    auto counts_view = lengths.slice(0, first, n);
+                    ops::sparse_mqa_prefill_tile(q, old_window, prefix, config.begin, first,
+                        sink_values, config.window, config.slots ? &bank : nullptr,
+                        config.slots ? &selected : nullptr, config.counts ? &counts_view : nullptr,
+                        scale, result, stream, precision, false, &frequency);
+                }
+            });
+            require(rotated == from_device<std::uint16_t>(device_out.data(), elements),
+                    "paired prefill differs from FP32 prefill followed by inverse rotary tail");
+        }
         require(device_out.verify_guards("prefill") == 0 &&
                     device_reference.verify_guards("decode control") == 0 &&
                     device_single.verify_guards("single prefill") == 0,
@@ -541,6 +570,7 @@ int main(int argc, char** argv) {
             {65, 5, 9, 17, 17, 16, 23, true, -1000},
             {65, 3, 35, 17, 17, 16, 23, true},
             {511, 3, 3, 128, 128, 127, 0, false},
+            {512, 64, 3, 128, 128, 127, 0, false},
             {512, 64, 3, 128, 128, 127, 512, false},
             {512, 64, 129, 128, 128, 127, 512, true},
             {512, 64, 257, 128, 128, 255, 512, true},

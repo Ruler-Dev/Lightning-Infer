@@ -2430,3 +2430,42 @@ python tests/models/deepseek_v41/check_prefill_sweep.py PLAN.json RESULTS.jsonl 
 
 Negative tests rejected missing summary, changed ID, reused prefix,
 nonzero CPU rows and a missing chunk.
+
+## 1214 prefill scheduling and kernel sweep, 2026-12-20
+
+Same 8192 prompt IDs, 32 greedy IDs and prefix clearing as above. The
+dsa1-variants.json plan is relative to the tiled 80 MiB staging profile.
+VRAM expert ceilings 18766364672 and 11240734720 bytes, host runtime
+allowance 2516582400 bytes, full residency, 64 MiB context cache, split
+24, chunk 1536, SMS 70. CPU experts disabled in prefill. EM_FULL_DOT=3
+throughout this sweep, including control. All switches below have the
+INFERNIX_DEEPSEEK_PREFILL_ prefix except INFERNIX_DEEPSEEK_EM_FULL_DOT.
+
+* dsa1-20261220-111743. Cold 34.56. Controls 49.79, 49.74, 56.15
+  (pooled 51.72 tok/s). Single observations in tok/s for DIRECT_COLUMNS
+  53.78, Q5 50.29, PAIR_MQA 54.35, EARLY_ENGRAM 58.48, EARLY_UPLOAD
+  54.55, INDEXER_BATCHED 50.91, SKIP_CARRY 56.13, EM_SPAN 8192 46.04,
+  span with BALANCE 48.66. First five together with span and balance
+  63.95. Actual internal partitions 1639+1638+1638+1638+1638+1.
+  A requested span is an upper bound. These observations need repeats.
+  All 14 passes matched each other and pfconfirm on the 32 IDs. No CPU
+  rows or expert storage misses. No full cache or logit comparison.
+* dsa2-20261220-120438, lower VRAM ceilings. Stopped at the RAM guard.
+  Its four completed passes agreed internally but differed from dsa1
+  at generated offset 2, including the control. Exclude from comparisons.
+  The first medium-budget attempt failed during pinned allocation with
+  cudaErrorAlreadyMapped. The 4 GiB guard remains active.
+
+Two-GPU checks covered the sparse MQA FP64 oracle (worst tolerance
+fraction 0.993871), inverse rotary versus separate FP32 attention and
+rotation, projection equality at 33 and 128 columns, grouped output_a,
+Engram and DSpark. The projection benchmark had a default-stream
+initialization race and ignored mismatches. Synchronize before timing
+and fail on differences or instability. Re-run passed on both GPUs.
+Full-dot modes 0..3 matched the grouped expert control. With tile 4 and
+one down row, mode 3 time ratios versus 0 were 0.906 and 0.855
+(geometric mean, 12 shapes on PRO and 5080); single rows can regress.
+These are kernel checks, not independent full-model FP64 verification.
+CPU checks cover the memory planner, scheduling flags, Engram reads,
+expert-major plan and prefix frequency rollback (DSpark sampling only).
+No wall-time speedup claim for the sampler or change to Qwen defaults.

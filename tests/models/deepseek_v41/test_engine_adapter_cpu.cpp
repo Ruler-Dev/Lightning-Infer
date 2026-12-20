@@ -183,6 +183,32 @@ void sampling_and_contract() {
     sampling.top_p = 1;
     const std::array<float, 4> invalid{0, 1, std::numeric_limits<float>::quiet_NaN(), 2};
     rejects([&] { (void)runtime::sample_deepseek_logits(invalid, sampling, frequencies, random); });
+    // Reference the pre-publication histogram rebuilt from the accepted prefix.
+    const std::array<TokenId, 5> prefix{1, 1, 0, 3, 1};
+    const std::vector<std::uint32_t> committed{50000, 0, 2, 0};
+    auto live = committed;
+    auto reference_random = random;
+    sampling.presence_penalty = 0.25F;
+    sampling.frequency_penalty = 0.5F;
+    for (const auto temperature : {0.0F, 0.8F}) {
+        sampling.temperature = temperature;
+        for (std::size_t n = 0; n <= prefix.size(); ++n) {
+            const auto accepted = std::span(prefix).first(n);
+            auto expected = committed;
+            for (const auto id : accepted) { ++expected.at(id); }
+            const auto token = runtime::sample_deepseek_logits(
+                logits, sampling, expected, reference_random);
+            require(runtime::sample_deepseek_prefix(logits, sampling, live, accepted, random) ==
+                        token && random == reference_random && live == committed,
+                    "prefix must preserve selection, RNG and committed frequencies");
+        }
+    }
+    const std::array<TokenId, 3> bad_prefix{1, 1, -1};
+    rejects([&] { (void)runtime::sample_deepseek_prefix(logits, sampling, live, bad_prefix, random); });
+    require(live == committed, "partial prefix rollback");
+    rejects([&] { (void)runtime::sample_deepseek_prefix(invalid, sampling, live, prefix, random); });
+    require(live == committed && random == reference_random, "failed selection rollback");
+
     namespace contract = runtime::deepseek_v41_contract;
     static_assert(!std::is_copy_constructible_v<contract::PendingBatch>);
     contract::PendingBatch source;

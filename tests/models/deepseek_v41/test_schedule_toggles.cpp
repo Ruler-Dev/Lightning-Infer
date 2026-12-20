@@ -160,6 +160,12 @@ int main() {
         const auto parse = [&] { return runtime::deepseek_v41_native_options(engine, read).toggles; };
         require(same(parse(), false, false, false, false, false, false, false, true),
                 "only qualified verification CPU experts default on");
+        require(parse().prefill_em.span == 0, "wide generation spans default off");
+        environment["INFERNIX_DEEPSEEK_PREFILL_EM_SPAN"] = "8192";
+        require(parse().prefill_em.span == 8192 &&
+                    runtime::deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_PREFILL_EM_SPAN"),
+                "expert-major generation span");
+        environment.clear();
         environment["INFERNIX_DEEPSEEK_DECODE_PIPELINE"] = "1";
         require(same(parse(), true, false, true, true, true, true, false, true),
                 "DECODE_PIPELINE enables the sync-free decode set only");

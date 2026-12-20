@@ -923,7 +923,7 @@ struct Bench {
         ops::set_i32_scalar(position_t, p, stream);
     }
     void prefill_project(const Tensor& input, const Weight& weight, Tensor& out) {
-        if (batched && prefill::gguf_gemm(input, weight, out, stream)) { return; }
+        if (batched && prefill::gguf_gemm(input, weight, out, stream, true)) { return; }
         ops::projection_fp32(input, weight, out, stream);
     }
     void prefill_layer(const LayerKind& kind, int begin, int columns) {
@@ -1087,6 +1087,9 @@ struct Bench {
             Tensor group_result(buffer("p_gr", std::size_t(kOLora) * tile * 4), DType::FP32, {kOLora, n});
             Tensor latent(buffer("p_lat", std::size_t(latent_width) * tile * 4), DType::FP32, {latent_width, n});
             timed_group("output_a projection", [&] {
+                if (batched && prefill::grouped_output_a(out, W().o_a, latent, stream)) {
+                    return;
+                }
                 const auto row_bytes = W().o_a.payload_bytes / W().o_a.n;
                 for (int group = 0; group < kOGroups; ++group) {
                     check(cudaMemcpy2DAsync(packed.data, std::size_t(group_width) * 2,
@@ -1504,17 +1507,20 @@ int main(int argc, char** argv) {
                 Tensor input(upload(bench.d, in_b.data(), in_b.size() * 2), DType::BF16, {weight->k, T});
                 Tensor ref(bench.d.get(std::size_t(weight->n) * T * 4), DType::FP32, {weight->n, T});
                 Tensor got(bench.d.get(std::size_t(weight->n) * T * 4), DType::FP32, {weight->n, T});
+                Tensor ref2(bench.d.get(std::size_t(weight->n) * T * 4), DType::FP32, {weight->n, T});
+                // Device::get zeroes memory on the default stream. Finish before
+                // the non-blocking benchmark stream touches the new buffers.
+                check(cudaStreamSynchronize(nullptr), "projection initialization");
                 float ref_ms = 0, got_ms = 0;
                 check(cudaEventRecord(e0, bench.stream), "r");
                 ops::projection_fp32(input, *weight, ref, bench.stream);
                 check(cudaEventRecord(e1, bench.stream), "r");
                 check(cudaEventSynchronize(e1), "s");
                 check(cudaEventElapsedTime(&ref_ms, e0, e1), "t");
-                Tensor ref2(bench.d.get(std::size_t(weight->n) * T * 4), DType::FP32, {weight->n, T});
                 ops::projection_fp32(input, *weight, ref2, bench.stream);
-                if (!prefill::gguf_gemm(input, *weight, got, bench.stream)) { throw std::runtime_error("gemm not served"); }
+                if (!prefill::gguf_gemm(input, *weight, got, bench.stream, true)) { throw std::runtime_error("gemm not served"); }
                 check(cudaEventRecord(e0, bench.stream), "r");
-                for (int rep = 0; rep < 5; ++rep) { (void)prefill::gguf_gemm(input, *weight, got, bench.stream); }
+                for (int rep = 0; rep < 5; ++rep) { (void)prefill::gguf_gemm(input, *weight, got, bench.stream, true); }
                 check(cudaEventRecord(e1, bench.stream), "r");
                 check(cudaEventSynchronize(e1), "s");
                 check(cudaEventElapsedTime(&got_ms, e0, e1), "t");
@@ -1539,6 +1545,41 @@ int main(int argc, char** argv) {
                 std::printf("\n");
                 std::printf("gemm %-11s N=%6d K=%6d T=%d  differ=%zu  linear_dispatch %.3f ms  gemm %.3f ms (%.1f us/col)\n",
                             name, weight->n, weight->k, T, differ, ref_ms, got_ms, got_ms * 1e3 / T);
+                if (differ || unstable) { throw std::runtime_error("projection bit mismatch"); }
+            }
+            if (T <= 128) {
+                constexpr int width = kHeads * kHeadDim, rows = kOGroups * kOLora;
+                const auto host = heavy_floats(std::size_t(width) * T, 1.0F, 103);
+                std::vector<std::uint16_t> bits(host.size());
+                for (std::size_t i = 0; i < bits.size(); ++i) { bits[i] = bf16(host[i]); }
+                Tensor x(upload(bench.d, bits.data(), bits.size() * 2), DType::BF16, {width, T});
+                Tensor got(bench.d.get(rows * T * 4), DType::FP32, {rows, T});
+                Tensor ref(bench.d.get(rows * T * 4), DType::FP32, {rows, T});
+                Tensor packed(bench.d.get(oa.k * T * 2), DType::BF16, {oa.k, T});
+                Tensor part(bench.d.get(kOLora * T * 4), DType::FP32, {kOLora, T});
+                check(cudaStreamSynchronize(nullptr), "grouped initialization");
+                if (!prefill::grouped_output_a(x, w.o_a, got, bench.stream)) {
+                    throw std::runtime_error("grouped output_a not served");
+                }
+                for (int g = 0; g < kOGroups; ++g) {
+                    auto slice = oa;
+                    slice.qdata = static_cast<const std::byte*>(w.o_a.qdata) +
+                                  g * (w.o_a.payload_bytes / kOGroups);
+                    check(cudaMemcpy2DAsync(packed.data, oa.k * 2,
+                        static_cast<std::uint16_t*>(x.data) + g * oa.k, width * 2,
+                        oa.k * 2, T, cudaMemcpyDeviceToDevice, bench.stream), "pack reference");
+                    ops::projection_fp32(packed, slice, part, bench.stream);
+                    check(cudaMemcpy2DAsync(static_cast<float*>(ref.data) + g * kOLora, rows * 4,
+                        part.data, kOLora * 4, kOLora * 4, T, cudaMemcpyDeviceToDevice,
+                        bench.stream), "scatter reference");
+                }
+                check(cudaStreamSynchronize(bench.stream), "output_a reference");
+                std::vector<float> a(rows * T), b(rows * T);
+                check(cudaMemcpy(a.data(), ref.data, a.size() * 4, cudaMemcpyDeviceToHost), "ref");
+                check(cudaMemcpy(b.data(), got.data, b.size() * 4, cudaMemcpyDeviceToHost), "got");
+                if (std::memcmp(a.data(), b.data(), a.size() * 4)) {
+                    throw std::runtime_error("grouped output_a bit mismatch");
+                }
             }
             // exact multi-column native FP32-weight projection vs the direct kernel; the input is
             // FP32 or BF16 with pitched columns (as the prompt slices)
@@ -1559,13 +1600,16 @@ int main(int argc, char** argv) {
                 input.nb[1] = std::int64_t(pitch) * es;
                 Tensor ref(bench.d.get(std::size_t(weight->n) * T * 4), DType::FP32, {weight->n, T});
                 Tensor got(bench.d.get(std::size_t(weight->n) * T * 4), DType::FP32, {weight->n, T});
+                Tensor ref2(bench.d.get(std::size_t(weight->n) * T * 4), DType::FP32, {weight->n, T});
+                // Device::get zeroes memory on the default stream. Finish before
+                // the non-blocking benchmark stream touches the new buffers.
+                check(cudaStreamSynchronize(nullptr), "projection initialization");
                 float ref_ms = 0, got_ms = 0;
                 check(cudaEventRecord(e0, bench.stream), "r");
                 ops::projection_fp32(input, *weight, ref, bench.stream);
                 check(cudaEventRecord(e1, bench.stream), "r");
                 check(cudaEventSynchronize(e1), "s");
                 check(cudaEventElapsedTime(&ref_ms, e0, e1), "t");
-                Tensor ref2(bench.d.get(std::size_t(weight->n) * T * 4), DType::FP32, {weight->n, T});
                 ops::projection_fp32(input, *weight, ref2, bench.stream);
                 if (!prefill::direct_gemm(input, *weight, got, bench.stream)) {
                     std::printf("direct %-11s not served (qtype %d)\n", name, int(weight->qtype));
@@ -1598,6 +1642,7 @@ int main(int argc, char** argv) {
                 std::printf("direct %-11s N=%6d K=%6d T=%d in=%s differ=%zu  direct %.3f ms  gemm %.3f ms (%.1f us/col)\n",
                             name, weight->n, weight->k, T, dtype == DType::FP32 ? "f32" : "bf16", differ,
                             ref_ms, got_ms, got_ms * 1e3 / T);
+                if (differ || unstable) { throw std::runtime_error("projection bit mismatch"); }
             }
             return 0;
         }

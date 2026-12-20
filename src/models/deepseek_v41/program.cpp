@@ -1891,6 +1891,8 @@ struct SegmentExecution {
         const auto columns = std::size_t(c.engram.columns());
         engram_prompt.begin = begin;
         engram_prompt.count = count;
+        engram_prompt.gathers.reserve(c.engram.layers.size());
+        engram_prompt.bytes.reserve(c.engram.layers.size());
         for (const auto layer : c.engram.layers) {
             if (layer < ownership.begin || layer >= ownership.end) { continue; }
             const auto index = std::size_t(c.engram.index(layer));
@@ -1904,12 +1906,9 @@ struct SegmentExecution {
             engram_prompt.layers.push_back(layer);
             engram_prompt.bytes.emplace_back(rows.size() * engram_rows.row_bytes());
             engram_prompt.rows.push_back(std::move(rows));
-        }
-        // Spans into `bytes` stay valid: the vectors are not resized after this point.
-        for (std::size_t slot = 0; slot < engram_prompt.layers.size(); ++slot) {
+            // Start the earliest layer while packing and probing the next layer's cache.
             engram_prompt.gathers.push_back(engram_rows.begin(
-                engram_prompt.layers[slot], engram_prompt.rows[slot], engram_prompt.bytes[slot],
-                engram_workspace));
+                layer, engram_prompt.rows.back(), engram_prompt.bytes.back(), engram_workspace));
         }
     }
 
@@ -2319,7 +2318,8 @@ struct SegmentExecution {
     // projected_values/projected_logits (batched prefill): this column's compressor projections,
     // already computed (prefill::direct_gemm, bitwise the projections of execute).
     void compress(std::uint32_t layer, const Tensor& input, const std::string& prefix,
-                  const Tensor& freq, const Tensor* projected_values = nullptr,
+                  const Tensor& freq, const Tensor& at,
+                  const Tensor* projected_values = nullptr,
                   const Tensor* projected_logits = nullptr) {
         const int ratio = c.compress_ratios[layer];
         auto& state     = layers[layer];
@@ -2331,12 +2331,12 @@ struct SegmentExecution {
         const Weight* gate = ratio == 2 ? &model.weight(prefix + "compressor/gate") : nullptr;
         const CompressorBlock compressor(model.weight(prefix + "compressor/kv"), gate,
                                          vector(prefix + "compressor/norm"), ratio, c.rms_norm_eps);
-        compressor.execute(input, position, sequence, ratio == 2 ? &tail_values : nullptr,
+        compressor.execute(input, at, sequence, ratio == 2 ? &tail_values : nullptr,
                            ratio == 2 ? &tail_logits : nullptr, values,
                            ratio == 2 ? &logits : nullptr, latent, stream(), fast_layer(FastLayerBit::projection_f32),
                            projected_values != nullptr);
         if (ratio == 2) {
-            ops::paired_ring_write(values, logits, position, sequence, source_row, tail_values,
+            ops::paired_ring_write(values, logits, at, sequence, source_row, tail_values,
                                    tail_logits, stream());
             if (verify_undo.recording) { snapshot_verify_tails(layer); }
         }
@@ -2360,7 +2360,8 @@ struct SegmentExecution {
     // projected_query/projected_weights (batched prefill): this column's indexer query and weight
     // projections, already computed (prefill::direct_gemm, bitwise project()).
     void index(std::uint32_t layer, const Tensor& qr, const Tensor& input,
-               const std::string& prefix, const Tensor& freq, Tensor& topk, Tensor& candidates,
+               const std::string& prefix, const Tensor& freq, const Tensor& at,
+               Tensor& topk, Tensor& candidates,
                const Tensor* projected_query = nullptr,
                const Tensor* projected_weights = nullptr) {
         const auto source = c.kv_source_of(layer);
@@ -2375,7 +2376,7 @@ struct SegmentExecution {
                 project(qr, prefix + "indexer/query", query_raw);
             });
         }
-        cast_rotate(query_raw, query, position, freq, c.index_heads);
+        cast_rotate(query_raw, query, at, freq, c.index_heads);
         round(query, ops::BlockFloatRounding::E2M1_E8M0);
         if (!projected_weights) {
             attention_ops.measure("indexer_weights", stream(), [&] {
@@ -2494,12 +2495,12 @@ struct SegmentExecution {
         });
         if (c.kv_source[layer]) {
             attention_ops.measure("compressor", stream(), [&] {
-                compress(layer, input, attention, freq);
+                compress(layer, input, attention, freq, position);
             });
         }
         if (c.index_source[layer]) {
             attention_ops.measure("indexer_total", stream(), [&] {
-                index(layer, qr32, input32, attention, freq, topk, candidates);
+                index(layer, qr32, input32, attention, freq, position, topk, candidates);
             });
         }
         return {input, query, kv};
@@ -3754,6 +3755,14 @@ struct SegmentExecution {
 
     enum class PromptExecutionPhase { Prefill, DecodeVerification };
 
+    bool early_engram_prompt(PromptExecutionPhase phase) const {
+        return options.toggles.prefill_early_engram && phase == PromptExecutionPhase::Prefill &&
+               options.toggles.engram_direct &&
+               std::any_of(c.engram.layers.begin(), c.engram.layers.end(), [&](std::uint32_t layer) {
+                   return layer >= ownership.begin && layer < ownership.end;
+               });
+    }
+
     std::unique_ptr<PromptFrame> prepare_prompt(std::span<const std::int32_t> tokens,
                                                PromptExecutionPhase phase) {
         device.bind_to_current_thread();
@@ -3766,17 +3775,32 @@ struct SegmentExecution {
         }
         frame->begin   = next;
         frame->count   = static_cast<std::uint32_t>(tokens.size());
-        frame->columns = DeviceBuffer(carry.bytes * tokens.size());
+        const bool early = early_engram_prompt(phase);
         frame->hashes.reserve(tokens.size());
         if (verify_undo.recording) {
             verify_undo.histories.clear();
             verify_undo.histories.push_back(history);
         }
+        if (early) {
+            // Advance history once, before enqueueing the per-column embedding work.
+            for (const auto id : tokens) {
+                model.hasher().rows(history, {&id, 1}, hashes);
+                if (verify_undo.recording) { verify_undo.histories.push_back(history); }
+                frame->hashes.push_back(hashes);
+            }
+            engram_direct_reset();
+            engram_prompt_start(frame->begin, frame->count, frame->hashes);
+        }
+        frame->columns = DeviceBuffer(carry.bytes * tokens.size());
         for (std::size_t column = 0; column < tokens.size(); ++column) {
             next = frame->begin + static_cast<std::uint32_t>(column);
-            begin_token(tokens[column]);
-            if (verify_undo.recording) { verify_undo.histories.push_back(history); }
-            frame->hashes.push_back(hashes);
+            if (early) {
+                begin_token(tokens[column], true);
+            } else {
+                begin_token(tokens[column]);
+                if (verify_undo.recording) { verify_undo.histories.push_back(history); }
+                frame->hashes.push_back(hashes);
+            }
             CUDA_CHECK(
                 cudaMemcpyAsync(static_cast<std::byte*>(frame->columns.p) + column * carry.bytes,
                                 carry.p, carry.bytes, cudaMemcpyDeviceToDevice, stream()));
@@ -3853,10 +3877,10 @@ struct SegmentExecution {
             ops::detail::try_gguf_projection_fp32(input, weight, output, stream(), true)) {
             return;
         }
-        // PREFILL_ATTENTION_BATCHED: every weight block decoded once per 16 columns, each output
+        // PREFILL_ATTENTION_BATCHED: every weight block decoded once per 16 or 32 columns, each output
         // bitwise gguf::linear_dispatch (the per-column projection_fp32 below).
         if (!columns && options.toggles.prefill_attention_batched &&
-            prefill::gguf_gemm(input, weight, output, stream())) {
+            prefill::gguf_gemm(input, weight, output, stream(), options.toggles.prefill_q5)) {
             return;
         }
         ops::projection_fp32(input, weight, output, stream());
@@ -3882,10 +3906,9 @@ struct SegmentExecution {
                             std::uint32_t columns, bool store) {
         const auto width = std::size_t(c.hc_mult) * c.hidden_size;
         if (!batch.residuals.p) {
-            batch.residuals = DeviceBuffer(width * prefill_attention_tile_columns * 4);
-            batch.hc_tile   = DeviceBuffer(std::size_t(2 * c.hc_mult + c.hc_mult * c.hc_mult +
-                                                       c.hc_mixes() + c.hc_mult) *
-                                           prefill_attention_tile_columns * 4);
+            const auto sizes = prefill_batched_bytes(c, capacity);
+            batch.residuals = DeviceBuffer(sizes.residuals);
+            batch.hc_tile   = DeviceBuffer(sizes.hc);
         }
         if (columns > prefill_attention_tile_columns) {
             throw std::logic_error("DeepSeek prefill attention: batched tile extent");
@@ -4085,8 +4108,7 @@ struct SegmentExecution {
             const auto tile = std::size_t(prefill_attention_tile_columns);
             const auto index_width = std::size_t(c.index_heads) * c.index_head_dim;
             if (!batch.projected.p) {
-                batch.projected = DeviceBuffer((2 * std::size_t(c.head_dim) + index_width +
-                                                c.index_heads) * tile * 4);
+                batch.projected = DeviceBuffer(prefill_batched_bytes(c, capacity).projected);
             }
             auto* base = static_cast<float*>(batch.projected.p);
             const int n = static_cast<int>(columns);
@@ -4122,24 +4144,51 @@ struct SegmentExecution {
         const bool index_batched = options.toggles.prefill_indexer_batched &&
                                    batched_projections && c.index_source[layer] &&
                                    prompt_batched(batch);
-        for (std::uint32_t local = 0; local < columns; ++local) {
+        // Compressor state lives in layers[], not in the per-token carry. The scalar
+        // indexer only touches topk and candidates. Address those words directly in
+        // the frame and read the absolute position from the tile metadata.
+        const bool scalar_index = c.index_source[layer] && !index_batched;
+        const bool direct = (options.toggles.prefill_direct_columns ||
+                             (options.toggles.prefill_skip_carry && !scalar_index)) &&
+                            prompt_batched(batch) && !verify_undo.recording && !audit && !trace;
+        const auto work = direct && !c.kv_source[layer] && !scalar_index ? 0U : columns;
+        for (std::uint32_t local = 0; local < work; ++local) {
             const auto column = first + local;
             workspace.reset();
             next = frame.begin + column;
-            scalar(token, tokens[column]);
-            scalar(position, next);
-            hashes = frame.hashes[column];
-            prompt_column(frame, column, false);
+            Tensor at = position, selected = topk, mask = candidates;
+            if (direct) {
+                if (options.toggles.prefill_direct_columns) {
+                    at.data = prompt_metadata(batch) + column;
+                } else {
+                    scalar(position, next);
+                }
+                if (scalar_index) {
+                    const auto address = [&](const Tensor& field) {
+                        const auto offset = static_cast<std::byte*>(field.data) -
+                                            static_cast<std::byte*>(carry.p);
+                        return static_cast<std::byte*>(frame.columns.p) +
+                               std::size_t(column) * carry.bytes + offset;
+                    };
+                    selected.data = address(topk);
+                    mask.data = address(candidates);
+                }
+            } else {
+                scalar(token, tokens[column]);
+                scalar(position, next);
+                hashes = frame.hashes[column];
+                prompt_column(frame, column, false);
+            }
             const auto input_column = input.slice(1, local, 1);
             if (c.kv_source[layer]) {
                 attention_ops.measure("compressor", stream(), [&] {
                     if (batched_projections) {
                         const auto values = compressor_values.slice(1, local, 1);
                         const auto logits = compressor_logits.slice(1, local, 1);
-                        compress(layer, input_column, attention, freq, &values,
+                        compress(layer, input_column, attention, freq, at, &values,
                                  c.compress_ratios[layer] == 2 ? &logits : nullptr);
                     } else {
-                        compress(layer, input_column, attention, freq);
+                        compress(layer, input_column, attention, freq, at);
                     }
                 });
             }
@@ -4150,15 +4199,25 @@ struct SegmentExecution {
                     if (batched_projections) {
                         const auto query_column = indexer_query.slice(1, local, 1);
                         const auto weights_column = indexer_weights.slice(1, local, 1);
-                        index(layer, qr32_column, input32_column, attention, freq, topk,
-                              candidates, &query_column, &weights_column);
+                        index(layer, qr32_column, input32_column, attention, freq, at,
+                              selected, mask, &query_column, &weights_column);
                     } else {
-                        index(layer, qr32_column, input32_column, attention, freq, topk,
-                              candidates);
+                        index(layer, qr32_column, input32_column, attention, freq, at,
+                              selected, mask);
                     }
                 });
             }
-            prompt_column(frame, column, true);
+            if (!direct) { prompt_column(frame, column, true); }
+        }
+        // Preserve the last-column postcondition even when this layer had no work.
+        // prompt_index_batched refreshes the carry itself after updating the frame.
+        if (direct && columns) {
+            const auto last = first + columns - 1;
+            next = frame.begin + last;
+            scalar(token, tokens[last]);
+            scalar(position, next);
+            hashes = frame.hashes[last];
+            if (!index_batched) { prompt_column(frame, last, false); }
         }
         if (index_batched) {
             prompt_index_batched(frame, layer, attention, freq, batch, first, columns,
@@ -4174,8 +4233,6 @@ struct SegmentExecution {
     // contract), prefix_block_candidates on the candidate source layer and prefix_topk (both
     // exact selections over the same scores), writing straight into every column's topk /
     // candidate words of the frame. Each column gets exactly its per-column index() results.
-    static constexpr std::uint32_t prefill_indexer_columns = 32;
-
     void prompt_index_batched(PromptFrame& frame, std::uint32_t layer, const std::string& prefix,
                               const Tensor& freq, PromptAttention& batch, std::uint32_t first,
                               std::uint32_t columns, const Tensor& projected_query,
@@ -4187,10 +4244,11 @@ struct SegmentExecution {
         const auto index_width = std::size_t(c.index_heads) * c.index_head_dim;
         const auto blocks = (std::size_t(capacity) + c.candidate_block_size - 1) / c.candidate_block_size;
         if (!batch.index_query.p) {
-            batch.index_query  = DeviceBuffer(index_width * sub * 2);
-            batch.index_scores = DeviceBuffer(std::size_t(capacity) * sub * 4);
-            batch.index_blocks = DeviceBuffer(blocks * sub * 4);
-            batch.index_counts = DeviceBuffer(sub * 4);
+            const auto sizes = prefill_batched_bytes(c, capacity);
+            batch.index_query  = DeviceBuffer(sizes.query);
+            batch.index_scores = DeviceBuffer(sizes.scores);
+            batch.index_blocks = DeviceBuffer(sizes.blocks);
+            batch.index_counts = DeviceBuffer(sizes.counts);
         }
         const auto topk_offset = static_cast<std::size_t>(static_cast<std::byte*>(topk.data) -
                                                           static_cast<std::byte*>(carry.p));
@@ -4252,6 +4310,12 @@ struct SegmentExecution {
         scalar(count, last_count);
     }
 
+    bool fuse_prompt_inverse(const PromptAttention& batch) const {
+        return options.toggles.prefill_pair_mqa && !batch.verify_lean &&
+               options.attention_fp32 && c.head_dim == 512 &&
+               c.rope_dim == 64 && c.num_attention_heads % 2 == 0;
+    }
+
     void attention_prompt_output(PromptFrame& frame, std::uint32_t layer,
                                  const std::string& prefix, PromptAttention& batch,
                                  std::uint32_t first, std::uint32_t columns) {
@@ -4269,10 +4333,12 @@ struct SegmentExecution {
                       DType::BF16, {static_cast<int>(query_width), static_cast<int>(columns)});
         Tensor positions(prompt_metadata(batch) + first, DType::I32, {static_cast<int>(columns)});
         attention_ops.measure("output_rope_round", stream(), [&] {
-            auto shaped = output.reshape({static_cast<int>(c.head_dim),
-                static_cast<int>(c.num_attention_heads), static_cast<int>(columns)});
-            ops::rotary_tail(shaped, positions, frequencies_for(layer), c.rope_dim,
-                             true, shaped, stream());
+            if (!fuse_prompt_inverse(batch)) {
+                auto shaped = output.reshape({static_cast<int>(c.head_dim),
+                    static_cast<int>(c.num_attention_heads), static_cast<int>(columns)});
+                ops::rotary_tail(shaped, positions, frequencies_for(layer), c.rope_dim,
+                                 true, shaped, stream());
+            }
             round(output, ops::BlockFloatRounding::E4M3_E8M0);
         });
         Tensor packed(batch.input.p, DType::BF16,
@@ -4283,6 +4349,10 @@ struct SegmentExecution {
                       {static_cast<int>(latent_width), static_cast<int>(columns)});
         attention_ops.measure("output_a", stream(), [&] {
             const auto& whole = model.weight(attention + "output_a");
+            if (options.toggles.prefill_q5 && prompt_batched(batch) && c.o_groups == 8 &&
+                prefill::grouped_output_a(output, whole, latent, stream())) {
+                return;
+            }
             const auto row_bytes = whole.payload_bytes / whole.n;
             for (std::uint32_t group = 0; group < c.o_groups; ++group) {
                 CUDA_CHECK(cudaMemcpy2DAsync(packed.data, std::size_t(group_width) * 2,
@@ -4392,6 +4462,7 @@ struct SegmentExecution {
             selected.nb[1] = static_cast<std::int64_t>(carry.bytes);
             Tensor counts(prompt_metadata(batch) + columns + first, DType::I32, {n});
             attention_ops.measure("sparse_mqa", stream(), [&] {
+                const auto frequency = frequencies_for(layer);
                 ops::sparse_mqa_prefill_tile(query, window, chunk_kv, frame.begin,
                     static_cast<std::int32_t>(first), vector(prefix + "attention/sinks"),
                     c.sliding_window, c.compress_ratios[layer] ? &latents : nullptr,
@@ -4401,7 +4472,8 @@ struct SegmentExecution {
                     options.attention_fp32 ? ops::SparseMqaPrecision::fp32
                                            : ops::SparseMqaPrecision::fp64,
                     batch.verify_lean ? options.attention_fp64_partitioned
-                                      : options.toggles.attention_batch_fp64);
+                                      : options.toggles.attention_batch_fp64,
+                    fuse_prompt_inverse(batch) ? &frequency : nullptr);
             });
             attention_prompt_output(frame, layer, prefix, batch, first, tile_columns);
             first += tile_columns;
@@ -4465,7 +4537,8 @@ struct SegmentExecution {
             latents = bank(layers[c.kv_source_of(layer)].latents, c.head_dim, capacity);
         }
         attention_ops.measure("sparse_mqa", stream(), [&] {
-            ops::sparse_mqa_prefill(query, window, chunk_kv, frame.begin,
+            const auto frequency = frequencies_for(layer);
+            ops::sparse_mqa_prefill_tile(query, window, chunk_kv, frame.begin, 0,
                 vector(prefix + "attention/sinks"), c.sliding_window,
                 c.compress_ratios[layer] ? &latents : nullptr,
                 c.compress_ratios[layer] ? &selected : nullptr,
@@ -4474,7 +4547,8 @@ struct SegmentExecution {
                 options.attention_fp32 ? ops::SparseMqaPrecision::fp32
                                        : ops::SparseMqaPrecision::fp64,
                 batch.verify_lean ? options.attention_fp64_partitioned
-                                  : options.toggles.attention_batch_fp64);
+                                  : options.toggles.attention_batch_fp64,
+                fuse_prompt_inverse(batch) ? &frequency : nullptr);
         });
         const auto retained = std::min(columns, c.sliding_window);
         const auto first = columns - retained;
@@ -5132,11 +5206,15 @@ struct SegmentExecution {
 
     template <typename Execute>
     void run_prompt(PromptFrame& frame, std::span<const std::int32_t> tokens, bool local_moe,
-                    PromptExecutionPhase phase, Execute&& execute) {
+                    PromptExecutionPhase phase, PromptMoe* shared_moe, Execute&& execute) {
         device.bind_to_current_thread();
         arm_finite_check();
-        PromptMoe moe(c, frame.count, local_moe);
-        engram_prompt_start(frame.begin, frame.count, frame.hashes); // direct Engram: all rows of the pass at queue depth
+        std::optional<PromptMoe> owned_moe;
+        if (!shared_moe) { owned_moe.emplace(c, frame.count, local_moe); }
+        auto& moe = shared_moe ? *shared_moe : *owned_moe;
+        if (!early_engram_prompt(phase)) {
+            engram_prompt_start(frame.begin, frame.count, frame.hashes);
+        }
         std::unique_ptr<PromptAttention> attention_batch;
         if (options.attention_prefill_batch &&
             (phase == PromptExecutionPhase::Prefill || options.toggles.attention_batch_fp64) &&
@@ -5260,7 +5338,7 @@ struct SegmentExecution {
         enqueue_finite_readback();
     }
 
-    void begin_token(std::int32_t id) {
+    void begin_token(std::int32_t id, bool hashed = false) {
         device.bind_to_current_thread();
         workspace.reset();
         engram_staged = false; // staged rows belong to one token (stage_engram)
@@ -5270,7 +5348,7 @@ struct SegmentExecution {
         engram_spec_done     = false;
         scalar(token, id);
         scalar(position, static_cast<std::int32_t>(next));
-        model.hasher().rows(history, {&id, 1}, hashes);
+        if (!hashed) { model.hasher().rows(history, {&id, 1}, hashes); }
         has_previous = ownership.begin != 0;
         if (ownership.begin == 0) {
             auto embedding = alloc(DType::FP32, c.hidden_size);
@@ -6951,7 +7029,10 @@ struct Program::Impl {
     // them per column in rank order onto the shared expert's output.
     struct ExpertMajorScratch {
         int device = -1;
-        DeviceBuffer staging, xq, mid, input, rows, plan;
+        DeviceBuffer staging, xq, mid, plan;
+        // A segment never owns a layer and serves another owner concurrently. Remote
+        // transfers finish at settle.run() before the next layer uses these buffers.
+        std::unique_ptr<SegmentExecution::PromptMoe> moe;
         std::unique_ptr<PinnedHostBuffer> plan_host;
         std::uint64_t row_capacity = 0, mid_rows = 0;
         cudaStream_t copy = nullptr;
@@ -6984,8 +7065,7 @@ struct Program::Impl {
                 staging = DeviceBuffer{};
                 xq      = DeviceBuffer{};
                 mid     = DeviceBuffer{};
-                input   = DeviceBuffer{};
-                rows    = DeviceBuffer{};
+                moe.reset();
                 plan    = DeviceBuffer{};
             } catch (...) {}
             plan_host.reset();
@@ -7061,17 +7141,14 @@ struct Program::Impl {
     }
 
     // Planner terms of one segment's scratch: {fixed bytes, bytes per column}.
-    std::pair<std::uint64_t, std::uint64_t> em_memory(std::size_t index) const {
+    std::pair<std::uint64_t, std::uint64_t> em_memory() const {
         const auto& em    = options.toggles.prefill_em;
         const auto hidden = int(c.hidden_size);
         const auto width  = int(c.moe_intermediate_size);
         std::uint64_t per_column = prefill_q8_bytes(hidden, 1) +
                                    prefill_mid_bytes(width, int(c.top_k_experts)) +
                                    (em_plan_bytes(1024) - em_plan_bytes(0)) / 1024 + 1;
-        if (em_remote_capable(index)) {
-            per_column += std::uint64_t(hidden) * 2 +
-                          std::uint64_t(em.remote_rows_per_column) * hidden * sizeof(float);
-        }
+        // The owner-routed term already charges this device's full PromptMoe.
         return {em.staging_bytes + em_plan_bytes(0), per_column};
     }
 
@@ -7091,10 +7168,9 @@ struct Program::Impl {
             scratch->mid      = DeviceBuffer(
                 prefill_mid_bytes(int(c.moe_intermediate_size), int(scratch->mid_rows)));
             if (em_remote_capable(index)) {
-                scratch->row_capacity = std::uint64_t(columns) * em.remote_rows_per_column;
-                scratch->input        = DeviceBuffer(std::size_t(columns) * c.hidden_size * 2);
-                scratch->rows         = DeviceBuffer(std::size_t(scratch->row_capacity) *
-                                                     c.hidden_size * sizeof(float));
+                scratch->row_capacity = (std::min)(scratch->mid_rows,
+                    std::uint64_t(columns) * em.remote_rows_per_column);
+                scratch->moe = std::make_unique<SegmentExecution::PromptMoe>(c, columns);
             }
             scratch->plan      = DeviceBuffer(em_plan_bytes(columns));
             scratch->plan_host = std::make_unique<PinnedHostBuffer>(em_plan_bytes(columns));
@@ -7361,7 +7437,8 @@ struct Program::Impl {
         struct LanePlan {
             std::vector<std::size_t> item;              // per lane expert: index into held
             std::vector<std::uint32_t> first, rows;     // lane-local rows
-            std::vector<int> phase;                     // -1 resident, else upload batch
+            // Phase -1 (resident) starts at boundary[0], batch b at boundary[b + 1].
+            std::vector<std::size_t> boundary;
             std::vector<std::uint64_t> offset;          // inside the batch's staging half
             std::vector<std::array<Weight, 3>> weights; // on the lane's device
             std::vector<std::uint8_t> grouped;
@@ -7433,6 +7510,8 @@ struct Program::Impl {
             }
             const auto batches = batch_expert_uploads(upload_bytes, plan.half);
             plan.batches       = batches.count;
+            plan.boundary.reserve(std::size_t(plan.batches) + 2);
+            plan.boundary.push_back(0);
             auto* staging      = static_cast<std::byte*>(scratch.staging.p);
             for (std::size_t k = 0; k < lane.experts.size(); ++k) {
                 const auto index = lane.experts[k];
@@ -7441,13 +7520,14 @@ struct Program::Impl {
                 plan.first.push_back(layout.expert_row[index] - lane.first_row);
                 plan.rows.push_back(item.rows);
                 if (k < lane.resident) {
-                    plan.phase.push_back(-1);
                     plan.offset.push_back(0);
                     plan.weights.push_back(item.lease->weights);
                 } else {
                     const auto upload = k - lane.resident;
                     const auto batch  = batches.batch[upload];
-                    plan.phase.push_back(static_cast<int>(batch));
+                    if (!upload || batches.batch[upload - 1] != batch) {
+                        plan.boundary.push_back(k);
+                    }
                     plan.offset.push_back(batches.offset[upload]);
                     plan.weights.push_back(item.holder->weights_at(
                         layer, item.id,
@@ -7463,12 +7543,13 @@ struct Program::Impl {
                 plan.up.push_back(w[1].qdata);
                 plan.down.push_back(w[2].qdata);
             }
+            plan.boundary.push_back(plan.item.size());
             plan.row_column.assign(layout.column.begin() + lane.first_row,
                                    layout.column.begin() + lane.first_row + lane.rows);
             for (int phase = -1; phase < static_cast<int>(plan.batches); ++phase) {
                 std::vector<std::uint32_t> members;
-                for (std::size_t e = 0; e < plan.item.size(); ++e) {
-                    if (plan.phase[e] == phase && plan.grouped[e]) {
+                for (auto e = plan.boundary[phase + 1]; e < plan.boundary[phase + 2]; ++e) {
+                    if (plan.grouped[e]) {
                         members.push_back(static_cast<std::uint32_t>(e));
                     }
                 }
@@ -7612,13 +7693,40 @@ struct Program::Impl {
                                     em.tile_tokens, em.down_rows, stream);
         };
         auto* routed = static_cast<float*>(work.routed.p);
+        // Prime remote weights independently of the input and resident kernels.
+        // Each lane still submits batches in order and waits before reusing a half.
+        const auto upload = [&](std::size_t d, std::uint32_t batch) {
+            const auto& plan = plans[d];
+            auto& scratch    = *em_scratch[d];
+            auto* staging    = static_cast<std::byte*>(scratch.staging.p);
+            if (!batch && em.profile) {
+                CUDA_CHECK(cudaEventRecord(scratch.timing[2], scratch.copy));
+            }
+            const auto half = batch % 2;
+            if (batch >= 2) {
+                CUDA_CHECK(cudaStreamWaitEvent(scratch.copy, scratch.consumed[half], 0));
+            }
+            for (auto e = plan.boundary[batch + 1]; e < plan.boundary[batch + 2]; ++e) {
+                const auto& item = held[plan.item[e]];
+                CUDA_CHECK(cudaMemcpyAsync(staging + half * plan.half + plan.offset[e],
+                                           item.host_bytes, item.bytes,
+                                           cudaMemcpyHostToDevice, scratch.copy));
+                ++em_stats.uploaded[d];
+                em_stats.upload_bytes[d] += item.bytes;
+            }
+            CUDA_CHECK(cudaEventRecord(scratch.uploaded[half], scratch.copy));
+        };
         // Remote inputs leave before the owner's own expert work is enqueued on its stream.
         for (std::size_t d = 0; d < count; ++d) {
             if (!used_device[d] || d == owner) { continue; }
-            bulk(owner, d).transfer(work.input.p, em_scratch[d]->input.p,
+            bulk(owner, d).transfer(work.input.p, em_scratch[d]->moe->input.p,
                                     std::size_t(columns) * hidden * 2, segments[owner]->stream(),
                                     segments[d]->stream());
             handoff_bytes += std::size_t(columns) * hidden * 2;
+            if (options.toggles.prefill_early_upload && plans[d].batches) {
+                const DeviceGuard guard(segments[d]->device.device);
+                upload(d, 0);
+            }
         }
         for (std::size_t d = 0; d < count; ++d) {
             if (!used_device[d]) { continue; }
@@ -7632,8 +7740,8 @@ struct Program::Impl {
             const void* input = work.input.p;
             float* out        = routed + std::size_t(lane.first_row) * hidden;
             if (d != owner) {
-                input = scratch.input.p;
-                out   = static_cast<float*>(scratch.rows.p);
+                input = scratch.moe->input.p;
+                out   = static_cast<float*>(scratch.moe->routed.p);
                 em_stats.remote_rows += lane.rows;
             }
             if (plan.any_grouped || (d == owner && shared_grouped)) {
@@ -7680,40 +7788,22 @@ struct Program::Impl {
                                        stream);
                     }
                 }
-                for (std::size_t e = 0; e < plan.item.size(); ++e) {
-                    if (plan.phase[e] == phase && !plan.grouped[e]) { run_exact(e); }
+                for (auto e = plan.boundary[phase + 1]; e < plan.boundary[phase + 2]; ++e) {
+                    if (!plan.grouped[e]) { run_exact(e); }
                 }
             };
             for (std::size_t e = 0; e < plan.item.size(); ++e) {
                 ++(plan.grouped[e] ? em_stats.grouped[d] : em_stats.exact[d]);
-                if (plan.phase[e] < 0) {
+                if (e < lane.resident) {
                     ++(held[plan.item[e]].vram == int(owner) ? em_stats.vram
                                                              : em_stats.remote_vram);
                 }
             }
             run_phase(-1);
-            auto* staging     = static_cast<std::byte*>(scratch.staging.p);
-            const auto upload = [&](std::uint32_t batch) {
-                const auto half = batch % 2;
-                if (batch >= 2) {
-                    CUDA_CHECK(cudaStreamWaitEvent(scratch.copy, scratch.consumed[half], 0));
-                }
-                for (std::size_t e = 0; e < plan.item.size(); ++e) {
-                    if (plan.phase[e] != static_cast<int>(batch)) { continue; }
-                    const auto& item = held[plan.item[e]];
-                    CUDA_CHECK(cudaMemcpyAsync(staging + half * plan.half + plan.offset[e],
-                                               item.host_bytes, item.bytes,
-                                               cudaMemcpyHostToDevice, scratch.copy));
-                    ++em_stats.uploaded[d];
-                    em_stats.upload_bytes[d] += item.bytes;
-                }
-                CUDA_CHECK(cudaEventRecord(scratch.uploaded[half], scratch.copy));
-            };
             if (plan.batches) {
-                if (em.profile) { CUDA_CHECK(cudaEventRecord(scratch.timing[2], scratch.copy)); }
-                upload(0);
+                if (d == owner || !options.toggles.prefill_early_upload) { upload(d, 0); }
                 for (std::uint32_t batch = 0; batch < plan.batches; ++batch) {
-                    if (batch + 1 < plan.batches) { upload(batch + 1); }
+                    if (batch + 1 < plan.batches) { upload(d, batch + 1); }
                     CUDA_CHECK(cudaStreamWaitEvent(stream, scratch.uploaded[batch % 2], 0));
                     run_phase(static_cast<int>(batch));
                     CUDA_CHECK(cudaEventRecord(scratch.consumed[batch % 2], stream));
@@ -7722,7 +7812,7 @@ struct Program::Impl {
             }
             if (em.profile) { CUDA_CHECK(cudaEventRecord(scratch.timing[1], stream)); }
             if (d != owner && lane.rows) {
-                bulk(d, owner).transfer(scratch.rows.p,
+                bulk(d, owner).transfer(scratch.moe->routed.p,
                                         routed + std::size_t(lane.first_row) * hidden,
                                         std::size_t(lane.rows) * row_bytes, stream,
                                         segments[owner]->stream());
@@ -7806,7 +7896,7 @@ struct Program::Impl {
                 segment.run_prompt(*frames[index], tokens,
                                    local_profile_prefill || index == worker ||
                                        local_prefill_chunk || expert_major,
-                                   phase,
+                                   phase, expert_major ? em_scratch[index]->moe.get() : nullptr,
                                    [&](std::uint32_t layer, SegmentExecution::PromptMoe& moe) {
                                        if (expert_major) {
                                            prompt_moe_expert_major(index, layer, moe);
@@ -8537,6 +8627,14 @@ std::vector<float> Program::step(std::int32_t token) {
     return impl_->step(token);
 }
 
+std::uint32_t Program::generation_prefill_span(std::uint32_t chunk) const noexcept {
+    const auto& em = impl_->options.toggles.prefill_em;
+    if (!impl_->options.layer_walk_prefill || !impl_->expert_major_enabled(false) || em.cpu) {
+        return chunk;
+    }
+    return (std::max)(chunk, em.span);
+}
+
 std::vector<float> Program::prefill(std::span<const std::int32_t> tokens) {
     ExpertResidency::set_route_phase(0);
     impl_->discard_verify_undo();
@@ -8737,8 +8835,26 @@ std::vector<float> Program::prefill_impl(std::span<const std::int32_t> tokens,
                                    segment.workspace.capacity(),
                                    prefill_memory_detail::add(tap_bytes, finite_bytes),
                                    is_worker ? shared_bytes : 0});
+                const auto& toggles = segment.options.toggles;
+                if (geometry.attention_tile_scratch_bytes && toggles.prefill_attention_batched) {
+                    bool projections = false, indexer = false, engram = false;
+                    for (auto layer = segment.ownership.begin; layer < segment.ownership.end; ++layer) {
+                        projections |= config.kv_source[layer] || config.index_source[layer];
+                        indexer |= toggles.prefill_indexer_batched && config.index_source[layer];
+                        engram |= config.engram.index(layer) >= 0;
+                    }
+                    auto& fixed = devices.back().unallocated_persistent_bytes;
+                    const auto sizes = prefill_batched_bytes(config, impl_->capacity);
+                    fixed = prefill_memory_detail::add(fixed, sizes.total(projections, indexer));
+                    if (engram && toggles.engram_direct && toggles.prefill_engram_batched) {
+                        fixed = prefill_memory_detail::add(fixed, prefill_engram_growth(
+                            tokens.size() - begin, segment.engram_host.size(),
+                            config.engram.columns(), segment.engram_tile_rows.bytes,
+                            segment.engram_tile_ids.bytes));
+                    }
+                }
                 if (expert_major) {
-                    const auto [fixed, per_column] = impl_->em_memory(index);
+                    const auto [fixed, per_column] = impl_->em_memory();
                     devices.back().unallocated_persistent_bytes = prefill_memory_detail::add(
                         devices.back().unallocated_persistent_bytes, fixed);
                     devices.back().extra_bytes_per_column = per_column;
@@ -8754,7 +8870,7 @@ std::vector<float> Program::prefill_impl(std::span<const std::int32_t> tokens,
                 plan = plan_prefill_memory(
                     geometry, devices, remaining,
                     {impl_->options.prefill_headroom_bytes, impl_->options.prefill_scratch_bytes,
-                     true});
+                     true, impl_->options.toggles.prefill_balance && !impl_->options.toggles.prefill_em.cpu});
             } else if (local_moe) {
                 auto local_devices = devices;
                 for (auto& device : local_devices) { device.borrowed_shared_weights_bytes = 0; }

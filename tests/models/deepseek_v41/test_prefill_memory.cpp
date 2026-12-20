@@ -333,6 +333,42 @@ void test_monotonicity_and_exhaustive_capacity() {
     }
 }
 
+void test_batched_budget_and_cuts() {
+    struct Shape {
+        unsigned hc_mult = 4, hidden_size = 5120, index_heads = 32, index_head_dim = 128;
+        unsigned head_dim = 512, candidate_block_size = 8;
+        unsigned hc_mixes() const { return 24; }
+    };
+    const auto sizes = prefill_batched_bytes(Shape{}, 8193);
+    const auto front = (20480 + 52) * 128ULL * 4;
+    const auto projected = (1024 + 4096 + 32) * 128ULL * 4;
+    const auto index = (4096 * 2 + (8193 + 1025 + 1) * 4) * 32ULL;
+    require(sizes.total(false, false) == front &&
+                sizes.total(true, false) == front + projected &&
+                sizes.total(true, true) == front + projected + index,
+            "lazy attention allocations by segment");
+    rejects<std::overflow_error>([] { prefill_batched_bytes(Shape{}, maximum_bytes); });
+    require(prefill_engram_growth(1536, 100, 4, 6400, 2048) == 12800 &&
+                prefill_engram_growth(64, 100, 4, 6400, 1024) == 0 &&
+                prefill_engram_growth(1, 100, 4, 0, 0) == 116,
+            "Engram replacement peak and reuse");
+
+    auto devices = split_devices();
+    devices[1].borrowed_shared_weights_bytes = 0;
+    devices[1].unallocated_persistent_bytes = sizes.total(true, true);
+    const auto g = release_geometry();
+    const auto stride = oracle_frame(g) + oracle_moe(g, 1, true);
+    const auto fit = front + projected + index + 1536 * stride;
+    for (const auto bytes : {fit, fit - 1, fit - 500 * stride, fit - 768 * stride}) {
+        devices[1].free_bytes = bytes;
+        const auto plan = plan_prefill_memory(g, devices, 1536, {0, 0, true, true});
+        require(plan.chunk_columns == (bytes == fit ? 1536U : 768U) &&
+                    plan.devices[1].planned_bytes == front + projected + index +
+                                                         plan.chunk_columns * stride,
+                "expert-major cut and planned bytes");
+    }
+}
+
 void test_chunk_sequence() {
     const auto geometry = release_geometry();
     const auto devices = split_devices();
@@ -577,6 +613,7 @@ int main() {
         test_lifetimes_and_resident_arena();
         test_owner_routed_storage();
         test_monotonicity_and_exhaustive_capacity();
+        test_batched_budget_and_cuts();
         test_chunk_sequence();
         test_attention_scratch_budget();
         test_attention_tile_scratch_budget();

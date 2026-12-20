@@ -41,6 +41,7 @@ struct PrefillMemoryOptions {
     // unchanged (its borrowed input plus packed outputs never exceed the routed term) and the
     // caller passes no borrowed shared-expert bytes because shared experts stay on their owner.
     bool owner_routed_storage = false;
+    bool balance_expert_major = false;
 };
 
 struct PrefillMemoryTerms {
@@ -116,6 +117,48 @@ inline std::uint64_t prefill_attention_scratch_bytes(std::uint64_t head_dim,
 }
 
 inline constexpr std::uint32_t prefill_attention_tile_columns = 128;
+inline constexpr std::uint32_t prefill_indexer_columns = 32;
+
+// These buffers are lazy but remain live together until run_prompt returns.
+struct PrefillBatchedBytes {
+    std::uint64_t residuals, hc, projected, query, scores, blocks, counts;
+
+    std::uint64_t total(bool projections, bool indexer) const {
+        using namespace prefill_memory_detail;
+        auto bytes = add(residuals, hc);
+        if (projections || indexer) { bytes = add(bytes, projected); }
+        if (indexer) { bytes = add(bytes, add(add(query, scores), add(blocks, counts))); }
+        return bytes;
+    }
+};
+
+template <typename Config>
+inline PrefillBatchedBytes prefill_batched_bytes(const Config& c, std::uint64_t capacity) {
+    using namespace prefill_memory_detail;
+    constexpr auto tile = prefill_attention_tile_columns * 4;
+    constexpr auto sub = prefill_indexer_columns;
+    const auto streams = c.hc_mult;
+    const auto hc = add(add(multiply(3, streams), multiply(streams, streams)), c.hc_mixes());
+    const auto width = multiply(c.index_heads, c.index_head_dim);
+    const auto projection = add(multiply(2, c.head_dim), add(width, c.index_heads));
+    if (!c.candidate_block_size) { throw std::invalid_argument("DeepSeek: zero block size"); }
+    return {multiply(multiply(streams, c.hidden_size), tile), multiply(hc, tile),
+            multiply(projection, tile), multiply(width, sub * 2), multiply(capacity, sub * 4),
+            multiply(ceil_divide(capacity, c.candidate_block_size), sub * 4), sub * 4};
+}
+
+// Growth allocates the replacement before releasing the old buffer. The latter
+// is already reflected in free_bytes, so charge the entire new allocation.
+inline std::uint64_t prefill_engram_growth(std::uint64_t columns, std::uint64_t packed,
+                                           std::uint64_t ids, std::uint64_t resident_rows,
+                                           std::uint64_t resident_ids) {
+    using namespace prefill_memory_detail;
+    const auto n = (std::min<std::uint64_t>)(columns, prefill_attention_tile_columns);
+    const auto rows = multiply(n, packed);
+    const auto indices = multiply(multiply(n, ids), 4);
+    return add(rows > resident_rows ? rows : 0, indices > resident_ids ? indices : 0);
+}
+
 
 inline std::uint64_t prefill_attention_tile_scratch_bytes(std::uint64_t hidden_size,
                                                           std::uint64_t q_lora_rank,
@@ -233,6 +276,13 @@ inline PrefillMemoryPlan plan_prefill_memory(const PrefillMemoryGeometry& geomet
         result.chunk_columns = static_cast<std::uint32_t>(
             (std::min)(std::uint64_t(result.chunk_columns), plan.column_capacity));
         result.devices.push_back(plan);
+    }
+    // Keep the minimum number of passes at this capacity. Within each
+    // capacity interval the cut is independent of small free-memory changes.
+    if (options.balance_expert_major && result.chunk_columns &&
+        result.chunk_columns < remaining_columns) {
+        const auto passes = ceil_divide(remaining_columns, result.chunk_columns);
+        result.chunk_columns = static_cast<std::uint32_t>(ceil_divide(remaining_columns, passes));
     }
     for (auto& plan : result.devices) {
         plan.planned_bytes = add(plan.fixed_bytes, multiply(plan.bytes_per_column,

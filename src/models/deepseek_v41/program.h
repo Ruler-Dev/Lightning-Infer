@@ -64,6 +64,8 @@ struct PrefillExpertMajorOptions {
     // CPU lane: host experts may run on the CPU (canonical_expert_avx2 with the decode CPU
     // kernel and workers). _CPU (default 1).
     bool cpu = true;
+    // Generation only. Zero keeps the Engine chunk. Native VRAM planning still subdivides.
+    std::uint32_t span = 0;
     // CPU expert seconds per job row; 0: 0.28 ms x 11 / workers (ggml, 5900X, measured
     // 2026-12-16: linear in the rows from T = 1). _CPU_ROW_US.
     double cpu_row_seconds = 0;
@@ -191,7 +193,7 @@ struct ProgramToggles {
     bool fast_layer_check = false;
     // INFERNIX_DEEPSEEK_PREFILL_ATTENTION_BATCHED=1 (default 0): prefill attention (not the
     // verify_lean pass) with multi-column GGUF projections that decode each weight block once per
-    // 16 columns (prefill::gguf_gemm, bitwise gguf::linear_dispatch) and the HC coefficients,
+    // 16 or 32 columns (prefill::gguf_gemm, bitwise gguf::linear_dispatch) and the HC coefficients,
     // input norm and HC post of a tile in one launch each (bitwise the per-column launches).
     bool prefill_attention_batched = false;
     // INFERNIX_DEEPSEEK_PREFILL_ATTENTION_FAST=1 (default 0, needs PREFILL_ATTENTION_BATCHED):
@@ -230,6 +232,14 @@ struct ProgramToggles {
     // the prefill indexer (query rope/round, weighted ReLU scores, candidate blocks, top-k) runs
     // per 32-column sub-tile after the tile's per-column compressor (bitwise per column).
     bool prefill_indexer_batched = false;
+    // Use existing positions and frame fields in the batched compressor/indexer loop.
+    bool prefill_direct_columns = false;
+    bool prefill_pair_mqa = false;
+    bool prefill_q5 = false;
+    bool prefill_early_engram = false;
+    bool prefill_early_upload = false;
+    bool prefill_balance = false;
+    bool prefill_skip_carry = false;
     // Use packed direct Engram rows in the batched prefill front only.
     bool prefill_engram_batched = false;
     // INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED=1 (default 0; needs PREFILL_ATTENTION_BATCHED):
@@ -492,6 +502,7 @@ public:
     void restore_rollback_state(const ProgramRollbackState& state);
     std::vector<float> current_logits();
     std::vector<float> step(std::int32_t token);
+    std::uint32_t generation_prefill_span(std::uint32_t chunk) const noexcept;
     std::vector<float> prefill(std::span<const std::int32_t> tokens);
     std::vector<std::vector<float>> verify_batch(std::span<const std::int32_t> drafts);
     // Batched DSpark verification with truncation (verification_undo.h): feeds 1..6 columns

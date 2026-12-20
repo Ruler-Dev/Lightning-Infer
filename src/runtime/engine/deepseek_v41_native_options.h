@@ -491,6 +491,11 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         {
             auto& em = toggles.prefill_em;
             em.cpu   = flag("INFERNIX_DEEPSEEK_PREFILL_EM_CPU", em.cpu);
+            const auto span = unsigned_value("INFERNIX_DEEPSEEK_PREFILL_EM_SPAN", em.span);
+            if (span > 0x7fffffffU) {
+                throw std::invalid_argument("DeepSeek PREFILL_EM_SPAN outside its domain");
+            }
+            em.span = static_cast<std::uint32_t>(span);
             em.cpu_row_seconds =
                 real_value("INFERNIX_DEEPSEEK_PREFILL_EM_CPU_ROW_US", em.cpu_row_seconds * 1e6) *
                 1e-6;
@@ -569,6 +574,14 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         toggles.head_gemv_v2     = flag("INFERNIX_DEEPSEEK_HEAD_GEMV_V2", false);
         toggles.prefill_engram_batched =
             flag("INFERNIX_DEEPSEEK_PREFILL_ENGRAM_BATCHED", false);
+        toggles.prefill_pair_mqa = flag("INFERNIX_DEEPSEEK_PREFILL_PAIR_MQA", false);
+        toggles.prefill_q5 = flag("INFERNIX_DEEPSEEK_PREFILL_Q5", false);
+        toggles.prefill_early_engram = flag("INFERNIX_DEEPSEEK_PREFILL_EARLY_ENGRAM", false);
+        toggles.prefill_early_upload = flag("INFERNIX_DEEPSEEK_PREFILL_EARLY_UPLOAD", false);
+        toggles.prefill_balance = flag("INFERNIX_DEEPSEEK_PREFILL_BALANCE", false);
+        toggles.prefill_skip_carry = flag("INFERNIX_DEEPSEEK_PREFILL_SKIP_CARRY", false);
+        toggles.prefill_direct_columns =
+            flag("INFERNIX_DEEPSEEK_PREFILL_DIRECT_COLUMNS", false);
         toggles.prefill_indexer_batched =
             flag("INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED", false);
         toggles.prefill_attention_tiled =
@@ -694,7 +707,7 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "PREFILL_EM_GPU_ROW_US", "PREFILL_EM_LINK_GBPS"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 58> schedule{
+    static constexpr std::array<std::string_view, 66> schedule{
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
         "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
         "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64", "LEAN_DECODE",
@@ -702,14 +715,15 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "DSPARK_VERIFY_LEAN_COLUMN_ATTENTION", "LANE_PREFETCH", "FAST_LAYER",
         "FAST_LAYER_MASK", "ENGRAM_DIRECT", "ENGRAM_SPEC_LAYER", "ENGRAM_SPEC_TOPK",
         "ENGRAM_SPEC_ALL", "ENGRAM_SPEC_QD", "ENGRAM_SPEC_FINAL", "ENGRAM_HEDGE_US", "ENGRAM_PROJECT_EARLY", "ENGRAM_SPEC_GATE", "EXPERT_REPLACE_AFTER_PREFILL", "EXPERT_REPLACE_MAX_MIB", "EXPERT_REPLACE_ROUTE_US", "EXPERT_REPLACE_GBPS", "EXPERT_REPLACE_TRANSFER_PCT", "EXPERT_REPLACE_MIN_TOKENS", "FAST_LAYER_CHECK", "PREFILL_EXPERT_MAJOR",
-        "PREFILL_EM_CPU", "PREFILL_EM_CPU_ROW_US", "PREFILL_EM_REMOTE", "PREFILL_EM_REMOTE_ROWS",
+        "PREFILL_EM_SPAN", "PREFILL_EM_CPU", "PREFILL_EM_CPU_ROW_US", "PREFILL_EM_REMOTE", "PREFILL_EM_REMOTE_ROWS",
         "PREFILL_EM_STAGING_MIB",
         "PREFILL_EM_TILE", "PREFILL_EM_DOWN_ROWS", "PREFILL_EM_KERNEL", "PREFILL_EM_SHARED",
         "PREFILL_EM_PROFILE", "PREFILL_ATTENTION_BATCHED", "PREFILL_ATTENTION_FAST",
         "CPU_LAYER_BATCH", "ATTENTION_GRAPH", "INDEX_SCORE_INT",
         "ROUTED_GROUPED", "PREFILL_COLUMNS_BATCHED",
         "HC_TAIL_PARALLEL", "HEAD_GEMV_V2", "PREFILL_INDEXER_BATCHED",
-        "PREFILL_ATTENTION_TILED", "PREFILL_ENGRAM_BATCHED"};
+        "PREFILL_ATTENTION_TILED", "PREFILL_ENGRAM_BATCHED", "PREFILL_DIRECT_COLUMNS",
+        "PREFILL_PAIR_MQA", "PREFILL_Q5", "PREFILL_EARLY_ENGRAM", "PREFILL_EARLY_UPLOAD", "PREFILL_BALANCE", "PREFILL_SKIP_CARRY"};
     if (std::find(schedule.begin(), schedule.end(), key) != schedule.end()) { return true; }
     for (const auto name : per_segment) {
         if (key == name) { return true; }

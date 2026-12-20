@@ -80,4 +80,26 @@ inline TokenId sample_deepseek_logits(std::span<const float> logits,
     return static_cast<TokenId>(candidates[distribution(random)]);
 }
 
+// Both DSpark selectors run synchronously on the owning generation. Publication
+// alone commits counts. Undo each occurrence, including duplicates, on every exit.
+inline TokenId sample_deepseek_prefix(std::span<const float> logits,
+                                      const ResolvedSamplingParameters& options,
+                                      std::vector<std::uint32_t>& frequencies,
+                                      std::span<const TokenId> prefix,
+                                      std::mt19937_64& random) {
+    struct RestoreCounts {
+        std::vector<std::uint32_t>& counts;
+        std::span<const TokenId> tokens;
+        std::size_t applied = 0;
+        ~RestoreCounts() {
+            while (applied) { --counts[tokens[--applied]]; }
+        }
+    } restore{frequencies, prefix};
+    for (const auto token : prefix) {
+        ++frequencies.at(token);
+        ++restore.applied;
+    }
+    return sample_deepseek_logits(logits, options, frequencies, random);
+}
+
 } // namespace infernix::runtime

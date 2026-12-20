@@ -339,6 +339,22 @@ void direct_mode() {
             mapped.read(1, second, expect_second, reference);
             require(out_first == expect_first && out_second == expect_second,
                     "asynchronous direct gathers differ from mapped rows");
+            // Reuse a warm row across prompt chunks while the other layer is outstanding.
+            if (cache) {
+                EngramRows::Workspace warm(64, cache, g_row);
+                check(service, storage, 0, {13}, warm);
+                const auto before = warm.counters();
+                std::fill(out_first.begin(), out_first.end(), std::byte{0xa5});
+                std::fill(out_second.begin(), out_second.end(), std::byte{0xa5});
+                auto next_chunk = service.begin(0, first, out_first, warm);
+                auto later = service.begin(1, second, out_second, warm);
+                service.finish(next_chunk, warm);
+                service.finish(later, warm);
+                require(warm.counters().cache_hits > before.cache_hits &&
+                            warm.counters().direct_rows > before.direct_rows &&
+                            out_first == expect_first && out_second == expect_second,
+                        "mixed hot and direct prompt rows differ from mapped bytes");
+            }
             std::vector<std::byte> too_many(641 * g_row);
             rejects([&] {
                 service.read(0, std::vector<std::uint64_t>(641, 0), too_many, workspace);

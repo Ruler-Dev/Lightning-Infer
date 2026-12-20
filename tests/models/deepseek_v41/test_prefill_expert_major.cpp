@@ -37,7 +37,7 @@ int main() {
     try {
         const std::uint32_t top_k = 6, experts = 384;
         std::mt19937 random(271828);
-        for (const auto columns : {1U, 2U, 7U, 300U, 1500U}) {
+        for (const auto columns : {1U, 2U, 7U, 300U, 1500U, 2049U, 8192U}) {
             std::vector<std::int32_t> ids(std::size_t(columns) * top_k);
             for (std::uint32_t column = 0; column < columns; ++column) {
                 std::vector<std::int32_t> chosen;
@@ -61,7 +61,7 @@ int main() {
                 auto devices = two_devices(true);
                 devices[1].row_capacity = std::uint64_t(columns) * 3;
                 ExpertMajorCosts costs;
-                costs.cpu_row_seconds    = 0.28e-3;
+                costs.cpu_row_seconds    = columns > 2048 ? 0.0 : 0.28e-3;
                 costs.cpu_expert_seconds = 20e-6;
                 costs.row_bytes          = 5120 * 4;
                 costs.input_bytes        = double(columns) * 5120 * 2;
@@ -72,6 +72,11 @@ int main() {
                 for (std::size_t index = 0; index < list.size(); ++index) {
                     const auto lane = placement.lane[index];
                     require(lane >= 0 && lane <= 2, "lane range");
+                    if (columns > 2048) {
+                        require(lane < 2, "GPU-only wide span");
+                        require(bool(placement.upload[index]) == (list[index].vram < 0),
+                                "one upload per nonresident expert");
+                    }
                     if (list[index].vram >= 0) {
                         require(lane == list[index].vram && !placement.upload[index],
                                 "VRAM experts stay on their GPU");

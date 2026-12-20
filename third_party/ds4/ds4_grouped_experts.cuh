@@ -185,7 +185,9 @@ template <int NC> struct Multi<Format::IQ1_M, NC> {
 // ---- gate + up + clamped SwiGLU -> Q8_1 mid, NC rows of one expert per CTA -----------------
 // gate_up_mid_q8_1 (router weight 1) with the row loop inside. 256 threads: 16 half-warps x 4
 // rows = 64 weight rows per CTA. grid (width / 64, tiles of this launch).
-template <Format F, int NC>
+// FullDot only changes the inner dot length. Both input arrays alias row zero of
+// the tile for missing rows. Reductions, quantization and stores still use n.
+template <Format F, int NC, bool FullDot = false>
 static __global__ void __launch_bounds__(256)
     gate_up_grouped(const GroupedArgs a, const block_q8_1* __restrict__ xq,
                     block_q8_1* __restrict__ midq, int hidden, int width, float clamp) {
@@ -218,8 +220,8 @@ static __global__ void __launch_bounds__(256)
             const block_q8_1* xb[NC];
 #pragma unroll
             for (int j = 0; j < NC; ++j) { xb[j] = x[j] + b * (T::qk / QK8_1); }
-            Multi<F, NC>::dot(wg, xb, n, base + b, kqs, gate);
-            Multi<F, NC>::dot(wu, xb, n, base + b, kqs, up);
+            Multi<F, NC>::dot(wg, xb, FullDot ? NC : n, base + b, kqs, gate);
+            Multi<F, NC>::dot(wu, xb, FullDot ? NC : n, base + b, kqs, up);
         }
 #pragma unroll
         for (int j = 0; j < NC; ++j) {
@@ -261,7 +263,7 @@ static __global__ void __launch_bounds__(256)
 // ---- down projection, NC rows of one expert per CTA ----------------------------------------
 // down_sum_q8_1 with top_k = 1 (out = 0 + acc, as its ordered sum over one slot).
 // 128 threads: 8 half-warps x ROWS output rows. grid (ceil(hidden / (8 * ROWS)), tiles).
-template <Format F, int ROWS, int NC>
+template <Format F, int ROWS, int NC, bool FullDot = false>
 static __global__ void __launch_bounds__(128)
     down_grouped(const GroupedArgs a, const block_q8_1* __restrict__ midq, float* __restrict__ out,
                  int hidden, int width) {
@@ -292,7 +294,7 @@ static __global__ void __launch_bounds__(128)
             const block_q8_1* xb[NC];
 #pragma unroll
             for (int j = 0; j < NC; ++j) { xb[j] = m[j] + b * (T::qk / QK8_1); }
-            Multi<F, NC>::dot(wd, xb, n, base + b, kqs, acc);
+            Multi<F, NC>::dot(wd, xb, FullDot ? NC : n, base + b, kqs, acc);
         }
 #pragma unroll
         for (int j = 0; j < NC; ++j) {

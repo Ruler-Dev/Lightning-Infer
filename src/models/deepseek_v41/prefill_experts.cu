@@ -2,6 +2,7 @@
 
 #include "ds4/ds4_grouped_experts.cuh"
 
+#include <cstdlib>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -39,21 +40,21 @@ void check_launch(const char* what) {
     }
 }
 
-template <k::Format F, int NC>
+template <k::Format F, int NC, bool FullDot = false>
 void launch_gate_up(const k::GroupedArgs& a, int tiles, const block_q8_1* xq, block_q8_1* midq,
                     int hidden, int width, float limit, cudaStream_t s) {
     const dim3 grid(width / 64, unsigned(tiles));
-    k::gate_up_grouped<F, NC><<<grid, 256, 0, s>>>(a, xq, midq, hidden, width, limit);
+    k::gate_up_grouped<F, NC, FullDot><<<grid, 256, 0, s>>>(a, xq, midq, hidden, width, limit);
 }
 
-template <k::Format F, int NC>
+template <k::Format F, int NC, bool FullDot = false>
 void launch_down(const k::GroupedArgs& a, int tiles, const block_q8_1* midq, float* out,
                  int hidden, int width, int rows, cudaStream_t s) {
     const dim3 grid((hidden + 8 * rows - 1) / (8 * rows), unsigned(tiles));
     switch (rows) {
-    case 1: k::down_grouped<F, 1, NC><<<grid, 128, 0, s>>>(a, midq, out, hidden, width); break;
-    case 2: k::down_grouped<F, 2, NC><<<grid, 128, 0, s>>>(a, midq, out, hidden, width); break;
-    default: k::down_grouped<F, 4, NC><<<grid, 128, 0, s>>>(a, midq, out, hidden, width); break;
+    case 1: k::down_grouped<F, 1, NC, FullDot><<<grid, 128, 0, s>>>(a, midq, out, hidden, width); break;
+    case 2: k::down_grouped<F, 2, NC, FullDot><<<grid, 128, 0, s>>>(a, midq, out, hidden, width); break;
+    default: k::down_grouped<F, 4, NC, FullDot><<<grid, 128, 0, s>>>(a, midq, out, hidden, width); break;
     }
 }
 
@@ -139,7 +140,19 @@ void prefill_grouped_experts(const PrefillGroupedLaunch& launch, const void* xq,
                      launch.gate,        launch.up,        launch.down,      launch.tile_begin};
     const auto* q   = static_cast<const block_q8_1*>(xq);
     auto* midq      = static_cast<block_q8_1*>(mid);
+    // Startup-only experiment. A fixed dot length lets nvcc remove j < n from
+    // every unrolled dp4a group. Limit code growth to the four-token IQ kernels.
+    static const int full_dot = [] {
+        const char* v = std::getenv("INFERNIX_DEEPSEEK_EM_FULL_DOT");
+        return v && v[0] >= '1' && v[0] <= '3' && !v[1] ? v[0] - '0' : 0;
+    }();
     dispatch(*fg, [&]<k::Format F>() {
+        if constexpr (F != k::Format::Q8_0) {
+            if (tile_tokens == 4 && (full_dot & 1)) {
+                launch_gate_up<F, 4, true>(a, launch.tiles, q, midq, hidden, width, limit, stream);
+                return;
+            }
+        }
         if (tile_tokens == 4) {
             launch_gate_up<F, 4>(a, launch.tiles, q, midq, hidden, width, limit, stream);
         } else {
@@ -147,6 +160,12 @@ void prefill_grouped_experts(const PrefillGroupedLaunch& launch, const void* xq,
         }
     });
     dispatch(*fd, [&]<k::Format F>() {
+        if constexpr (F != k::Format::Q8_0) {
+            if (tile_tokens == 4 && (full_dot & 2)) {
+                launch_down<F, 4, true>(a, launch.tiles, midq, out, hidden, width, down_rows, stream);
+                return;
+            }
+        }
         if (tile_tokens == 4) {
             launch_down<F, 4>(a, launch.tiles, midq, out, hidden, width, down_rows, stream);
         } else {

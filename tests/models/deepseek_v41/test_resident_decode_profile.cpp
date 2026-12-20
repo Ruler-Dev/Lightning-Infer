@@ -1420,6 +1420,8 @@ int self_test() {
               deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_HEAD_GEMV_V2") &&
               !base.options.toggles.prefill_engram_batched &&
               deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_PREFILL_ENGRAM_BATCHED") &&
+              !base.options.toggles.prefill_direct_columns &&
+              deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_PREFILL_DIRECT_COLUMNS") &&
               !base.options.toggles.prefill_indexer_batched &&
               deepseek_v41_runtime_switchable("INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED") &&
               !base.options.toggles.prefill_attention_tiled &&

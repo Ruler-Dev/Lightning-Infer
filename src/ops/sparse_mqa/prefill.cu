@@ -212,6 +212,116 @@ __global__ void attention_partitioned_fp32_kernel(Attention args) {
     }
 }
 
+// One CTA owns two adjacent heads. Each warp visits exactly the same eighth
+// of the logical list as in attention_partitioned_fp32_kernel for both heads.
+__global__ void attention_pair_inverse_kernel(Attention args, const float* frequency) {
+    constexpr int Warps = 8;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    __shared__ float partial[2][Warps][512];
+    __shared__ float maxima[2][Warps], denominators[2][Warps], weights[2][Warps];
+    __shared__ float denominator[2];
+    for (auto job = std::int64_t(blockIdx.x) * 2; job < args.jobs; job += 2 * gridDim.x) {
+        const auto token = job / args.heads, head = job % args.heads;
+        const auto position = std::int64_t(args.begin) + args.first + token;
+        const auto first = max(std::int64_t(0), position - args.window_size + 1);
+        const auto window_count = position - first + 1;
+        const auto count = window_count + (args.selected_counts == nullptr
+            ? args.selected_count : args.selected_counts[token]);
+        float query[2][16], accumulator[2][16]{}, maximum[2], mass[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            maximum[h] = warp == 0 ? args.sinks[head + h] : -CUDART_INF_F;
+            mass[h] = warp == 0 ? 1.0F : 0.0F;
+#pragma unroll
+            for (int part = 0; part < 16; ++part) {
+                query[h][part] = __bfloat162float(
+                    args.query[token * args.query_pitch + (head + h) * 512 + lane + part * 32]);
+            }
+        }
+        const auto begin = count * warp / Warps, end = count * (warp + 1) / Warps;
+        for (auto index = begin; index < end; ++index) {
+            const __nv_bfloat16* key;
+            if (index < window_count) {
+                key = window_row(args, first + index);
+            } else {
+                const int row = args.selected[token * args.selected_pitch + index - window_count];
+                if (row < 0) { continue; }
+                key = args.compressed + std::int64_t(row) * 512;
+            }
+            float values[16], dot[2]{};
+#pragma unroll
+            for (int part = 0; part < 16; ++part) {
+                values[part] = __bfloat162float(key[lane + part * 32]);
+                dot[0] += query[0][part] * values[part];
+                dot[1] += query[1][part] * values[part];
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const float score = __shfl_sync(0xffffffffu, warp_sum(dot[h]), 0) * args.scale;
+                const float next_maximum = fmaxf(maximum[h], score);
+                const float old_mass = expf(maximum[h] - next_maximum);
+                const float new_mass = expf(score - next_maximum);
+                mass[h] = mass[h] * old_mass + new_mass;
+                maximum[h] = next_maximum;
+#pragma unroll
+                for (int part = 0; part < 16; ++part) {
+                    accumulator[h][part] =
+                        accumulator[h][part] * old_mass + new_mass * values[part];
+                }
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            if (lane == 0) {
+                maxima[h][warp] = maximum[h];
+                denominators[h][warp] = mass[h];
+            }
+#pragma unroll
+            for (int part = 0; part < 16; ++part) {
+                partial[h][warp][lane + part * 32] = accumulator[h][part];
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x < 2) {
+            const int h = threadIdx.x;
+            float peak = maxima[h][0];
+            for (int i = 1; i < Warps; ++i) { peak = fmaxf(peak, maxima[h][i]); }
+            float total = 0;
+            for (int i = 0; i < Warps; ++i) {
+                weights[h][i] = expf(maxima[h][i] - peak);
+                total += denominators[h][i] * weights[h][i];
+            }
+            denominator[h] = total;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+#pragma unroll
+            for (int half_index = 0; half_index < 2; ++half_index) {
+                const int feature = threadIdx.x + 256 * half_index;
+                float numerator = 0;
+                for (int i = 0; i < Warps; ++i) {
+                    numerator += partial[h][i][feature] * weights[h][i];
+                }
+                auto value = __float2bfloat16_rn(numerator / denominator[h]);
+                // Complete warps only. Keep the BF16 boundary and rotary_tail's
+                // operand order, including which product rounds before the FMA.
+                if (feature >= 448) {
+                    const float own = __bfloat162float(value);
+                    const float other = __shfl_xor_sync(0xffffffffu, own, 1);
+                    const float angle = -__fmul_rn(float(position), frequency[(feature - 448) / 2]);
+                    float sine, cosine;
+                    sincosf(angle, &sine, &cosine);
+                    value = __float2bfloat16_rn((lane & 1) ? fmaf(other, sine, own * cosine)
+                                                           : fmaf(own, cosine, -other * sine));
+                }
+                args.out[token * args.output_pitch + (head + h) * 512 + feature] = value;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 template <int Warps, typename Accumulation>
 __global__ void attention_partitioned_fp64_kernel(Attention args) {
     static_assert(std::is_same_v<Accumulation, double>);
@@ -322,7 +432,7 @@ void sparse_mqa_prefill_tile(const Tensor& query, const Tensor& old_window,
                              const Tensor* compressed, const Tensor* selected,
                              const Tensor* selected_counts, float scale, Tensor& out,
                              cudaStream_t stream, SparseMqaPrecision precision,
-                             bool fp64_partitioned) {
+                             bool fp64_partitioned, const Tensor* inverse_frequency) {
     if (fp64_partitioned && precision != SparseMqaPrecision::fp64) {
         throw std::invalid_argument("sparse MQA prefill: partitioned FP64 requires FP64 precision");
     }
@@ -372,7 +482,15 @@ void sparse_mqa_prefill_tile(const Tensor& query, const Tensor& old_window,
                    selected == nullptr ? 0 : selected->ne[0],
                    scale,
                    first};
-    if (precision == SparseMqaPrecision::fp32) {
+    if (inverse_frequency != nullptr) {
+        if (precision != SparseMqaPrecision::fp32 || width != 512 || heads % 2 != 0) {
+            throw std::invalid_argument("sparse MQA prefill: invalid inverse rotary profile");
+        }
+        vector(*inverse_frequency, DType::FP32, 32);
+        const auto blocks = static_cast<int>(std::min<std::int64_t>(jobs / 2, 65535));
+        attention_pair_inverse_kernel<<<blocks, 256, 0, stream>>>(
+            args, static_cast<const float*>(inverse_frequency->data));
+    } else if (precision == SparseMqaPrecision::fp32) {
         const auto blocks = static_cast<int>(std::min<std::int64_t>(jobs, 65535));
         attention_partitioned_fp32_kernel<8><<<blocks, 256, 0, stream>>>(args);
     } else if (fp64_partitioned) {

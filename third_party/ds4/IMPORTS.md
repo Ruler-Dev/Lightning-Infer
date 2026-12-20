@@ -17,6 +17,13 @@
 | `src/models/deepseek_v41/prefill_experts.{h,cu}` | host side modeled on the ds4 vec impls | New Infernix host API: grouped launches per (gate, down) format pair, column gather, route-order combine (`INFERNIX_DEEPSEEK_PREFILL_EXPERT_MAJOR`). |
 | `src/models/deepseek_v41/ds4_experts.{h,cu}` | host side modeled on `ds4_mmq_moe_gate_up_mid_vec_impl` / `ds4_mmq_moe_down_sum6_vec_impl` | New Infernix host API (Weight/Tensor validation, format dispatch, workspace layout, `INFERNIX_DEEPSEEK_DS4_EXPERTS` switch, `INFERNIX_DEEPSEEK_DS4_DOWN_ROWS` tuning). |
 
+Grouped prefill only, startup setting `INFERNIX_DEEPSEEK_EM_FULL_DOT`
+(default 0, bit 0 gate/up, bit 1 down). For four-token IQ tiles, compute
+the padded rows using the existing aliases of the first row and discard
+them before reduction and stores. The Q8_0 and eight-token paths stay
+unchanged. Check each mode in a separate process with
+`infernix_deepseek_v41_prefill_experts_gpu_test --device N --bench`.
+
 Use in Infernix (switch `INFERNIX_DEEPSEEK_DS4_EXPERTS=1`, default 0):
 `ExpertBlock::execute` (every routed/shared expert call site with 2 <= T <= 48, or T = 1 when GEMV v2 is off; a lone T=1 expert measured no faster than GEMV v2) and the lane decode path of
 `ffn_pipelined` (`program.cpp`, `run_resident_gpus`: all VRAM-resident GPU routes of a layer in one

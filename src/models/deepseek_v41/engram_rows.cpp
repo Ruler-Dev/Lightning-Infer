@@ -355,13 +355,14 @@ EngramRows::Gather EngramRows::begin(std::uint32_t layer, std::span<const std::u
         offsets.push_back(address / block_bytes);
         offsets.push_back((address + row_bytes - 1) / block_bytes);
     }
+    if (!extents.empty()) {
+        gather.ticket = source.direct->submit(extents, row_bytes, false, layer);
+    }
+    // Block accounting only touches workspace scratch. The reader owns its submitted extents.
     std::sort(offsets.begin(), offsets.end());
     gather.blocks = static_cast<std::uint64_t>(std::unique(offsets.begin(), offsets.end()) -
                                                offsets.begin());
     workspace.counters_.rows += rows.size();
-    if (!extents.empty()) {
-        gather.ticket = source.direct->submit(extents, row_bytes, false, layer);
-    }
     gather.active = true;
     return gather;
 }

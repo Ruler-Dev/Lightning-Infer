@@ -54,6 +54,9 @@ void sparse_mqa_prefill(const Tensor& query, const Tensor& old_window, const Ten
  * the chunk's columns 0..first+T-1 (at least every one a tile column attends). Column t has
  * global position begin+first+t; every other rule, and every column's arithmetic, is that of
  * sparse_mqa_prefill over the whole chunk (bitwise the same output column).
+ * With inverse_frequency (contiguous FP32[32], disjoint from out), additionally apply
+ * inverse rotary_tail to the last 64 features after BF16_RNE at begin+first+t.
+ * This composition requires FP32 attention, D=512 and an even head count.
  */
 void sparse_mqa_prefill_tile(const Tensor& query, const Tensor& old_window,
                              const Tensor& chunk_kv, std::int32_t begin, std::int32_t first,
@@ -62,6 +65,7 @@ void sparse_mqa_prefill_tile(const Tensor& query, const Tensor& old_window,
                              const Tensor* selected_counts, float scale, Tensor& out,
                              cudaStream_t stream,
                              SparseMqaPrecision precision = SparseMqaPrecision::fp64,
-                             bool fp64_partitioned = false);
+                             bool fp64_partitioned = false,
+                             const Tensor* inverse_frequency = nullptr);
 
 }

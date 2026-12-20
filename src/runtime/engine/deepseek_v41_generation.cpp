@@ -330,7 +330,8 @@ DeepSeekV41Program::inspect_source(const contract::RequestBasePlan& base,
     }
     source.reuse_path = source.reused_tokens ? PrefixReusePath::Checkpoint : PrefixReusePath::Root;
     source.remaining_work = make_prefill_work(
-        source.reused_tokens, base.tokens.size() - source.reused_tokens, 0, 0, generation_->chunk);
+        source.reused_tokens, base.tokens.size() - source.reused_tokens, 0, 0,
+        native_->generation_prefill_span(generation_->chunk));
     return source;
 }
 
@@ -495,7 +496,8 @@ contract::PrefillProgress DeepSeekV41Program::advance_prefill(contract::Sequence
     const bool capture_prefix = state.cache_bytes && state.base.options.allow_prefix_reuse;
     const auto boundary =
         capture_prefix && state.frontier < prompt_tokens - 1 ? prompt_tokens - 1 : prompt_tokens;
-    const auto count = (std::min)(state.chunk, boundary - state.frontier);
+    const auto count = (std::min)(native_->generation_prefill_span(state.chunk),
+                                  boundary - state.frontier);
     auto logits      = native_->prefill(
         std::span<const TokenId>(state.base.tokens).subspan(state.frontier, count));
     state.frontier += count;
@@ -649,13 +651,11 @@ DeepSeekV41Program::decode_batched_round(std::chrono::steady_clock::time_point r
         return result;
     };
     callbacks.select = [&](std::span<const float> row, std::span<const TokenId> prefix) {
-        auto counts = state.frequencies;
-        for (const auto token : prefix) { ++counts.at(token); }
         if (publication.draws != prefix.size() || prefix.size() >= 6) {
             throw std::logic_error("DeepSeek DSpark sampling prefix mismatch");
         }
-        const auto token = sample_deepseek_logits(row, state.base.options.sampling, counts,
-                                                  state.random);
+        const auto token = sample_deepseek_prefix(
+            row, state.base.options.sampling, state.frequencies, prefix, state.random);
         publication.random_after[prefix.size()] = state.random;
         ++publication.draws;
         return token;
@@ -830,13 +830,11 @@ DeepSeekV41Program::decode(std::span<const contract::SequenceHandle> sequences,
                 };
                 callbacks.select = [&](std::span<const float> row,
                                         std::span<const TokenId> prefix) {
-                    auto counts = state.frequencies;
-                    for (const auto token : prefix) { ++counts.at(token); }
                     if (state.publication->draws != prefix.size() || prefix.size() >= 6) {
                         throw std::logic_error("DeepSeek DSpark sampling prefix mismatch");
                     }
-                    const auto token = sample_deepseek_logits(row, state.base.options.sampling,
-                                                               counts, state.random);
+                    const auto token = sample_deepseek_prefix(
+                        row, state.base.options.sampling, state.frequencies, prefix, state.random);
                     state.publication->random_after[prefix.size()] = state.random;
                     ++state.publication->draws;
                     return token;
