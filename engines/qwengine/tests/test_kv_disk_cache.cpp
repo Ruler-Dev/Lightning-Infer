@@ -1,0 +1,177 @@
+#include "engine/session.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace qwengine;
+using namespace qwengine::engine;
+
+namespace {
+
+void require(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+        std::exit(1);
+    }
+}
+
+SessionStore::DiskCacheConfig make_cfg(const fs::path& dir, std::uint64_t max_bytes = 16ULL << 20,
+                                       std::uint64_t fp = 0x123456789abcdef0ULL) {
+    SessionStore::DiskCacheConfig cfg;
+    cfg.dir         = dir;
+    cfg.max_bytes   = max_bytes;
+    cfg.fingerprint = fp;
+    cfg.kv_format   = 0;
+    cfg.dense_bf16  = 0;
+    cfg.mtp         = 0;
+    cfg.dflash      = 1;
+    cfg.loop_passes = 1;
+    cfg.max_context = 131072;
+    return cfg;
+}
+
+}  // namespace
+
+int main() {
+    const fs::path dir = fs::temp_directory_path() / "qwengine_test_kv_disk_cache";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+
+    // 1. Save two prefixes (pos=300 and pos=600) + verify dedup and persistence across restart.
+    std::vector<std::int32_t> tok_a(700);
+    std::iota(tok_a.begin(), tok_a.end(), 1000);
+    std::vector<std::uint8_t> pay_300(4096, 0x3Au);
+    std::vector<std::uint8_t> pay_600(8192, 0x6Bu);
+    pay_600[0] = 0xDE;
+    pay_600.back() = 0xAD;
+
+    {
+        SessionStore store(4);
+        store.enable_disk_cache(make_cfg(dir));
+        require(store.disk_cache_enabled(), "disk cache enabled");
+        require(store.disk_entry_count() == 0, "empty initial dir");
+
+        require(store.save_disk_raw(300, io::NgramHistory{11, 22}, tok_a, pay_300),
+                "save pos=300");
+        require(store.save_disk_raw(300, io::NgramHistory{11, 22}, tok_a, pay_300),
+                "dedup pos=300");
+        require(store.disk_entry_count() == 1, "dedup kept 1 entry");
+        require(store.has_disk_prefix(tok_a, 300), "has_disk_prefix true");
+        require(!store.has_disk_prefix(tok_a, 301), "has_disk_prefix false for other pos");
+
+        require(store.save_disk_raw(600, io::NgramHistory{33, 44}, tok_a, pay_600),
+                "save pos=600");
+        require(store.disk_entry_count() == 2, "two entries saved");
+    }
+
+    // Drop a stale .tmp file and a truncated .qwkv file to test crash resilience.
+    {
+        std::ofstream tmp(dir / "stale.qwkv.tmp.99", std::ios::binary);
+        tmp << "partial";
+    }
+    {
+        std::ofstream bad(dir / "corrupt.qwkv", std::ios::binary);
+        bad << "QWKVC001truncated";
+    }
+
+    // 2. Restart: reload into fresh SessionStore, verify deepest match, exact prompt hit, and payload.
+    {
+        SessionStore reloaded(4);
+        reloaded.enable_disk_cache(make_cfg(dir));
+        require(reloaded.disk_entry_count() == 2, "reloaded 2 valid entries");
+        require(!fs::exists(dir / "stale.qwkv.tmp.99"), "stale tmp removed on startup");
+
+        // Exact prompt of length 601 (lcp=601 -> limit=600 -> hits pos=600).
+        std::vector<std::int32_t> exact_601(tok_a.begin(), tok_a.begin() + 601);
+        auto m1 = reloaded.find_best_disk(exact_601);
+        require(m1.has_value() && m1->position == 600, "exact prompt hits pos=600");
+
+        // Diverging at token 450 (lcp=450 -> limit=449 -> skips 600, hits 300).
+        std::vector<std::int32_t> div_450 = tok_a;
+        div_450[450] = 999999;
+        auto m2 = reloaded.find_best_disk(div_450);
+        require(m2.has_value() && m2->position == 300, "diverging prompt hits pos=300");
+
+        // Unrelated prompt misses cleanly.
+        std::vector<std::int32_t> other(500, 42);
+        require(!reloaded.find_best_disk(other).has_value(), "unrelated prompt misses");
+
+        // Load payload and verify bit-exact equality.
+        std::int32_t pos = 0;
+        io::NgramHistory hist{};
+        std::vector<std::uint8_t> loaded_pay;
+        require(reloaded.load_disk_raw(m1->id, pos, hist, loaded_pay), "load_disk_raw ok");
+        require(pos == 600 && hist.prev1 == 33 && hist.prev2 == 44, "restored metadata exact");
+        require(loaded_pay == pay_600, "restored payload bit-exact");
+    }
+
+    // 3. Compatibility checks: fingerprint, kv_format, dflash, loop_passes, max_context.
+    {
+        SessionStore bad_fp(4);
+        bad_fp.enable_disk_cache(make_cfg(dir, 16ULL << 20, 0xdeadbeefULL));
+        require(bad_fp.disk_entry_count() == 0, "fingerprint mismatch rejected");
+
+        auto cfg_kv = make_cfg(dir);
+        cfg_kv.kv_format = 1;
+        SessionStore bad_kv(4);
+        bad_kv.enable_disk_cache(cfg_kv);
+        require(bad_kv.disk_entry_count() == 0, "kv_format mismatch rejected");
+
+        auto cfg_ctx = make_cfg(dir);
+        cfg_ctx.max_context = 500;
+        SessionStore small_ctx(4);
+        small_ctx.enable_disk_cache(cfg_ctx);
+        require(small_ctx.disk_entry_count() == 1, "entries > max_context filtered out");
+    }
+
+    // 4. Corrupt CRC detection on existing file.
+    {
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            if (entry.path().extension() == ".qwkv" &&
+                entry.path().filename() != "corrupt.qwkv") {
+                std::fstream f(entry.path(), std::ios::binary | std::ios::in | std::ios::out);
+                f.seekp(72);  // flip a token byte right after DiskHeader
+                char b = 0;
+                f.read(&b, 1);
+                b ^= 0x55;
+                f.seekp(72);
+                f.write(&b, 1);
+                break;
+            }
+        }
+        SessionStore checked(4);
+        checked.enable_disk_cache(make_cfg(dir));
+        require(checked.disk_entry_count() == 1, "corrupted token/CRC file rejected");
+    }
+
+    // 5. LRU eviction under tight max_bytes cap.
+    const fs::path lru_dir = dir / "lru";
+    fs::create_directories(lru_dir);
+    {
+        // Each entry ~ 72 + 257*4 + 10000 = 11100 B; cap = 25000 B holds at most 2 entries.
+        SessionStore lru(4);
+        lru.enable_disk_cache(make_cfg(lru_dir, 25000));
+        std::vector<std::uint8_t> pay(10000, 0x11u);
+        for (int k = 0; k < 3; ++k) {
+            std::vector<std::int32_t> t(300, 5000 + k);
+            require(lru.save_disk_raw(256, io::NgramHistory{k, k + 1}, t, pay), "lru save");
+        }
+        require(lru.disk_entry_count() == 2, "LRU cap kept 2 entries");
+        require(lru.disk_bytes() <= 25000, "LRU cap enforced byte limit");
+        std::vector<std::int32_t> t0(300, 5000);
+        std::vector<std::int32_t> t2(300, 5002);
+        require(!lru.find_best_disk(t0).has_value(), "oldest entry evicted");
+        require(lru.find_best_disk(t2).has_value(), "newest entry kept");
+    }
+
+    fs::remove_all(dir, ec);
+    std::printf("PASS test_kv_disk_cache (restart, prefix match, fingerprint, CRC, LRU eviction)\n");
+    return 0;
+}

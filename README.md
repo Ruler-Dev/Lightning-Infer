@@ -22,6 +22,10 @@ Local C++/CUDA inference engine for **Qwen3.8-Flash-Next**: 110-125 tok/s in cod
 
 ---
 
+## Qwen4 on Windows
+
+The [standalone Qwengine source](engines/QWENGINE-WINDOWS.md) runs Qwen4-35B-A3B with optional DFlash2 and vision on a second CUDA device. It has its own build and HTTP server. The main Lightning Infer targets and Flash Next installation are independent.
+
 ## Overview
 
 - **The problem.** Qwen3.8-Flash-Next is a mixture-of-experts model with 48 layers of 512 experts each

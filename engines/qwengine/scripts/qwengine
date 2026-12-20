@@ -1,0 +1,386 @@
+#!/usr/bin/env bash
+# qwengine: run Qwen4-35B-A3B NVFP4 on qwengine as an OpenAI-compatible server. `qwengine help` for usage.
+set -euo pipefail
+
+SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
+ROOT="$(cd -- "$(dirname -- "$SELF")/.." && pwd -P)"
+UNIT="qwengine-serve"
+CONFIG="$HOME/.config/qwengine/env"
+RUN="$ROOT/.run"
+NOTIFY=0
+MODE=systemd
+
+# Prefer the installer build (build-install/), falling back to a developer build (build/).
+if [[ -x "$ROOT/build-install/apps/qwengine-serve" ]]; then
+  BUILD="$ROOT/build-install"
+else
+  BUILD="$ROOT/build"
+fi
+SERVER="$BUILD/apps/qwengine-serve"
+PROFILE="$BUILD/profile.env"
+
+usage() {
+  cat <<HELP
+Usage: qwengine <command> [arguments]
+
+Commands
+  serve [args...]   Run the server in the foreground (Ctrl-C stops it). Extra arguments are passed
+                    to qwengine-serve after the profile, so later flags win (e.g. --ctx 131072).
+  start [args...]   Start the server in the background as the systemd user unit $UNIT (or, without
+                    a systemd user session, as a nohup process logging to .run/qwengine.log), wait
+                    until /health answers, then print the API URL and model id.
+  stop              Stop the server and wait until the port is free.
+  restart [args...] Stop and start the server.
+  status            Server state, /health, /v1/models and GPU memory. Exit 0 ready, 1 starting, 3 stopped.
+  logs [-f]         Server log (journalctl --user -u $UNIT, or .run/qwengine.log); -f follows it.
+  update            Update the code, rebuild the server and update the model: bash setup.sh --update.
+  help              This text.
+
+Settings: environment variables, or shell assignments in $CONFIG (the environment wins).
+  QWENGINE_MODEL_DIR      model folder (default \$ROOT/models/Qwen4-35B-A3B-NVFP4-Abliterated)
+  QWENGINE_DFLASH_DIR     DFlash2 draft checkpoint folder (auto-detected at <model>/dflash2; set "none" to use MTP)
+  QWENGINE_LOOP_DIR       optional recurrent-depth loop adapter folder (e.g. Looped-Qwen4-35B-A3B)
+  QWENGINE_LOOP_DEPTH     loop core passes when QWENGINE_LOOP_DIR is set (1=off, 2, 3)
+  QWENGINE_LOOP_CD_OMEGA  optional LoopCD-Hidden extrapolation weight (e.g. 0.15)
+  HOST, PORT              bind address (default 127.0.0.1, 8004)
+  QWENGINE_CTX            context length in tokens (default: 262144 on >=32 GB, 65536 on 24 GB)
+  QWENGINE_PREFILL_CHUNK  prefill chunk tokens (default: 4096 on >=32 GB, 2048 on 24 GB)
+  QWENGINE_EMBED_VRAM     optional 0|1 override for token embedding placement (auto keeps on host on 24 GB)
+  QWENGINE_EXTRA_ARGS     extra server flags, split on whitespace (e.g. "--kv k8v4")
+  QWENGINE_START_TIMEOUT  seconds start waits for /health (default 180)
+Relative paths are relative to \$ROOT ($ROOT).
+
+The API has no authentication by default; keep it on loopback.
+Endpoints: http://HOST:PORT/v1/chat/completions, /v1/models, /health.
+HELP
+}
+
+say() { printf '%s\n' "$*"; }
+
+notify() {
+  if (( NOTIFY )) && command -v notify-send >/dev/null 2>&1; then
+    timeout 5 notify-send -a qwengine -u "$1" "$2" "$3" >/dev/null 2>&1 || true
+  fi
+}
+
+die() {
+  printf 'qwengine: %s\n' "$*" >&2
+  notify critical "Qwen4 qwengine" "$*"
+  exit 1
+}
+
+case "${1:-help}" in
+  help|-h|--help) usage; exit 0 ;;
+  update)
+    [[ -f "$ROOT/setup.sh" ]] || die "$ROOT/setup.sh is missing."
+    shift
+    exec bash "$ROOT/setup.sh" --update "$@"
+    ;;
+esac
+
+# ---- settings: config file, then the environment on top ----------------------------------------------
+VARS=(QWENGINE_MODEL_DIR QWENGINE_DFLASH_DIR QWENGINE_LOOP_DIR QWENGINE_LOOP_DEPTH QWENGINE_LOOP_CD_OMEGA HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_EMBED_VRAM QWENGINE_DFLASH_CODEBOOK_VRAM QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT)
+declare -A explicit=()
+for name in "${VARS[@]}"; do
+  if [[ -v $name ]]; then explicit[$name]="${!name}"; fi
+done
+if [[ -r "$CONFIG" ]]; then
+  set +u
+  # shellcheck source=/dev/null
+  source "$CONFIG"
+  set -u
+fi
+for name in "${!explicit[@]}"; do printf -v "$name" '%s' "${explicit[$name]}"; done
+
+[[ -x "$SERVER" ]] \
+  || die "qwengine-serve is not built ($SERVER). Run: bash $ROOT/setup.sh and choose 1 (or cmake --preset release && cmake --build build -j)."
+
+profile_host='127.0.0.1'
+profile_port='8004'
+profile_ctx='262144'
+profile_prefill_chunk='4096'
+profile_model_id='qwen4-35b-a3b'
+profile_directory='Qwen4-35B-A3B-NVFP4-Abliterated'
+profile_cuda_arch=''
+profile_vram_tier=''
+profile_flags=(--kv k8v8 --spec auto --default-max-tokens 32768 --model-id qwen4-35b-a3b)
+profile_required=(config.json generation_config.json model.safetensors.index.json tokenizer-compat/tokenizer.json tokenizer-compat/tokenizer_config.json tokenizer-compat/chat_template.jinja)
+if [[ -r "$PROFILE" ]]; then
+  # shellcheck source=/dev/null
+  source "$PROFILE"
+fi
+
+absolute() { if [[ -z "$1" || "$1" == /* ]]; then say "$1"; else say "$ROOT/$1"; fi; }
+HOST="${HOST:-$profile_host}"
+PORT="${PORT:-$profile_port}"
+QWENGINE_CTX="${QWENGINE_CTX:-$profile_ctx}"
+QWENGINE_PREFILL_CHUNK="${QWENGINE_PREFILL_CHUNK:-$profile_prefill_chunk}"
+QWENGINE_MODEL_DIR="$(absolute "${QWENGINE_MODEL_DIR:-models/$profile_directory}")"
+if [[ "${QWENGINE_DFLASH_DIR-}" == none || "${QWENGINE_DFLASH_DIR-}" == off ]]; then
+  QWENGINE_DFLASH_DIR=""
+else
+  QWENGINE_DFLASH_DIR="$(absolute "${QWENGINE_DFLASH_DIR-}")"
+  if [[ -z "$QWENGINE_DFLASH_DIR" && -f "$QWENGINE_MODEL_DIR/dflash2/config.json" && -f "$QWENGINE_MODEL_DIR/dflash2/model.safetensors" ]]; then
+    QWENGINE_DFLASH_DIR="$QWENGINE_MODEL_DIR/dflash2"
+  elif [[ -z "$QWENGINE_DFLASH_DIR" && -f "$ROOT/models/Qwen4-35B-A3B-Dflash2/config.json" ]]; then
+    QWENGINE_DFLASH_DIR="$ROOT/models/Qwen4-35B-A3B-Dflash2"
+  fi
+fi
+QWENGINE_LOOP_DIR="$(absolute "${QWENGINE_LOOP_DIR-}")"
+QWENGINE_LOOP_DEPTH="${QWENGINE_LOOP_DEPTH-}"
+QWENGINE_LOOP_CD_OMEGA="${QWENGINE_LOOP_CD_OMEGA-}"
+QWENGINE_EMBED_VRAM="${QWENGINE_EMBED_VRAM-}"
+QWENGINE_DFLASH_CODEBOOK_VRAM="${QWENGINE_DFLASH_CODEBOOK_VRAM-}"
+QWENGINE_EXTRA_ARGS="${QWENGINE_EXTRA_ARGS-}"
+QWENGINE_START_TIMEOUT="${QWENGINE_START_TIMEOUT:-180}"
+export HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_MODEL_DIR QWENGINE_DFLASH_DIR QWENGINE_LOOP_DIR QWENGINE_LOOP_DEPTH QWENGINE_LOOP_CD_OMEGA QWENGINE_EMBED_VRAM QWENGINE_DFLASH_CODEBOOK_VRAM QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT
+
+# ---- helpers --------------------------------------------------------------------------------------
+case "$HOST" in
+  0.0.0.0|'') PROBE=127.0.0.1 URL_HOST=127.0.0.1 ;;
+  ::|'[::]') PROBE=::1 URL_HOST='[::1]' ;;
+  \[*\]) PROBE="${HOST:1:-1}" URL_HOST="$HOST" ;;
+  *:*) PROBE="$HOST" URL_HOST="[$HOST]" ;;
+  *) PROBE="$HOST" URL_HOST="$HOST" ;;
+esac
+BASE="http://$URL_HOST:$PORT"
+
+http_get() { curl -fsS --max-time 3 "$BASE$1" 2>/dev/null; }
+port_open() { timeout 2 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$PROBE" "$PORT" 2>/dev/null; }
+
+json_field() {
+  local re="\"$1\":(\"([^\"]*)\"|[^,}]*)"
+  [[ "$2" =~ $re ]] || return 0
+  if [[ "${BASH_REMATCH[1]}" == \"* ]]; then say "${BASH_REMATCH[2]}"; else say "${BASH_REMATCH[1]}"; fi
+}
+
+have_systemd() { command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; }
+unit_state() { systemctl --user show -p ActiveState --value "$UNIT" 2>/dev/null || true; }
+unit_running() { have_systemd && [[ "$(unit_state)" =~ ^(active|activating|reloading|deactivating)$ ]]; }
+
+fallback_pid() {
+  local pid
+  [[ -r "$RUN/qwengine.pid" ]] || return 1
+  pid="$(<"$RUN/qwengine.pid")"
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && grep -qa qwengine "/proc/$pid/cmdline" 2>/dev/null \
+    && say "$pid"
+}
+
+is_running() { unit_running || fallback_pid >/dev/null; }
+
+recent_log() {
+  if [[ "$MODE" == fallback ]]; then
+    tail -n 40 "$RUN/qwengine.log" 2>/dev/null || true
+  else
+    journalctl --user -u "$UNIT" --since "@$1" -n 40 --no-pager -o cat 2>/dev/null || true
+  fi
+}
+
+require_curl() { command -v curl >/dev/null 2>&1 || die "curl is required (install it with your package manager)."; }
+
+check_install() {
+  local missing=() name
+  for name in "${profile_required[@]}"; do [[ -f "$QWENGINE_MODEL_DIR/$name" ]] || missing+=("$name"); done
+  (( ${#missing[@]} == 0 )) || die "The model is missing or incomplete in $QWENGINE_MODEL_DIR (missing: ${missing[*]}). \
+Run: bash $ROOT/setup.sh and choose 2 (download/resume the model), or set QWENGINE_MODEL_DIR to an existing download."
+}
+
+# ---- commands -------------------------------------------------------------------------------------
+cmd_serve() {
+  check_install
+  local args=(
+    --model-dir "$QWENGINE_MODEL_DIR"
+    --host "$HOST"
+    --port "$PORT"
+    --ctx "$QWENGINE_CTX"
+    --prefill-chunk "$QWENGINE_PREFILL_CHUNK"
+    "${profile_flags[@]}"
+  )
+  if [[ -n "$QWENGINE_DFLASH_DIR" ]]; then
+    args+=(--dflash-dir "$QWENGINE_DFLASH_DIR")
+  fi
+  if [[ -n "$QWENGINE_LOOP_DIR" ]]; then
+    args+=(--loop "$QWENGINE_LOOP_DIR")
+    if [[ -n "$QWENGINE_LOOP_DEPTH" ]]; then
+      args+=(--loop-depth "$QWENGINE_LOOP_DEPTH")
+    fi
+    if [[ -n "$QWENGINE_LOOP_CD_OMEGA" ]]; then
+      args+=(--loop-cd-omega "$QWENGINE_LOOP_CD_OMEGA")
+    fi
+  fi
+  local extra=()
+  if [[ -n "$QWENGINE_EXTRA_ARGS" ]]; then
+    read -r -a extra <<< "$QWENGINE_EXTRA_ARGS"
+  fi
+  cd "$ROOT"
+  exec "$SERVER" "${args[@]}" "${extra[@]}" "$@"
+}
+
+cmd_start() {
+  NOTIFY=1
+  require_curl
+  check_install
+  mkdir -p "$RUN"
+  exec 9>"$RUN/start.lock"
+  flock -n 9 || die "Another 'qwengine start' is already waiting for the server."
+  local since body
+  since="$(date +%s)"
+  if body="$(http_get /health)" && [[ "$body" == *'"ok"'* ]]; then
+    say "Already running: $BASE/v1 (model $profile_model_id)"
+    notify normal "Qwen4 qwengine" "Already running: $BASE/v1 (model $profile_model_id)"
+    return 0
+  fi
+  have_systemd || MODE=fallback
+  if is_running; then
+    if fallback_pid >/dev/null; then MODE=fallback; fi
+    say "The server is already starting; waiting for it."
+  elif port_open; then
+    die "Port $PORT on $HOST is used by another program (see: ss -ltnp 'sport = :$PORT'). Stop it or set PORT."
+  elif [[ "$MODE" == systemd ]]; then
+    systemctl --user reset-failed "$UNIT" >/dev/null 2>&1 || true
+    local env=() name
+    for name in "${VARS[@]}"; do
+      if [[ -v $name ]]; then env+=("--setenv=$name=${!name}"); fi
+    done
+    systemd-run --user --quiet --unit="$UNIT" --collect --service-type=exec \
+      --description="Qwen4-35B-A3B NVFP4 (qwengine) on $HOST:$PORT" \
+      --working-directory="$ROOT" --property=TimeoutStopSec=30 \
+      "${env[@]}" "$SELF" serve "$@" \
+      || unit_running || die "systemd-run could not start the user unit $UNIT."
+    say "Started the user unit $UNIT; loading Qwen4-35B-A3B..."
+  else
+    say "--- start $(date '+%F %T') ---" >> "$RUN/qwengine.log"
+    nohup setsid "$SELF" serve "$@" >> "$RUN/qwengine.log" 2>&1 < /dev/null 9>&- &
+    say "$!" > "$RUN/qwengine.pid"
+    say "Started process $! (no systemd user session; log: $RUN/qwengine.log); loading Qwen4-35B-A3B..."
+  fi
+
+  local start=$SECONDS next=0 elapsed
+  while :; do
+    if body="$(http_get /health)" && [[ "$body" == *'"ok"'* ]]; then
+      say "Ready after $((SECONDS - start)) s: $BASE/v1 (model $profile_model_id)"
+      notify normal "Qwen4 qwengine ready" "$BASE/v1 (model $profile_model_id)"
+      return 0
+    fi
+    if ! is_running; then
+      say "The server exited during startup. Last log lines:" >&2
+      recent_log "$since" >&2
+      die "The server failed to start; see: qwengine logs"
+    fi
+    elapsed=$((SECONDS - start))
+    if (( elapsed >= QWENGINE_START_TIMEOUT )); then
+      say "Last log lines:" >&2
+      recent_log "$since" >&2
+      die "Not ready after $elapsed s; it keeps starting. Check: qwengine status, qwengine logs -f; stop: qwengine stop"
+    fi
+    if (( elapsed >= next )); then
+      say "Waiting for $BASE/health (${elapsed} s)..."
+      next=$((next + 10))
+    fi
+    sleep 1
+  done
+}
+
+cmd_stop() {
+  NOTIFY=1
+  local stopped=0 pid
+  if unit_running; then
+    systemctl --user stop "$UNIT" || die "systemctl --user stop $UNIT failed."
+    stopped=1
+  fi
+  if pid="$(fallback_pid)"; then
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in $(seq 60); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    kill -KILL "$pid" 2>/dev/null || true
+    stopped=1
+  fi
+  rm -f "$RUN/qwengine.pid"
+  if (( ! stopped )); then
+    if port_open; then
+      die "Not started by qwengine, but port $PORT on $HOST is in use (see: ss -ltnp 'sport = :$PORT')."
+    fi
+    say "Not running."
+    return 0
+  fi
+  for _ in $(seq 30); do port_open || break; sleep 0.5; done
+  if port_open; then die "Stopped, but port $PORT is still in use (see: ss -ltnp 'sport = :$PORT')."; fi
+  say "Stopped."
+  notify normal "Qwen4 qwengine" "Stopped; GPU memory released."
+}
+
+cmd_status() {
+  require_curl
+  local state='stopped' code=3 health models pid rest value key cards=() re
+  if pid="$(fallback_pid)"; then
+    state="process $pid (log $RUN/qwengine.log)"
+  elif have_systemd && [[ "$(unit_state)" != inactive ]]; then
+    state="unit $UNIT: $(unit_state)"
+  fi
+  say "Server:  $state"
+  if [[ -n "$profile_cuda_arch" ]]; then
+    say "Binary:  $SERVER (sm_$profile_cuda_arch${profile_vram_tier:+, $profile_vram_tier profile})"
+  else
+    say "Binary:  $SERVER"
+  fi
+  say "Model:   $QWENGINE_MODEL_DIR (ctx $QWENGINE_CTX)"
+  if health="$(http_get /health)"; then
+    models="$(http_get /v1/models || true)"
+    say "Health:  $(json_field status "$health")"
+    rest="$models" re='\{([^{}]*)\}(.*)'
+    while [[ "$rest" =~ $re ]]; do
+      value="${BASH_REMATCH[1]}" rest="${BASH_REMATCH[2]}"
+      key="$(json_field id "$value")"
+      [[ -z "$key" ]] || cards+=("$key ($(json_field max_model_len "$value") tokens)")
+    done
+    if (( ${#cards[@]} )); then
+      value="$(IFS=,; say "${cards[*]}")"
+      say "API:     $BASE/v1  ${value//,/, }"
+    else
+      say "API:     $BASE/v1"
+    fi
+    code=0
+  elif is_running; then
+    say "Health:  not answering yet (starting; see: qwengine logs -f)"
+    code=1
+  elif port_open; then
+    say "Health:  port $PORT is used by another program"
+  fi
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    local gpu_line
+    gpu_line="$(nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader 2>/dev/null || true)"
+    if [[ -n "$gpu_line" ]]; then
+      printf '%s\n' "$gpu_line" | sed 's/^/GPU:     /'
+      if [[ "$gpu_line" == *"[N/A]"* && -r /proc/meminfo ]]; then
+        awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END {if (t>0) printf "RAM:     %.1f / %.1f GiB used (unified)\n", (t-a)/1048576, t/1048576}' /proc/meminfo
+      fi
+    fi
+  fi
+  return "$code"
+}
+
+cmd_logs() {
+  local follow=0 rest=() arg
+  for arg in "$@"; do
+    case "$arg" in -f|--follow) follow=1 ;; *) rest+=("$arg") ;; esac
+  done
+  if fallback_pid >/dev/null || ! have_systemd; then
+    [[ -r "$RUN/qwengine.log" ]] || die "No log yet ($RUN/qwengine.log)."
+    if (( follow )); then exec tail -n 200 -F "$RUN/qwengine.log"; fi
+    exec tail -n 200 "$RUN/qwengine.log"
+  fi
+  if (( follow )); then rest+=(-f); fi
+  exec journalctl --user -u "$UNIT" -n 200 --no-pager "${rest[@]}"
+}
+
+command="${1:-help}"
+if (( $# )); then shift; fi
+case "$command" in
+  serve) cmd_serve "$@" ;;
+  start) cmd_start "$@" ;;
+  stop) cmd_stop ;;
+  restart) cmd_stop; cmd_start "$@" ;;
+  status) cmd_status ;;
+  logs) cmd_logs "$@" ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

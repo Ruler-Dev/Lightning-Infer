@@ -17,3 +17,6 @@
 # Binary fixtures under those paths stay untouched.
 /bench/fixtures/**/*.png binary
 /tools/freq_corpus/fixtures/**/*.i64 binary
+
+# Preserve upstream licenses and headers in the standalone Qwengine snapshot.
+/engines/qwengine/third_party/** -whitespace

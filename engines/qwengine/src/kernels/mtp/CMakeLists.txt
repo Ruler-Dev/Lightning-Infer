@@ -1,0 +1,4 @@
+add_library(qwengine_kernels_mtp STATIC mtp.cu)
+qwengine_cuda_target(qwengine_kernels_mtp)
+qwengine_internal_includes(qwengine_kernels_mtp)
+target_link_libraries(qwengine_kernels_mtp PUBLIC qwengine_core)

@@ -1,0 +1,4 @@
+add_library(qwengine_kernels_ple STATIC ple.cu)
+qwengine_cuda_target(qwengine_kernels_ple)
+qwengine_internal_includes(qwengine_kernels_ple)
+target_link_libraries(qwengine_kernels_ple PUBLIC qwengine_core)

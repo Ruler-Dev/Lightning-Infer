@@ -1,0 +1,93 @@
+{
+  "name": "Qwen4-35B-A3B NVFP4 Abliterated - qwengine",
+  "model": {
+    "repo_id": "satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated",
+    "revision": "e0eb70d36f6607602cb8c8c709c8edb9ef282dc3",
+    "version": "v3",
+    "release_notes": "v3 Ultra-Low Refusal oblique abliteration: 0.9% actual refusals (3/340, 2.1% incl. caps — down from 6.2% v2 / 10.0% v1 / 83.8% base), 0.0131 report KLD (2.21x lower than v1), 41/60 LiveCodeBench v6, 53/60 AIME 24+25, 44/44 Math/Code/MCQ, 7/7 OpenAI tool-calling suite",
+    "directory": "Qwen4-35B-A3B-NVFP4-Abliterated",
+    "files": {
+      "config.json": {
+        "size": 26326,
+        "sha256": "018d75a4c98b57e2fc37708ee25bb8e813f9ee098374309f46c28116d5d48990"
+      },
+      "generation_config.json": {
+        "size": 214,
+        "sha256": "41ada76e72a046d97b8fd01dce882fc74e896f47d505de86865208b051c2fa44"
+      },
+      "model.safetensors.index.json": {
+        "size": 13846407,
+        "sha256": "8e6a4071a3b4d5ca42c374b9a74f71c6b7d0ba35cff66a136e3f69905f9b8c85"
+      },
+      "model-00001-of-00003.safetensors": {
+        "size": 10006116632,
+        "sha256": "9727285d0f6978aef4890525ae8f7a2f3f49bee26c9eef3889ceb25ee980602a"
+      },
+      "model-00002-of-00003.safetensors": {
+        "size": 10007327728,
+        "sha256": "51ffffd2b3d4ac12aa29160e7a3370b6f51086084d254dff642117e4d8e557f4"
+      },
+      "model-00003-of-00003.safetensors": {
+        "size": 4773412320,
+        "sha256": "a1b6113debe226282970274bd393ef8d7a8143966eedf3ac2ba0b9e8d31d9298"
+      },
+      "model-fp8-mtp-ple.safetensors": {
+        "size": 21286170818,
+        "sha256": "49f3224ba6425c8d820adfa73ff97c0236bf3e461acf8ceb2a55d33bcaa05f30"
+      },
+      "tokenizer-compat/chat_template.jinja": {
+        "size": 11897,
+        "sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+      },
+      "tokenizer-compat/tokenizer.json": {
+        "size": 13305274,
+        "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+      },
+      "tokenizer-compat/tokenizer_config.json": {
+        "size": 8645,
+        "sha256": "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+      }
+    }
+  },
+  "dflash2": {
+    "repo_id": "incoai/Qwen4-35B-A3B-DFlash2",
+    "revision": "c5a9152602aa9af9165e518f1df3aa09688217fe",
+    "subdirectory": "dflash2",
+    "files": {
+      "config.json": {
+        "size": 2072,
+        "sha256": "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"
+      },
+      "model.safetensors": {
+        "size": 790326328,
+        "sha256": "9b707b7f542bedc150929ccaa303f1d9a86214d9ea8dabdb24f09189373881a1"
+      }
+    }
+  },
+  "serving": {
+    "host": "127.0.0.1",
+    "port": 8004,
+    "ctx": 262144,
+    "prefill_chunk": 4096,
+    "default_max_tokens": 32768,
+    "kv": "k8v8",
+    "spec": "auto",
+    "model_id": "qwen4-35b-a3b"
+  },
+  "runtime": {
+    "cuda": "13.4.92",
+    "cuda_packages": [
+      "nvidia-cuda-nvcc==13.4.92",
+      "nvidia-cuda-crt==13.4.92",
+      "nvidia-nvvm==13.4.92",
+      "nvidia-cuda-runtime==13.4.92",
+      "nvidia-cuda-cccl==13.3.4.3.1",
+      "nvidia-nvtx==13.4.92",
+      "nvidia-cublas==13.8.0.4"
+    ],
+    "build_tools": [
+      "cmake==4.4.4",
+      "ninja==1.13.2"
+    ]
+  }
+}
