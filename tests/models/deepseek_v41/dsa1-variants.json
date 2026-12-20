@@ -1,0 +1,139 @@
+{
+  "kind": "deepseek-v41-variants-v1",
+  "variants": [
+    {
+      "name": "base",
+      "overrides": {
+        "INFERNIX_DEEPSEEK_PREFILL_EM_STAGING_MIB": "80",
+        "INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_ENGRAM_BATCHED": "0"
+      }
+    },
+    {
+      "name": "q5",
+      "overrides": {
+        "INFERNIX_DEEPSEEK_PREFILL_EM_STAGING_MIB": "80",
+        "INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_ENGRAM_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_Q5": "1"
+      }
+    },
+    {
+      "name": "mqa",
+      "overrides": {
+        "INFERNIX_DEEPSEEK_PREFILL_EM_STAGING_MIB": "80",
+        "INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_ENGRAM_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_PAIR_MQA": "1"
+      }
+    },
+    {
+      "name": "early",
+      "overrides": {
+        "INFERNIX_DEEPSEEK_PREFILL_EM_STAGING_MIB": "80",
+        "INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_ENGRAM_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_EARLY_ENGRAM": "1"
+      }
+    },
+    {
+      "name": "upload",
+      "overrides": {
+        "INFERNIX_DEEPSEEK_PREFILL_EM_STAGING_MIB": "80",
+        "INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_ENGRAM_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_EARLY_UPLOAD": "1"
+      }
+    },
+    {
+      "name": "index",
+      "overrides": {
+        "INFERNIX_DEEPSEEK_PREFILL_EM_STAGING_MIB": "80",
+        "INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_ENGRAM_BATCHED": "0"
+      }
+    },
+    {
+      "name": "skip",
+      "overrides": {
+        "INFERNIX_DEEPSEEK_PREFILL_EM_STAGING_MIB": "80",
+        "INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_ENGRAM_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_SKIP_CARRY": "1"
+      }
+    },
+    {
+      "name": "direct",
+      "overrides": {
+        "INFERNIX_DEEPSEEK_PREFILL_EM_STAGING_MIB": "80",
+        "INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_ENGRAM_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_DIRECT_COLUMNS": "1"
+      }
+    },
+    {
+      "name": "span",
+      "overrides": {
+        "INFERNIX_DEEPSEEK_PREFILL_EM_STAGING_MIB": "80",
+        "INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_ENGRAM_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_EM_SPAN": "8192"
+      }
+    },
+    {
+      "name": "balance",
+      "overrides": {
+        "INFERNIX_DEEPSEEK_PREFILL_EM_STAGING_MIB": "80",
+        "INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_ENGRAM_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_EM_SPAN": "8192",
+        "INFERNIX_DEEPSEEK_PREFILL_BALANCE": "1"
+      }
+    },
+    {
+      "name": "combo",
+      "overrides": {
+        "INFERNIX_DEEPSEEK_PREFILL_EM_STAGING_MIB": "80",
+        "INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_ENGRAM_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_DIRECT_COLUMNS": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_EARLY_ENGRAM": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_EARLY_UPLOAD": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_PAIR_MQA": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_Q5": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_EM_SPAN": "8192",
+        "INFERNIX_DEEPSEEK_PREFILL_BALANCE": "1"
+      }
+    }
+  ],
+  "order": [
+    "base",
+    "direct",
+    "q5",
+    "mqa",
+    "early",
+    "upload",
+    "base",
+    "index",
+    "skip",
+    "span",
+    "balance",
+    "combo",
+    "base"
+  ],
+  "prime": "base",
+  "prefix_cache": "clear",
+  "archived_gate_each_pass": false,
+  "gate": "prime"
+}

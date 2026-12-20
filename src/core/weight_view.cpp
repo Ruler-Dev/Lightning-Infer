@@ -143,6 +143,15 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.high_offset         = aligned(out.code_bytes, 256);
         out.high_bytes          = mul(n, out.high_bytes_per_row);
         out.scale_offset        = add(out.high_offset, aligned(out.high_bytes, 256));
+    } else if (layout == QuantLayout::GgufBlocks) {
+        const auto block = gguf_block_shape(format);
+        if (!block.elements || k % block.elements) {
+            throw std::invalid_argument("GgufBlocks requires complete ggml blocks in each row");
+        }
+        out.group_size = block.elements;
+        out.code_bytes_per_row = mul(k / block.elements, block.bytes);
+        out.code_bytes = mul(n, out.code_bytes_per_row);
+        out.scale_offset = out.code_bytes;
     } else if (layout == QuantLayout::RowScale) {
         if (format != QType::FP8_E4M3FN_ROW_BF16) {
             throw std::invalid_argument("RowScale requires row-scaled FP8");
@@ -205,6 +214,9 @@ bool is_complete_weight(const WeightView& view) {
 
 std::uint64_t weight_scale_offset(const WeightGeometry& geometry, std::uint64_t row,
                                   std::uint64_t group) {
+    if (geometry.layout == QuantLayout::GgufBlocks) {
+        throw std::invalid_argument("ggml scales are embedded inside the stored blocks");
+    }
     if (geometry.shape.size() != 2 || !geometry.group_size || row >= geometry.shape[0] ||
         group >= geometry.padded_columns / geometry.group_size) {
         throw std::invalid_argument("weight scale coordinate exceeds its parent");

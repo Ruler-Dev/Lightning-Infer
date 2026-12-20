@@ -1,6 +1,8 @@
 #include "infernix/ops/projection_fp32.h"
+#include "ops/projection_fp32/direct_f32.h"
 #include "ops/projection_fp32/projection_fp32_route.h"
 #include "ops/projection_fp32/projection_fp32_mma.h"
+#include "ops/linear/gguf/gguf_dispatch.h"
 
 #include "core/per_device.h"
 
@@ -497,6 +499,17 @@ bool tall_route(int rows, int columns, int min_columns, detail::ProjectionRoute 
 } // namespace
 
 void projection_fp32(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    if (weight.qtype == QType::FP32 || (weight.qtype == QType::BF16 && x.dtype == DType::FP32)) {
+        detail::projection_direct_f32(x, weight, out, stream);
+        return;
+    }
+    if (is_gguf(weight.qtype)) {
+        if (out.dtype != DType::FP32) {
+            throw std::invalid_argument("GGUF projection_fp32 requires FP32 output");
+        }
+        gguf::linear_dispatch(x, weight, out, stream);
+        return;
+    }
     detail::projection_fp32_route(x, weight, out, detail::ProjectionRoute::Automatic, stream);
 }
 

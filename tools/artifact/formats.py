@@ -55,8 +55,18 @@ class Nvfp4MulFormat:
     group_size: int
 
 
+@dataclass(frozen=True, slots=True)
+class GgufFormat:
+    """Original ggml blocks; no conversion of codes, scales or row padding."""
+
+    name: str
+    ggml_type: int
+    block_elements: int
+    block_bytes: int
+
+
 NumericFormat: TypeAlias = (
-    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | Nvfp4MulFormat
+    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | Nvfp4MulFormat | GgufFormat
 )
 
 
@@ -71,6 +81,19 @@ Q8_G32_FP16 = QuantFormat("q8_g32_fp16", 8, 32, -127, 127)
 NVFP4 = Nvfp4Format("nvfp4", 16)
 FP8_E4M3FN_ROW_BF16 = Fp8RowFormat("fp8_e4m3fn_row_bf16")
 NVFP4_MUL = Nvfp4MulFormat("nvfp4_mul", 16)
+GGUF_Q8_0 = GgufFormat("gguf_q8_0", 8, 32, 34)
+GGUF_Q5_K = GgufFormat("gguf_q5_k", 13, 256, 176)
+GGUF_IQ2_XXS = GgufFormat("gguf_iq2_xxs", 16, 256, 66)
+GGUF_IQ2_XS = GgufFormat("gguf_iq2_xs", 17, 256, 74)
+GGUF_IQ3_XXS = GgufFormat("gguf_iq3_xxs", 18, 256, 98)
+GGUF_IQ1_S = GgufFormat("gguf_iq1_s", 19, 256, 50)
+GGUF_IQ4_NL = GgufFormat("gguf_iq4_nl", 20, 32, 18)
+GGUF_IQ2_S = GgufFormat("gguf_iq2_s", 22, 256, 82)
+GGUF_IQ1_M = GgufFormat("gguf_iq1_m", 29, 256, 56)
+GGUF_MXFP4 = GgufFormat("gguf_mxfp4", 39, 32, 17)
+GGUF_Q6_K = GgufFormat("gguf_q6_k", 14, 256, 210)
+GGUF_IQ3_S = GgufFormat("gguf_iq3_s", 21, 256, 110)
+GGUF_Q2_K = GgufFormat("gguf_q2_k", 10, 256, 84)
 
 
 DIRECT_FORMATS = MappingProxyType({item.name: item for item in (BF16, FP32, INT32)})
@@ -80,6 +103,12 @@ QUANT_FORMATS = MappingProxyType(
 NVFP4_FORMATS = MappingProxyType({NVFP4.name: NVFP4})
 FP8_ROW_FORMATS = MappingProxyType({FP8_E4M3FN_ROW_BF16.name: FP8_E4M3FN_ROW_BF16})
 NVFP4_MUL_FORMATS = MappingProxyType({NVFP4_MUL.name: NVFP4_MUL})
+GGUF_FORMATS = MappingProxyType(
+    {item.name: item for item in (
+        GGUF_Q8_0, GGUF_Q5_K, GGUF_IQ2_XXS, GGUF_IQ2_XS, GGUF_IQ3_XXS, GGUF_IQ1_S, GGUF_IQ4_NL, GGUF_IQ2_S, GGUF_IQ1_M, GGUF_MXFP4, GGUF_Q6_K, GGUF_IQ3_S, GGUF_Q2_K
+    )}
+)
+GGUF_FORMATS_BY_TYPE = MappingProxyType({item.ggml_type: item for item in GGUF_FORMATS.values()})
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -87,6 +116,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **NVFP4_FORMATS,
         **FP8_ROW_FORMATS,
         **NVFP4_MUL_FORMATS,
+        **GGUF_FORMATS,
     }
 )
 
@@ -190,6 +220,22 @@ __all__ = [
     "Fp8RowFormat",
     "Nvfp4MulFormat",
     "NumericFormat",
+    "GgufFormat",
+    "GGUF_FORMATS",
+    "GGUF_FORMATS_BY_TYPE",
+    "GGUF_Q8_0",
+    "GGUF_Q5_K",
+    "GGUF_IQ2_XXS",
+    "GGUF_IQ2_XS",
+    "GGUF_IQ3_XXS",
+    "GGUF_IQ1_S",
+    "GGUF_IQ4_NL",
+    "GGUF_IQ2_S",
+    "GGUF_IQ1_M",
+    "GGUF_MXFP4",
+    "GGUF_Q6_K",
+    "GGUF_IQ3_S",
+    "GGUF_Q2_K",
     "get_format",
     "decode_e2m1_word",
     "decode_e4m3fn_word",

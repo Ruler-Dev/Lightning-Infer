@@ -36,6 +36,21 @@ void projection_fp32(const Tensor& x, std::span<const Tensor* const> weights, Te
  * w_hat[n, k] = fl32(code[n, k] * scale[n, k / G]) for the group size G (32 or 64), which is
  * exact. The summation order again depends only on K. K is a multiple of 8 and at most 3072; the
  * weight's padded K is a multiple of G.
+ * Original GGUF block weights in GgufBlocks layout admit every positive N and T and
+ * K divisible by the format's block width, without the row-split route's K upper bound.
+ * They decode to FP32, consume BF16 or FP32 input and accumulate FP32 without weight or
+ * activation requantization. Output is FP32 [N,T], all tensors are 16-byte aligned,
+ * and each column is bitwise independent of batch shape. The same FP64 oracle and
+ * sum_k |w x| * K * 2^-24 accumulation bound apply.
+ * Native contiguous BF16 weights admit FP32 input without narrowing activations.
+ * Native contiguous FP32 weights also admit every positive N,K,T with BF16 or
+ * FP32 x. Feature axes are contiguous; x and out may have nonoverlapping pitched
+ * columns. Original FP32 weights and FP32 activations are never narrowed. Output
+ * is FP32, using the same FP64 oracle and accumulation bound, plus the gradual
+ * underflow contribution (K+1)*2^-150. Inputs, products and accumulations are
+ * finite. Each column is
+ * bitwise independent of batch shape. Operands are disjoint; no workspace or
+ * hidden allocation, and stream/CUDA Graph execution is supported.
  */
 void projection_fp32(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream);
 

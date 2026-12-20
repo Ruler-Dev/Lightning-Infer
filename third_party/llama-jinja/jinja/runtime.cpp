@@ -782,6 +782,19 @@ value call_expression::execute_impl(context& ctx) {
     // gather arguments
     func_args args(ctx);
     for (auto& arg_stmt : this->args) {
+        if (const auto* spread = dynamic_cast<keyword_spread_expression*>(arg_stmt.get())) {
+            auto mapping = spread->argument->execute(ctx);
+            if (!is_val<value_object>(mapping)) {
+                throw std::runtime_error("** argument must be a mapping, got " + mapping->type());
+            }
+            for (const auto& [key, item] : mapping->as_ordered_object()) {
+                if (!is_val<value_string>(key)) {
+                    throw std::runtime_error("** argument keys must be strings");
+                }
+                args.push_back(mk_val<value_kwarg>(key->as_string().str(), item));
+            }
+            continue;
+        }
         auto arg_val = arg_stmt->execute(ctx);
         args.push_back(arg_val);
     }

@@ -14,6 +14,10 @@ target_link_libraries(infernix_runtime_support PUBLIC infernix_core PRIVATE infe
 add_library(infernix_engine STATIC
   engine/model_instance.cpp
   engine/qwen4_exp_instance.cpp
+  engine/deepseek_v41_instance.cpp
+  engine/deepseek_v41_generation.cpp
+  engine/deepseek_v41_options.cpp
+  engine/deepseek_v41_score.cpp
   contract/sampling.cpp
   engine/engine.cpp
 )

@@ -1,0 +1,33 @@
+{
+  "kind": "deepseek-v41-variants-v1",
+  "variants": [
+    {
+      "name": "base",
+      "overrides": {
+        "INFERNIX_DEEPSEEK_PREFILL_EM_STAGING_MIB": "256",
+        "INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_ENGRAM_BATCHED": "0"
+      }
+    },
+    {
+      "name": "tile80",
+      "overrides": {
+        "INFERNIX_DEEPSEEK_PREFILL_EM_STAGING_MIB": "80",
+        "INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED": "1",
+        "INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED": "0",
+        "INFERNIX_DEEPSEEK_PREFILL_ENGRAM_BATCHED": "0"
+      }
+    }
+  ],
+  "order": [
+    "base",
+    "tile80",
+    "tile80",
+    "base"
+  ],
+  "prime": "base",
+  "prefix_cache": "clear",
+  "archived_gate_each_pass": false,
+  "gate": "prime"
+}

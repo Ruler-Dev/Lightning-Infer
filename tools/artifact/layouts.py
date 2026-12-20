@@ -16,6 +16,8 @@ from typing import Sequence
 
 from .formats import (
     DirectFormat,
+    GgufFormat,
+    GGUF_FORMATS,
     Fp8RowFormat,
     Nvfp4Format,
     Nvfp4MulFormat,
@@ -123,6 +125,8 @@ NVFP4_EXPERT_RG16_V1 = Layout(
     frozenset(("nvfp4_mul",)),
 )
 
+GGUF_BLOCKS_V1 = Layout("gguf_blocks_v1", 256, frozenset(GGUF_FORMATS))
+
 LAYOUTS = MappingProxyType(
     {
         layout.name: layout
@@ -132,6 +136,7 @@ LAYOUTS = MappingProxyType(
             BLOCK_SCALE_K16_M128X4_V1,
             ROW_SCALE_V1,
             NVFP4_EXPERT_RG16_V1,
+            GGUF_BLOCKS_V1,
         )
     }
 )
@@ -350,4 +355,11 @@ def encoded_size(
         return row_scale_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is NVFP4_EXPERT_RG16_V1:
         return expert_bank_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is GGUF_BLOCKS_V1:
+        if not isinstance(numeric_spec, GgufFormat):
+            raise ValueError("gguf_blocks_v1 requires a ggml block format")
+        row_count, columns = _shape(shape, rank=2)
+        if columns % numeric_spec.block_elements:
+            raise ValueError("gguf_blocks_v1 requires whole blocks in every row")
+        return row_count * (columns // numeric_spec.block_elements) * numeric_spec.block_bytes
     raise ValueError(f"unsupported tensor layout: {layout_spec.name!r}")

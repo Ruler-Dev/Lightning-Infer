@@ -1,4 +1,5 @@
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/deepseek_v41_options.h"
 #include "artifact/reader.h"
 #include "artifact/formats.h"
 #include "core/startup.h"
@@ -48,8 +49,10 @@ void validate_devices(const EngineOptions& options, models::Architecture archite
     switch (options.split_handoff) {
     case SplitHandoff::Auto:
     case SplitHandoff::Event:
-    case SplitHandoff::Gate: break;
-    default: throw std::invalid_argument("Engine split_handoff is invalid");
+    case SplitHandoff::Gate:
+        break;
+    default:
+        throw std::invalid_argument("Engine split_handoff is invalid");
     }
     if (options.handoff_timeout_ms == 0 || options.handoff_timeout_ms > kMaximumHandoffTimeoutMs) {
         throw std::invalid_argument("--handoff-timeout-ms must be in [1," +
@@ -74,18 +77,24 @@ void validate_devices(const EngineOptions& options, models::Architecture archite
         throw std::invalid_argument("a layer split across devices (--devices a,b) is not available "
                                     "yet; run on one device (--device N)");
     }
-    // Vision runs across the split: the tower on one GPU, its embeddings copied to the others that read them.
+    // Vision runs across the split: the tower on one GPU, its embeddings copied to the others that
+    // read them.
     static_assert(models::qwen4_exp::kSplitVision);
     // On one GPU a waiting gate can keep the sending segment's work from running until it expires.
     if (devices[0] == devices[1] && options.split_handoff == SplitHandoff::Gate) {
-        throw std::invalid_argument("--split-handoff gate needs the layer split on two different GPUs; a split "
-                                    "on one GPU (--devices A,A) uses the event handoff");
+        throw std::invalid_argument(
+            "--split-handoff gate needs the layer split on two different GPUs; a split "
+            "on one GPU (--devices A,A) uses the event handoff");
     }
 }
 
 } // namespace
 
 void validate_engine_options(const EngineOptions& options, models::Architecture architecture) {
+    if (architecture == models::Architecture::DeepSeekV41) {
+        validate_deepseek_v41_options(options);
+        return;
+    }
     if (options.artifact_path.empty()) {
         throw std::invalid_argument("Engine artifact_path must not be empty");
     }
@@ -104,7 +113,8 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
         }
         // Qwen3.5's headroom is what automatic KV capacity leaves; an explicit capacity has none
         // (Qwen3.8-Flash-Next's is what its expert cache leaves, with any KV capacity).
-        if (architecture == models::Architecture::Qwen3_5 && options.vram_headroom_bytes.has_value()) {
+        if (architecture == models::Architecture::Qwen3_5 &&
+            options.vram_headroom_bytes.has_value()) {
             throw std::invalid_argument(
                 "Qwen3.5 applies --vram-headroom-mib only with --kv-capacity auto");
         }
@@ -124,8 +134,11 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     if (options.max_pending_requests == 0 || options.pending_timeout_ms == 0) {
         throw std::invalid_argument("Engine pending request capacity and timeout must be nonzero");
     }
-    if (const auto interval = options.context_cache.hybrid.persistent_save_interval; interval.count() != 0) {
-        if (interval.count() < 0) { throw std::invalid_argument("prefix cache save interval must not be negative"); }
+    if (const auto interval = options.context_cache.hybrid.persistent_save_interval;
+        interval.count() != 0) {
+        if (interval.count() < 0) {
+            throw std::invalid_argument("prefix cache save interval must not be negative");
+        }
         if (options.context_cache.hybrid.persistent_file.empty()) {
             throw std::invalid_argument("a periodic prefix cache save needs a prefix cache file");
         }
@@ -216,18 +229,21 @@ std::size_t current_free_device_bytes() {
 } // namespace
 
 EngineOptions normalize_engine_options(EngineOptions options, models::Architecture architecture) {
+    if (architecture == models::Architecture::DeepSeekV41) {
+        return normalize_deepseek_v41_options(std::move(options));
+    }
     switch (options.purpose) {
     case EnginePurpose::Generation:
         break;
     case EnginePurpose::CausalScoring:
         options.max_concurrency      = 1;
         options.max_pending_requests = 1;
-        options.kv_capacity         = KvCapacityPolicy::explicit_capacity(options.max_context);
+        options.kv_capacity          = KvCapacityPolicy::explicit_capacity(options.max_context);
         options.speculative          = {};
         options.enable_vision        = false;
         options.use_cuda_graph       = false;
         options.context_cache        = ContextCacheOptions{
-                   .enabled = false, .device_state_slots = 0, .host_capacity_bytes = 0};
+            .enabled = false, .device_state_slots = 0, .host_capacity_bytes = 0};
         break;
     default:
         throw std::invalid_argument("Engine purpose is invalid");
@@ -319,7 +335,8 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
             hybrid.tap_ladder_tokens.value_or(std::max<std::uint32_t>(4096U, 2U * chunk));
         hybrid.tap_min_gap_tokens =
             hybrid.tap_min_gap_tokens.value_or(std::max<std::uint32_t>(1024U, chunk));
-        if ((!qwen4_exp && *hybrid.device_snapshot_slots == 0) || *hybrid.device_snapshot_slots > 64) {
+        if ((!qwen4_exp && *hybrid.device_snapshot_slots == 0) ||
+            *hybrid.device_snapshot_slots > 64) {
             throw std::invalid_argument("hybrid device snapshot slots must be in [1,64]");
         }
         if (*hybrid.max_new_taps > 64) {
@@ -375,7 +392,8 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
     artifact::Reader reader(options.artifact_path);
     inspect.complete();
     StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
-    auto plan = models::qwen3_5::plan_load(reader, models::load_options(options, models::Architecture::Qwen3_5));
+    auto plan = models::qwen3_5::plan_load(
+        reader, models::load_options(options, models::Architecture::Qwen3_5));
     plan.set_host_reserve(options.ram_headroom_bytes);
     binding.complete();
     auto model =
@@ -388,14 +406,14 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
     const auto signature = models::qwen3_5::prefill_signature(*instance->model);
     auto context_cost    = resolve_context_machine_cost(
         {.hardware_class =
-                context_cost_hardware_class(device.props.name, device.props.major, device.props.minor),
-            .prefill_signature = signature},
+             context_cost_hardware_class(device.props.name, device.props.major, device.props.minor),
+         .prefill_signature = signature},
         options.context_cost.preset_path);
     auto planner    = models::qwen3_5::make_sequence_planner(instance->parameters, device, options);
     auto resolution = resolve_kv_capacity(
         options.kv_capacity, planner.capacity_curve(), current_free_device_bytes(),
         options.vram_headroom_bytes.value_or(kDefaultKvCapacityHeadroomBytes));
-    auto sequence   = std::move(planner).finalize(resolution.main_page_groups);
+    auto sequence = std::move(planner).finalize(resolution.main_page_groups);
     if (sequence.device_reservation_bytes() != resolution.runtime_reservation_bytes ||
         sequence.kv_capacity() != resolution.resolved_tokens) {
         throw std::logic_error("resolved KV capacity does not match the finalized Program plan");

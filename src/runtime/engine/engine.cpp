@@ -13,6 +13,7 @@
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/qwen4_exp_instance.h"
+#include "runtime/engine/deepseek_v41_instance.h"
 
 #include <algorithm>
 #include <atomic>
@@ -59,7 +60,8 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
         }
         if (options.execution.thinking.loop == ReasoningLoopAction::Conclude) {
             // So would the loop guard's.
-            throw std::invalid_argument("constraint cannot be combined with reasoning-loop conclude");
+            throw std::invalid_argument(
+                "constraint cannot be combined with reasoning-loop conclude");
         }
         if (options.execution.requested_output_tokens > constraint.steps.size()) {
             throw std::invalid_argument("constraint has fewer steps than requested output tokens");
@@ -85,14 +87,14 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
         }
     }
     runtime::ResolvedRequestOptions resolved;
-    resolved.execution.sampling =
-        runtime::resolve_sampling(defaults, mode, options.execution.sampling, options.constraint.has_value());
+    resolved.execution.sampling = runtime::resolve_sampling(
+        defaults, mode, options.execution.sampling, options.constraint.has_value());
     resolved.execution.requested_output_tokens = options.execution.requested_output_tokens;
     resolved.execution.allow_prefix_reuse      = options.execution.allow_prefix_reuse;
     resolved.execution.thinking                = options.execution.thinking;
     resolved.execution.readout_tokens          = std::move(options.execution.readout_tokens);
     resolved.execution.constraint              = std::move(options.execution.constraint);
-    resolved.stop                            = std::move(options.stop);
+    resolved.stop                              = std::move(options.stop);
     resolved.output                            = options.output;
     resolved.constraint                        = options.constraint;
     resolved.tool_choice                       = std::move(options.tool_choice);
@@ -109,15 +111,16 @@ std::string context_capacity_error(std::size_t prompt_tokens, std::uint32_t max_
 
 class PreparedPrompt::Impl {
 public:
+    template <class ModelPrompt>
     Impl(PromptSummary prompt_summary, PromptPreparationStats preparation, SamplingMode mode,
-         models::qwen3_5::PreparedPrompt prepared)
+         ModelPrompt prepared)
         : summary(std::move(prompt_summary)), prepare(std::move(preparation)), sampling_mode(mode),
           value(std::move(prepared)) {}
 
     PromptSummary summary;
     PromptPreparationStats prepare;
     SamplingMode sampling_mode = SamplingMode::Thinking;
-    models::qwen3_5::PreparedPrompt value;
+    std::variant<models::qwen3_5::PreparedPrompt, models::deepseek_v41::PreparedPrompt> value;
 };
 
 PreparedPrompt::PreparedPrompt() noexcept                            = default;
@@ -207,28 +210,52 @@ public:
     using HybridGenerationCore =
         runtime::EngineCore<runtime::ModelInstance,
                             runtime::HybridResourceManager<runtime::ModelInstance::ModelContract>>;
-    using ScoringCore = runtime::CausalScoreCore<runtime::ModelInstance>;
+    using ScoringCore            = runtime::CausalScoreCore<runtime::ModelInstance>;
+    using DeepSeekScoringCore    = runtime::CausalScoreCore<runtime::DeepSeekV41Instance>;
+    using DeepSeekGenerationCore = runtime::EngineCore<runtime::DeepSeekV41Instance>;
     // Qwen3.8-Flash-Next: the common core over the hybrid manager surface, without a prefix cache.
     using Qwen4ExpCore = runtime::EngineCore<
-        runtime::Qwen4ExpInstance, runtime::HybridResourceManager<runtime::Qwen4ExpInstance::ModelContract>>;
+        runtime::Qwen4ExpInstance,
+        runtime::HybridResourceManager<runtime::Qwen4ExpInstance::ModelContract>>;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>,
                               std::unique_ptr<HybridGenerationCore>, std::unique_ptr<ScoringCore>,
-                              std::unique_ptr<Qwen4ExpCore>>;
+                              std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<DeepSeekScoringCore>,
+                              std::unique_ptr<DeepSeekGenerationCore>>;
 
     explicit Impl(EngineOptions engine_options)
         : options(normalize(std::move(engine_options))),
           device(runtime::initialize_devices(options, extra_devices)) {
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
-        if (architecture == models::Architecture::Qwen4Exp) {
-            auto constructed  = runtime::construct_qwen4_exp(options, device_set());
-            options           = std::move(constructed.options);
-            qwen4             = std::move(constructed.instance);
-            load              = std::move(constructed.load);
-            model_metadata    = std::move(constructed.model_metadata);
+        if (architecture == models::Architecture::DeepSeekV41) {
+            auto constructed    = runtime::construct_deepseek_v41(options, device_set());
+            deepseek            = std::move(constructed.instance);
+            load                = std::move(constructed.load);
+            model_metadata      = std::move(constructed.model_metadata);
             load.cuda_sync_mode = device.sync_mode();
-            sampling_defaults = qwen4->frontend.sampling_defaults();
-            StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
-            core = std::make_unique<Qwen4ExpCore>(*qwen4, device, options, runtime::ContextMachineCostModel{});
+            sampling_defaults   = deepseek->frontend.sampling_defaults();
+            StartupPhaseScope finalize_phase(options.startup_observer,
+                                             StartupPhase::EngineFinalize);
+            if (options.purpose == EnginePurpose::CausalScoring) {
+                core = std::make_unique<DeepSeekScoringCore>(*deepseek, device);
+            } else {
+                core = std::make_unique<DeepSeekGenerationCore>(*deepseek, device, options,
+                                                                runtime::ContextMachineCostModel{});
+            }
+            finalize_phase.complete();
+            return;
+        }
+        if (architecture == models::Architecture::Qwen4Exp) {
+            auto constructed    = runtime::construct_qwen4_exp(options, device_set());
+            options             = std::move(constructed.options);
+            qwen4               = std::move(constructed.instance);
+            load                = std::move(constructed.load);
+            model_metadata      = std::move(constructed.model_metadata);
+            load.cuda_sync_mode = device.sync_mode();
+            sampling_defaults   = qwen4->frontend.sampling_defaults();
+            StartupPhaseScope finalize_phase(options.startup_observer,
+                                             StartupPhase::EngineFinalize);
+            core = std::make_unique<Qwen4ExpCore>(*qwen4, device, options,
+                                                  runtime::ContextMachineCostModel{});
             finalize_phase.complete();
             return;
         }
@@ -264,7 +291,9 @@ public:
     // artifact is reported by the (Qwen3.5) model construction, after option validation.
     EngineOptions normalize(EngineOptions engine_options) {
         try {
-            if (runtime::artifact_is_qwen4_exp(engine_options.artifact_path)) {
+            if (runtime::artifact_is_deepseek_v41(engine_options.artifact_path)) {
+                architecture = models::Architecture::DeepSeekV41;
+            } else if (runtime::artifact_is_qwen4_exp(engine_options.artifact_path)) {
                 architecture = models::Architecture::Qwen4Exp;
             }
         } catch (const std::exception&) {}
@@ -316,7 +345,8 @@ public:
     [[nodiscard]] bool persists_prefix_cache() const noexcept {
         return (std::holds_alternative<std::unique_ptr<HybridGenerationCore>>(core) ||
                 std::holds_alternative<std::unique_ptr<Qwen4ExpCore>>(core)) &&
-               options.context_cache.enabled && options.context_cache.mode == ContextCacheMode::Hybrid &&
+               options.context_cache.enabled &&
+               options.context_cache.mode == ContextCacheMode::Hybrid &&
                !options.context_cache.hybrid.persistent_file.empty();
     }
 
@@ -348,7 +378,8 @@ public:
                                         "%.1f MiB in %.1f s",
                                         static_cast<unsigned long long>(saved.blocks),
                                         static_cast<unsigned long long>(saved.snapshots),
-                                        static_cast<double>(saved.bytes) / 1048576.0, saved.seconds);
+                                        static_cast<double>(saved.bytes) / 1048576.0,
+                                        saved.seconds);
         } else {
             runtime::publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
                                         "prefix cache not saved: %s", saved.message.c_str());
@@ -359,7 +390,10 @@ public:
         return qwen4 != nullptr ? qwen4->frontend : active->frontend;
     }
 
-    [[nodiscard]] std::uint32_t capacity() const { return qwen4 != nullptr ? qwen4->capacity : active->capacity; }
+    [[nodiscard]] std::uint32_t capacity() const {
+        if (deepseek) { return deepseek->capacity; }
+        return qwen4 != nullptr ? qwen4->capacity : active->capacity;
+    }
 
     models::Architecture architecture = models::Architecture::Qwen3_5; // set by normalize
     EngineOptions options;
@@ -371,6 +405,7 @@ public:
     DeviceContext device;
     std::unique_ptr<runtime::ModelInstance> active;
     std::unique_ptr<runtime::Qwen4ExpInstance> qwen4;
+    std::unique_ptr<runtime::DeepSeekV41Instance> deepseek;
     LoadSummary load;
     ModelMetadata model_metadata;
     ModelSamplingDefaults sampling_defaults;
@@ -396,6 +431,15 @@ Engine& Engine::operator=(Engine&&) noexcept = default;
 PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& control) const {
     nvtx::ScopedRange prepare_range(nvtx::Name::FrontendPrepare, nvtx::Category::Runtime);
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (impl_->deepseek) {
+        auto prepared          = impl_->deepseek->frontend.prepare(std::move(input), control);
+        const auto info        = prepared.summary();
+        const auto preparation = prepared.preparation_stats();
+        const auto mode =
+            info.starts_in_reasoning ? SamplingMode::Thinking : SamplingMode::NonThinking;
+        return PreparedPrompt(
+            std::make_unique<PreparedPrompt::Impl>(info, preparation, mode, std::move(prepared)));
+    }
     auto prepared      = impl_->frontend().prepare(std::move(input), control);
     PromptSummary info = prepared.summary();
     const SamplingMode sampling_mode =
@@ -417,6 +461,14 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
         throw RequestError(RequestErrorKind::ContextLengthExceeded,
                            context_capacity_error(token_ids.size(), impl_->capacity()));
     }
+    if (impl_->deepseek) {
+        auto prepared =
+            impl_->deepseek->frontend.prepare_tokens(std::move(token_ids), allow_prefix_identity);
+        const auto info        = prepared.summary();
+        const auto preparation = prepared.preparation_stats();
+        return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
+            info, preparation, SamplingMode::NonThinking, std::move(prepared)));
+    }
     auto prepared = impl_->frontend().prepare_tokens(std::move(token_ids), allow_prefix_identity);
     PromptSummary info = prepared.summary();
     if (info.prompt_tokens > impl_->capacity()) {
@@ -429,6 +481,7 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
 
 std::vector<TokenId> Engine::tokenize_text(std::string_view text) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (impl_->deepseek) { return impl_->deepseek->frontend.tokenize_text(text); }
     return impl_->frontend().tokenize_text(text);
 }
 
@@ -463,8 +516,14 @@ ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t firs
         [&](auto& core) -> ScoreResult {
             using CoreState = std::remove_cvref_t<decltype(core)>;
             if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::ScoringCore>>) {
-                return core->score(std::move(prompt.impl_->value), first_target,
-                                   std::move(options));
+                return core->score(
+                    std::get<models::qwen3_5::PreparedPrompt>(std::move(prompt.impl_->value)),
+                    first_target, std::move(options));
+            } else if constexpr (std::is_same_v<CoreState,
+                                                std::unique_ptr<Impl::DeepSeekScoringCore>>) {
+                return core->score(
+                    std::get<models::deepseek_v41::PreparedPrompt>(std::move(prompt.impl_->value)),
+                    first_target, std::move(options));
             } else {
                 throw std::logic_error("Engine scoring core is unavailable");
             }
@@ -480,6 +539,9 @@ ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t firs
 
 std::uint32_t Engine::count_tokens(PromptInput input, const PreparationControl& control) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (impl_->deepseek) {
+        return impl_->deepseek->frontend.count_tokens(std::move(input), control);
+    }
     return impl_->frontend().count_tokens(std::move(input), control);
 }
 
@@ -497,6 +559,12 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         throw std::logic_error("submit requires a Generation Engine");
     }
     if (prompt.impl_ == nullptr) { throw std::invalid_argument("PreparedPrompt is empty"); }
+    const bool deepseek_prompt =
+        std::holds_alternative<models::deepseek_v41::PreparedPrompt>(prompt.impl_->value);
+    if (deepseek_prompt != (impl_->deepseek != nullptr)) {
+        throw std::invalid_argument(
+            "PreparedPrompt architecture does not match this Generation Engine");
+    }
     if (observation.live_timings) { observation.phase_timings = true; }
     if (consumer_mode != OutputConsumerMode::Streaming &&
         (observation.live_timings || observation.prompt_progress)) {
@@ -506,7 +574,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     runtime::ResolvedRequestOptions resolved_options = resolve_request_options(
         impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options));
     const ResolvedSamplingParameters resolved_sampling = resolved_options.execution.sampling;
-    const auto in_domain = [&](TokenId id) {
+    const auto in_domain                               = [&](TokenId id) {
         return id >= 0 && static_cast<std::uint64_t>(id) < impl_->model_metadata.vocab_size;
     };
     for (const TokenId id : resolved_options.execution.readout_tokens) {
@@ -558,13 +626,23 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             using CoreState = std::remove_cvref_t<decltype(core)>;
             if constexpr (std::is_same_v<CoreState, std::monostate>) {
                 throw std::logic_error("Engine core is unavailable");
-            } else if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::ScoringCore>>) {
+            } else if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::ScoringCore>> ||
+                                 std::is_same_v<CoreState,
+                                                std::unique_ptr<Impl::DeepSeekScoringCore>>) {
                 throw std::logic_error("Engine generation core is unavailable");
+            } else if constexpr (std::is_same_v<CoreState,
+                                                std::unique_ptr<Impl::DeepSeekGenerationCore>>) {
+                auto submission = core->submit(
+                    std::get<models::deepseek_v41::PreparedPrompt>(std::move(prompt.impl_->value)),
+                    prompt_summary, prepare_seconds, std::move(resolved_options), consumer_mode,
+                    std::move(observation), pending_deadline);
+                return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
+                    impl_, std::move(submission), resolved_sampling));
             } else {
-                auto submission =
-                    core->submit(std::move(prompt.impl_->value), prompt_summary, prepare_seconds,
-                                 std::move(resolved_options), consumer_mode, std::move(observation),
-                                 pending_deadline);
+                auto submission = core->submit(
+                    std::get<models::qwen3_5::PreparedPrompt>(std::move(prompt.impl_->value)),
+                    prompt_summary, prepare_seconds, std::move(resolved_options), consumer_mode,
+                    std::move(observation), pending_deadline);
                 return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
                     impl_, std::move(submission), resolved_sampling));
             }
@@ -611,6 +689,7 @@ MemorySummary Engine::memory_summary() const {
 
 MediaCacheSummary Engine::media_cache_summary() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (impl_->deepseek) { return impl_->deepseek->frontend.media_cache_summary(); }
     return impl_->frontend().media_cache_summary();
 }
 

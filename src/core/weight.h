@@ -18,7 +18,48 @@ enum class QType : std::uint16_t {
     FP8_E4M3FN_ROW_BF16 = 8,
     // ModelOpt NVFP4: E2M1 codes, E4M3FN scale per 16, FP32 *multiplier* per matrix.
     NVFP4_MUL = 9,
+    GGUF_Q8_0 = 10,
+    GGUF_Q5_K = 11,
+    GGUF_IQ2_XXS = 12,
+    GGUF_IQ2_XS = 13,
+    GGUF_IQ3_XXS = 14,
+    GGUF_IQ1_S = 15,
+    GGUF_IQ4_NL = 16,
+    GGUF_IQ2_S = 17,
+    GGUF_IQ1_M = 18,
+    GGUF_MXFP4 = 19,
+    GGUF_Q6_K = 20,
+    GGUF_IQ3_S = 21,
+    GGUF_Q2_K = 22,
 };
+
+struct GgufBlockShape {
+    std::uint32_t elements = 0;
+    std::uint32_t bytes = 0;
+};
+
+[[nodiscard]] constexpr GgufBlockShape gguf_block_shape(QType format) {
+    switch (format) {
+    case QType::GGUF_Q8_0: return {32, 34};
+    case QType::GGUF_Q5_K: return {256, 176};
+    case QType::GGUF_IQ2_XXS: return {256, 66};
+    case QType::GGUF_IQ2_XS: return {256, 74};
+    case QType::GGUF_IQ3_XXS: return {256, 98};
+    case QType::GGUF_IQ1_S: return {256, 50};
+    case QType::GGUF_IQ4_NL: return {32, 18};
+    case QType::GGUF_IQ2_S: return {256, 82};
+    case QType::GGUF_IQ1_M: return {256, 56};
+    case QType::GGUF_MXFP4: return {32, 17};
+    case QType::GGUF_Q6_K: return {256, 210};
+    case QType::GGUF_IQ3_S: return {256, 110};
+    case QType::GGUF_Q2_K: return {256, 84};
+    default: return {};
+    }
+}
+
+[[nodiscard]] constexpr bool is_gguf(QType format) {
+    return gguf_block_shape(format).elements != 0;
+}
 
 enum class QuantLayout : std::uint16_t {
     RowSplit            = 0,
@@ -28,6 +69,7 @@ enum class QuantLayout : std::uint16_t {
     // nvfp4_expert_rg16_v1: [experts, hidden, intermediate] banks of 4 KiB-aligned expert
     // records in 144-byte row-group units, then an [experts, 3] FP32 multiplier plane.
     ExpertRg16 = 4,
+    GgufBlocks = 5,
 };
 
 struct Weight {

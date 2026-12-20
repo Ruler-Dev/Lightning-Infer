@@ -379,6 +379,22 @@ private:
                 op = next();
             } else if (is(token::comparison_binary_operator)) {
                 op = next();
+                auto right = parse_additive_expression();
+                if (!is(token::comparison_binary_operator)) {
+                    left = mk_stmt<binary_expression>(start_pos, op, std::move(left), std::move(right));
+                    continue;
+                }
+                // Infernix: a chained comparison, a < b <= c (Python semantics).
+                statements operands;
+                std::vector<token> ops{op};
+                operands.push_back(std::move(left));
+                operands.push_back(std::move(right));
+                while (is(token::comparison_binary_operator)) {
+                    ops.push_back(next());
+                    operands.push_back(parse_additive_expression());
+                }
+                left = mk_stmt<chained_comparison_expression>(start_pos, std::move(operands), ops);
+                continue;
             } else
                 break;
             left = mk_stmt<binary_expression>(start_pos, op, std::move(left),
@@ -462,7 +478,15 @@ private:
         while (!is(token::close_paren)) {
             statement_ptr arg;
             // unpacking: *expr
-            if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
+            if (peek().t == token::multiplicative_binary_operator && peek().value == "*" &&
+                current + 1 < tokens.size() &&
+                tokens[current + 1].t == token::multiplicative_binary_operator &&
+                tokens[current + 1].value == "*") {
+                // Infernix: keyword unpacking **mapping, as in dict(d, **{k: v}).
+                size_t start_pos = current;
+                current += 2; // consume **
+                arg = mk_stmt<keyword_spread_expression>(start_pos, parse_expression());
+            } else if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
                 size_t start_pos = current;
                 ++current; // consume *
                 arg = mk_stmt<spread_expression>(start_pos, parse_expression());

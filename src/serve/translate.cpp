@@ -3,6 +3,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -101,7 +102,8 @@ std::string render_tool_definition(const ToolDefinition& tool) {
 } // namespace
 
 ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& request,
-                                                 const ServeOptions& server) {
+                                                 const ServeOptions& server,
+                                                 bool allow_numeric_effort) {
     using Json  = RequestJson;
     Json kwargs = request.chat_template_kwargs_json.empty()
                       ? Json::object()
@@ -127,7 +129,27 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
     auto thinking = merge_boolean("enable_thinking", request.enable_thinking);
     auto preserve = merge_boolean("preserve_thinking", request.preserve_thinking);
     auto effort   = request.reasoning_effort;
-    if (kwargs.contains("reasoning_effort") && !kwargs["reasoning_effort"].is_null()) {
+    std::optional<int> numeric_effort;
+    if (allow_numeric_effort && kwargs.contains("reasoning_effort")) {
+        const auto& candidate = kwargs.at("reasoning_effort");
+        if (candidate.is_number_integer()) {
+            if (candidate < 1 || candidate > 100) {
+                invalid_prompt_option("numeric reasoning_effort must be in [1,100]",
+                                      "reasoning_effort", "invalid_template_option");
+            }
+            numeric_effort = candidate.get<int>();
+        } else if (candidate.is_string()) {
+            const auto& value = candidate.get_ref<const std::string&>();
+            int budget        = 0;
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), budget);
+            if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() &&
+                value == std::to_string(budget) && budget >= 1 && budget <= 100) {
+                numeric_effort = budget;
+            }
+        }
+    }
+    if (!numeric_effort && kwargs.contains("reasoning_effort") &&
+        !kwargs["reasoning_effort"].is_null()) {
         if (!kwargs["reasoning_effort"].is_string())
             invalid_prompt_option("reasoning_effort must be a string", "reasoning_effort",
                                   "invalid_template_option");
@@ -141,7 +163,16 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
                                   "conflicting_template_option");
         effort = nested;
     }
-    kwargs.erase("reasoning_effort");
+    if (numeric_effort) {
+        if (effort || (thinking && !*thinking)) {
+            invalid_prompt_option("numeric reasoning_effort conflicts with thinking or enum effort",
+                                  "reasoning_effort", "conflicting_template_option");
+        }
+        thinking                   = true;
+        kwargs["reasoning_effort"] = *numeric_effort;
+    } else {
+        kwargs.erase("reasoning_effort");
+    }
     // Thinking resolves to enabled when neither the request nor the server says otherwise:
     // to_request_options already budgets thinking for any value that is not explicitly false,
     // and the family's chat template treats an absent enable_thinking as enabled. Keeping the
