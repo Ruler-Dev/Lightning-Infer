@@ -580,6 +580,8 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         toggles.prefill_early_upload = flag("INFERNIX_DEEPSEEK_PREFILL_EARLY_UPLOAD", false);
         toggles.prefill_balance = flag("INFERNIX_DEEPSEEK_PREFILL_BALANCE", false);
         toggles.prefill_skip_carry = flag("INFERNIX_DEEPSEEK_PREFILL_SKIP_CARRY", false);
+        toggles.prefill_compressor_batched =
+            flag("INFERNIX_DEEPSEEK_PREFILL_COMPRESSOR_BATCHED", false);
         toggles.prefill_direct_columns =
             flag("INFERNIX_DEEPSEEK_PREFILL_DIRECT_COLUMNS", false);
         toggles.prefill_indexer_batched =
@@ -707,7 +709,7 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "PREFILL_EM_GPU_ROW_US", "PREFILL_EM_LINK_GBPS"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 66> schedule{
+    static constexpr std::array<std::string_view, 67> schedule{
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
         "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
         "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64", "LEAN_DECODE",
@@ -723,7 +725,7 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "ROUTED_GROUPED", "PREFILL_COLUMNS_BATCHED",
         "HC_TAIL_PARALLEL", "HEAD_GEMV_V2", "PREFILL_INDEXER_BATCHED",
         "PREFILL_ATTENTION_TILED", "PREFILL_ENGRAM_BATCHED", "PREFILL_DIRECT_COLUMNS",
-        "PREFILL_PAIR_MQA", "PREFILL_Q5", "PREFILL_EARLY_ENGRAM", "PREFILL_EARLY_UPLOAD", "PREFILL_BALANCE", "PREFILL_SKIP_CARRY"};
+        "PREFILL_COMPRESSOR_BATCHED", "PREFILL_PAIR_MQA", "PREFILL_Q5", "PREFILL_EARLY_ENGRAM", "PREFILL_EARLY_UPLOAD", "PREFILL_BALANCE", "PREFILL_SKIP_CARRY"};
     if (std::find(schedule.begin(), schedule.end(), key) != schedule.end()) { return true; }
     for (const auto name : per_segment) {
         if (key == name) { return true; }

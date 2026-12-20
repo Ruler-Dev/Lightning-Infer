@@ -3841,16 +3841,18 @@ struct SegmentExecution {
         // PREFILL_ATTENTION_TILED: query and output hold one tile (front, sparse MQA and output
         // run tile by tile); otherwise every column of the chunk.
         bool tiled = false;
+        bool group_positions = false;
 
         PromptAttention(const TextConfig& config, std::uint32_t columns,
-                        std::uint32_t tile = prefill_attention_tile_columns, bool tiles = false)
+                        std::uint32_t tile = prefill_attention_tile_columns, bool tiles = false,
+                        bool groups = false)
             : query(bytes(std::uint64_t(config.head_dim) * config.num_attention_heads,
                           tiles ? (std::min)(columns, tile) : columns, 2)),
               kv(bytes(config.head_dim, columns, 2)), output(query.bytes),
               coefficients(bytes(2 * std::uint64_t(config.hc_mult) +
                                      std::uint64_t(config.hc_mult) * config.hc_mult, columns, 4)),
               pre(bytes(config.hc_mult, columns, 4)),
-              metadata(bytes(3, columns, sizeof(std::int32_t))),
+              metadata(bytes(groups ? 4 : 3, columns, sizeof(std::int32_t))),
               input(bytes(config.hidden_size, tile, 2)),
               input32(bytes(config.hidden_size, tile, 4)),
               query_a(bytes(config.q_lora_rank, tile, 4)),
@@ -3864,6 +3866,7 @@ struct SegmentExecution {
                 throw std::invalid_argument("DeepSeek prompt attention: tile extent");
             }
             tiled = tiles;
+            group_positions = groups;
         }
     };
 
@@ -4005,6 +4008,52 @@ struct SegmentExecution {
         interleave(saved, pre, c.hc_mult);
         interleave(saved + c.hc_mult, post, c.hc_mult);
         interleave(saved + 2 * c.hc_mult, comb, std::size_t(c.hc_mult) * c.hc_mult);
+    }
+
+    // A tile belongs to one contiguous sequence. The pooling kernel reads adjacent
+    // columns from the projections and consults the old ring only at the left edge.
+    // Finish the cache before indexing: each index query has its own causal count.
+    void compress_prompt_tile(PromptFrame& frame, std::uint32_t layer, const std::string& prefix,
+                              const Tensor& freq, PromptAttention& batch, std::uint32_t first,
+                              const Tensor& input, const Tensor& positions, Tensor& values,
+                              Tensor& logits) {
+        workspace.reset();
+        const int n = input.ne[1], ratio = c.compress_ratios[layer];
+        const int begin = static_cast<int>(frame.begin + first);
+        const int row = begin / ratio;
+        auto& state = layers[layer];
+        auto old_values = bank(state.tail_values, c.head_dim, 2, DType::FP32);
+        auto old_logits = bank(state.tail_logits, c.head_dim, 2, DType::FP32);
+        Tensor seq(prompt_metadata(batch) + 2 * std::size_t(frame.count) + first, DType::I32, {n});
+        auto latent = workspace.alloc(DType::BF16, {int(c.head_dim), n});
+        const Weight* gate = ratio == 2 ? &model.weight(prefix + "compressor/gate") : nullptr;
+        const CompressorBlock compressor(model.weight(prefix + "compressor/kv"), gate,
+                                         vector(prefix + "compressor/norm"), ratio, c.rms_norm_eps);
+        auto latents = bank(state.latents, c.head_dim, capacity);
+        const int count = compressor.prompt(input, positions, seq, source_row, begin, values,
+            ratio == 2 ? &logits : nullptr, ratio == 2 ? &old_values : nullptr,
+            ratio == 2 ? &old_logits : nullptr, latent, latents, stream());
+        if (!count) { return; }
+        auto completed = latents.slice(1, row, count);
+        auto keys = bank(state.keys, c.index_head_dim, capacity).slice(1, row, count);
+        auto raw = workspace.alloc(DType::FP32, {int(c.index_head_dim), count});
+        const auto& weight = model.weight(prefix + "indexer/key");
+        if (!prefill::direct_gemm(completed, weight, raw, stream())) {
+            ops::projection_fp32(completed, weight, raw, stream());
+        }
+        ops::manifold_hc_pre_norm(raw, nullptr, vector(prefix + "indexer/key_norm"),
+                                  1, c.rms_norm_eps, keys, nullptr, stream());
+        Tensor groups(prompt_metadata(batch) + 3 * std::size_t(frame.count) +
+                          (row - frame.begin / ratio), DType::I32, {count});
+        const auto finish = [&](Tensor& v, ops::BlockFloatRounding type) {
+            auto shaped = v.reshape({v.ne[0], 1, count});
+            ops::rotary_tail(shaped, groups, freq, c.rope_dim, false, shaped, stream());
+            round(v, type);
+        };
+        finish(keys, ops::BlockFloatRounding::E2M1_E8M0);
+        finish(completed, ops::BlockFloatRounding::E2M1_E4M3);
+        scalar(group_position, (row + count - 1) * ratio);
+        scalar(compressed_position, row + count - 1);
     }
 
     void attention_prompt_front(PromptFrame& frame, std::span<const std::int32_t> tokens,
@@ -4151,7 +4200,17 @@ struct SegmentExecution {
         const bool direct = (options.toggles.prefill_direct_columns ||
                              (options.toggles.prefill_skip_carry && !scalar_index)) &&
                             prompt_batched(batch) && !verify_undo.recording && !audit && !trace;
-        const auto work = direct && !c.kv_source[layer] && !scalar_index ? 0U : columns;
+        const bool tiled_compressor = batch.group_positions && batched_projections &&
+                                      c.kv_source[layer] && !verify_undo.recording &&
+                                      !audit && !trace;
+        if (tiled_compressor) {
+            attention_ops.measure("compressor", stream(), [&] {
+                compress_prompt_tile(frame, layer, attention, freq, batch, first, input,
+                                     positions, compressor_values, compressor_logits);
+            });
+        }
+        const bool scalar_compressor = c.kv_source[layer] && !tiled_compressor;
+        const auto work = direct && !scalar_compressor && !scalar_index ? 0U : columns;
         for (std::uint32_t local = 0; local < work; ++local) {
             const auto column = first + local;
             workspace.reset();
@@ -4180,7 +4239,7 @@ struct SegmentExecution {
                 prompt_column(frame, column, false);
             }
             const auto input_column = input.slice(1, local, 1);
-            if (c.kv_source[layer]) {
+            if (scalar_compressor) {
                 attention_ops.measure("compressor", stream(), [&] {
                     if (batched_projections) {
                         const auto values = compressor_values.slice(1, local, 1);
@@ -4498,13 +4557,22 @@ struct SegmentExecution {
                           PromptAttention& batch) {
         const auto columns = frame.count;
         if (!batch.metadata_view) {
-            std::vector<std::int32_t> host_metadata(std::size_t(columns) * 3);
+            std::vector<std::int32_t> host_metadata(batch.metadata.bytes / sizeof(std::int32_t));
             for (std::uint32_t column = 0; column < columns; ++column) {
                 const auto at = frame.begin + column;
                 host_metadata[column] = static_cast<std::int32_t>(at);
                 host_metadata[columns + column] = c.compress_ratios[layer]
                     ? static_cast<std::int32_t>(std::min(c.index_topk,
                         (at + 1) / c.compress_ratios[layer])) : 0;
+            }
+            if (batch.group_positions && c.kv_source[layer]) {
+                const auto ratio = c.compress_ratios[layer];
+                const auto row = frame.begin / ratio;
+                const auto complete = (frame.begin + columns) / ratio - row;
+                for (std::size_t i = 0; i < complete; ++i) {
+                    host_metadata[3 * std::size_t(columns) + i] =
+                        static_cast<std::int32_t>((row + i) * ratio);
+                }
             }
             batch.metadata.copy_from_host(host_metadata.data(), batch.metadata.bytes);
         }
@@ -5221,7 +5289,9 @@ struct SegmentExecution {
             !audit) {
             attention_batch = std::make_unique<PromptAttention>(
                 c, frame.count, prefill_attention_tile_columns,
-                prompt_tiled() && phase == PromptExecutionPhase::Prefill);
+                prompt_tiled() && phase == PromptExecutionPhase::Prefill,
+                options.toggles.prefill_compressor_batched &&
+                    phase == PromptExecutionPhase::Prefill);
         }
         for (auto layer = ownership.begin; layer < ownership.end; ++layer) {
             const auto prefix = "text/layers/" + std::to_string(layer) + "/";
@@ -8772,7 +8842,8 @@ std::vector<float> Program::prefill_impl(std::span<const std::int32_t> tokens,
             (!all_logits || impl_->options.toggles.attention_batch_fp64) &&
             !impl_->segments.front()->audit) {
             geometry.attention_scratch_bytes_per_column = prefill_attention_scratch_bytes(
-                config.head_dim, config.num_attention_heads, config.hc_mult);
+                config.head_dim, config.num_attention_heads, config.hc_mult,
+                !all_logits && impl_->options.toggles.prefill_compressor_batched);
             geometry.attention_tile_scratch_bytes = prefill_attention_tile_scratch_bytes(
                 config.hidden_size, config.q_lora_rank, config.head_dim, config.num_attention_heads);
             if (!all_logits && impl_->segments.front()->prompt_tiled()) {

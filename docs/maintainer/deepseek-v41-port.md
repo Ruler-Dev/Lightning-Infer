@@ -2469,3 +2469,30 @@ These are kernel checks, not independent full-model FP64 verification.
 CPU checks cover the memory planner, scheduling flags, Engram reads,
 expert-major plan and prefix frequency rollback (DSpark sampling only).
 No wall-time speedup claim for the sampler or change to Qwen defaults.
+
+### Batched compressor prototype
+
+The dsa3-20261220-122553 re-run of the previous schedule completed a
+41.53 tok/s cold prime. Its 32 greedy IDs first differed from dsa1 at
+offset 22. The RAM guard stopped the next pass (3.4 GiB available).
+This run used different placement. Do not mix it into dsa1 or claim
+that placement is the cause of the mismatch.
+
+INFERNIX_DEEPSEEK_PREFILL_COMPRESSOR_BATCHED=1 is an opt-in prompt-only
+experiment with PREFILL_ATTENTION_BATCHED. Each projected tile pools
+contiguous columns with the existing compressor, preserves both tail
+slots and commits only completed groups. The first group can start in a
+previous tile. Key projection, normalization, rotary and rounding use
+the existing multi-column primitives. The indexer retains the per-query
+causal count. Group positions consume an extra four bytes per column
+only when requested. No change to speculative verification.
+
+The compressor test now links the model runtime including the fast
+projection. Native build and both GPUs passed 20 compressor cases each,
+FP64 tolerance fractions <=0.317503 for projection and <=0.995018 for
+pooling. Projected tiles, repeated graph replay, ragged cuts and final
+tails matched the reference words. The paired MQA check now covers
+129 and 257 columns too (worst FP64 fraction 0.993871). Both GPUs passed
+GEMM equality at T=33/128 including the index key, Engram and DSpark.
+Memory planner, runtime switch, scheduling and resident profiler self-test
+passed. Full-model speed, logits, and state equivalence remain unverified.

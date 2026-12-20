@@ -234,6 +234,8 @@ struct ProgramToggles {
     bool prefill_indexer_batched = false;
     // Use existing positions and frame fields in the batched compressor/indexer loop.
     bool prefill_direct_columns = false;
+    // Pool complete groups and finish the compressed KV bank per prompt tile.
+    bool prefill_compressor_batched = false;
     bool prefill_pair_mqa = false;
     bool prefill_q5 = false;
     bool prefill_early_engram = false;

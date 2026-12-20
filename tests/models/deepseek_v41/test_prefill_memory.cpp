@@ -401,6 +401,8 @@ void test_attention_scratch_budget() {
     const auto devices = split_devices();
     const auto serial = plan_prefill_memory(geometry, devices, 65536);
     geometry.attention_scratch_bytes_per_column = prefill_attention_scratch_bytes(512, 64, 4);
+    require(prefill_attention_scratch_bytes(512, 64, 4, true) == 132224,
+            "batched compressor must budget a group position per column");
     require(geometry.attention_scratch_bytes_per_column == 132220,
             "attention ledger must cover both Q/output, KV, coefficients and metadata");
     rejects<std::invalid_argument>([&] { prefill_attention_scratch_bytes(0, 64, 4); });

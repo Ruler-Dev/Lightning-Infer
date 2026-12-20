@@ -473,7 +473,7 @@ void attention(const Case& config) {
         require(actual == from_device<std::uint16_t>(device_out.data(), elements),
                 "prefill graph replay differs bitwise");
         if (precision == ops::SparseMqaPrecision::fp32 && width == 512 && heads % 2 == 0 &&
-            tokens == 3) {
+            (tokens == 3 || tokens == 129 || tokens == 257)) {
             std::vector<float> frequencies(32);
             for (int i = 0; i < 32; ++i) { frequencies[i] = 1.0F / (i + 1); }
             auto device_frequency = to_device(frequencies);

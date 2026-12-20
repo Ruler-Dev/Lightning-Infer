@@ -106,14 +106,15 @@ prefill_borrowed_shared_bytes(const std::array<std::uint64_t, 3>& payload_bytes)
 
 inline std::uint64_t prefill_attention_scratch_bytes(std::uint64_t head_dim,
                                                       std::uint64_t heads,
-                                                      std::uint64_t streams) {
+                                                      std::uint64_t streams,
+                                                      bool groups = false) {
     using namespace prefill_memory_detail;
     if (!head_dim || !heads || !streams) {
         throw std::invalid_argument("DeepSeek prefill attention: zero geometry");
     }
     const auto attention = multiply(head_dim, add(multiply(heads, 4), 2));
     const auto coefficients = multiply(add(multiply(streams, 3), multiply(streams, streams)), 4);
-    return add(add(attention, coefficients), 3 * sizeof(std::int32_t));
+    return add(add(attention, coefficients), (groups ? 4 : 3) * sizeof(std::int32_t));
 }
 
 inline constexpr std::uint32_t prefill_attention_tile_columns = 128;

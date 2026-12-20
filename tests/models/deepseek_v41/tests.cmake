@@ -186,9 +186,7 @@ infernix_add_op_test(infernix_deepseek_v41_engram_test
 set_tests_properties(infernix_deepseek_v41_engram_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE)
 infernix_add_op_test(infernix_deepseek_v41_compressor_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_compressor.cpp"
-    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/compressor.cpp"
-    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/config.cpp"
-  LIBRARIES infernix_artifact infernix_ops)
+  LIBRARIES infernix_model_runtime)
 set_tests_properties(infernix_deepseek_v41_compressor_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE TIMEOUT 600)
 infernix_add_op_test(infernix_deepseek_v41_expert_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert.cpp"

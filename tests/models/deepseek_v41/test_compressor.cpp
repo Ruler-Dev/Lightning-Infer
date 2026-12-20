@@ -454,6 +454,50 @@ void block(const std::vector<float>& values, const std::vector<float>& logits,
                     from_device<float>(tail_logits, initial.size()) == expected_scores,
                 "compressor final tail differs from logical committed frontier");
     }
+    // Reuse the already qualified projections. Include tiles starting on an odd
+    // position, a pending last token, and a 128-column tile. Check both tail slots
+    // and every packed byte against the scalar groups, including untouched suffix.
+    std::vector<float> blank(std::size_t(width) * 2, 0.0f);
+    auto pval = to_device(blank), pscore = to_device(blank);
+    Tensor pv(pval.p, DType::FP32, {width, 2, 1}), ps(pscore.p, DType::FP32, {width, 2, 1});
+    std::vector<std::uint16_t> expected(std::size_t(width) * tokens, 0xa5a5);
+    auto cache_buffer = to_device(expected);
+    Tensor cache(cache_buffer.p, DType::BF16, {width, tokens});
+    const auto packed = [&](cudaStream_t stream) {
+        for (int first = 0, chunk = 0; first < tokens; ++chunk) {
+            const int n = (std::min)(chunks[chunk % chunks.size()], tokens - first);
+            auto v = val.slice(1, first, n), g = score.slice(1, first, n);
+            auto scratch = out.slice(1, first, n);
+            const int count = compressor.prompt(x.slice(1, first, n), pos.slice(0, first, n),
+                seq.slice(0, first, n), zero, first, v, ratio == 2 ? &g : nullptr,
+                ratio == 2 ? &pv : nullptr, ratio == 2 ? &ps : nullptr, scratch, cache, stream);
+            require(count == (first + n) / ratio - first / ratio, "prompt group count");
+            first += n;
+        }
+    };
+    for (int i = 0; i < tokens / ratio; ++i) {
+        std::copy_n(actual.data() + std::size_t((i + 1) * ratio - 1) * width, width,
+                    expected.data() + std::size_t(i) * width);
+    }
+    packed(nullptr);
+    cuda_synchronize();
+    require(from_device<std::uint16_t>(cache_buffer, expected.size()) == expected,
+            "projected prompt packed wrong rows");
+    replay(packed);
+    require(from_device<std::uint16_t>(cache_buffer, expected.size()) == expected,
+            "projected prompt graph changed completed rows");
+    if (ratio == 2) {
+        for (const bool gate : {false, true}) {
+            auto tail = blank;
+            const auto& data = gate ? actual_logits : actual_values;
+            for (int i = (std::max)(0, tokens - 2); i < tokens; ++i) {
+                std::copy_n(data.data() + std::size_t(i) * width, width,
+                            tail.data() + std::size_t(i % 2) * width);
+            }
+            require(from_device<float>(gate ? pscore : pval, tail.size()) == tail,
+                    "projected prompt changed final tail");
+        }
+    }
     require(projected_values.verify_guards("compress values") == 0 &&
                 projected_logits.verify_guards("compress logits") == 0 &&
                 latent.verify_guards("compress latent") == 0,

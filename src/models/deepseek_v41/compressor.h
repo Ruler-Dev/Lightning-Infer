@@ -21,6 +21,13 @@ public:
                  bool fast = false, // fast: decode_layer_fast projections (bitwise)
                  bool projected = false) const; // values/logits already hold the projections
 
+    // One contiguous sequence, positions begin..begin+T-1, two-slot tail,
+    // projections already computed. Return the number of completed cache rows.
+    int prompt(const Tensor& input, const Tensor& positions, const Tensor& sequences,
+               const Tensor& zero, int begin, Tensor& values, Tensor* logits,
+               Tensor* old_values, Tensor* old_logits, Tensor& latent,
+               Tensor& cache, cudaStream_t stream) const;
+
 private:
     Weight values_;
     std::optional<Weight> logits_;
