@@ -20,6 +20,7 @@ using artifact::require_u64;
 QType stored_format(const artifact::Json& value) {
     switch (require_u64(value, "GGML type")) {
     case 8: return QType::GGUF_Q8_0;
+    case 10: return QType::GGUF_Q2_K;
     case 13: return QType::GGUF_Q5_K;
     case 14: return QType::GGUF_Q6_K;
     case 16: return QType::GGUF_IQ2_XXS;

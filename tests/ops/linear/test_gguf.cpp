@@ -94,6 +94,37 @@ void row_q6_K(const std::byte* x, float* y) {
     }
 }
 
+// ggml-quants.c dequantize_row_q2_K, transcribed loop for loop.
+void row_q2_K(const std::byte* x, float* y) {
+    const float d   = fp16(byte_at(x, 80) | (byte_at(x, 81) << 8));
+    const float min = fp16(byte_at(x, 82) | (byte_at(x, 83) << 8));
+    const auto* sc  = x;
+    const auto* q   = x + 16;
+    int is          = 0;
+    for (int n = 0; n < 256; n += 128) {
+        int shift = 0;
+        for (int j = 0; j < 4; ++j) {
+            auto packed = byte_at(sc, is++);
+            float dl    = d * (packed & 0xF);
+            float ml    = min * (packed >> 4);
+            for (int l = 0; l < 16; ++l) {
+                const float product = dl * static_cast<std::int8_t>((byte_at(q, l) >> shift) & 3);
+                *y++                = product - ml;
+            }
+            packed = byte_at(sc, is++);
+            dl     = d * (packed & 0xF);
+            ml     = min * (packed >> 4);
+            for (int l = 0; l < 16; ++l) {
+                const float product =
+                    dl * static_cast<std::int8_t>((byte_at(q, l + 16) >> shift) & 3);
+                *y++ = product - ml;
+            }
+            shift += 2;
+        }
+        q += 32;
+    }
+}
+
 void row_iq3_s(const std::byte* x, float* y) {
     const float d = fp16(byte_at(x, 0) | (byte_at(x, 1) << 8));
     const auto* qs     = x + 2;
@@ -139,6 +170,8 @@ void compare(QType format, const std::vector<std::byte>& blocks) {
         const auto* block = blocks.data() + index * shape.bytes;
         if (format == QType::GGUF_Q6_K) {
             row_q6_K(block, expected.data());
+        } else if (format == QType::GGUF_Q2_K) {
+            row_q2_K(block, expected.data());
         } else {
             row_iq3_s(block, expected.data());
         }
@@ -238,10 +271,52 @@ void iq3_s_cases() {
     compare(QType::GGUF_IQ3_S, blocks);
 }
 
+void q2_K_cases() {
+    constexpr int bytes = 84;
+    std::minstd_rand random(0x2B);
+    // Every scale/min byte in every scale slot, with every 2-bit code at every value position.
+    std::vector<std::byte> blocks(256 * 4 * bytes);
+    for (int packed = 0; packed < 256; ++packed) {
+        for (int code = 0; code < 4; ++code) {
+            auto* block = blocks.data() + (packed * 4 + code) * bytes;
+            for (int slot = 0; slot < 16; ++slot) {
+                block[slot] = std::byte((packed + 17 * slot) & 255);
+            }
+            for (int value = 0; value < 64; ++value) {
+                unsigned field = 0;
+                for (int pair = 0; pair < 4; ++pair) {
+                    field |= unsigned((code + value + pair) & 3) << (2 * pair);
+                }
+                block[16 + value] = std::byte(field);
+            }
+            store_half(blocks, (packed * 4 + code) * bytes + 80, 0x3555U + packed);
+            store_half(blocks, (packed * 4 + code) * bytes + 82, code % 2 ? 0xB123U : 0x2ABCU);
+        }
+    }
+    compare(QType::GGUF_Q2_K, blocks);
+    // Every FP16 d and every FP16 dmin (zero, subnormal, normal, max, infinities, NaN).
+    for (int field = 0; field < 2; ++field) {
+        blocks.assign(65536 * std::size_t(bytes), std::byte{});
+        for (auto& value : blocks) { value = std::byte(random() & 255); }
+        for (unsigned bits = 0; bits < 65536; ++bits) {
+            store_half(blocks, bits * bytes + 80 + 2 * field, bits);
+        }
+        compare(QType::GGUF_Q2_K, blocks);
+    }
+    // Extreme magnitudes: max FP16 d and dmin of both signs with scale and min 15, code 3.
+    blocks.assign(4 * bytes, std::byte{0xFF});
+    for (int index = 0; index < 4; ++index) {
+        store_half(blocks, index * bytes + 80, index % 2 ? 0x7BFFU : 0xFBFFU);
+        store_half(blocks, index * bytes + 82, index / 2 ? 0x7BFFU : 0xFBFFU);
+    }
+    compare(QType::GGUF_Q2_K, blocks);
+}
+
 void run() {
     q6_K_cases();
     iq3_s_cases();
-    std::cout << "GGUF Q6_K/IQ3_S CPU decode vs independent ggml-quants.c oracle: PASS, blocks="
+    q2_K_cases();
+    std::cout << "GGUF Q6_K/IQ3_S/Q2_K CPU decode vs independent ggml-quants.c oracle: PASS, blocks="
               << compared_blocks << '\n';
 }
 
@@ -265,6 +340,10 @@ std::vector<std::byte> make_blocks(QType format, int rows, int columns) {
             }
         } else if (format == QType::GGUF_Q6_K) {
             std::memcpy(encoded.data() + offset + 208, &scale, 2);
+        } else if (format == QType::GGUF_Q2_K) {
+            const std::uint16_t minimum = 0x2400 | (random() & 1023);
+            std::memcpy(encoded.data() + offset + 80, &scale, 2);
+            std::memcpy(encoded.data() + offset + 82, &minimum, 2);
         } else {
             std::memcpy(encoded.data() + offset, &scale, 2);
             if (format == QType::GGUF_Q5_K) {
@@ -494,7 +573,8 @@ int main(int argc, char** argv) {
         constexpr std::array formats = {
             QType::GGUF_Q8_0,    QType::GGUF_Q5_K,  QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS,
             QType::GGUF_IQ3_XXS, QType::GGUF_IQ1_S, QType::GGUF_IQ4_NL,  QType::GGUF_IQ2_S,
-            QType::GGUF_IQ1_M,   QType::GGUF_MXFP4, QType::GGUF_Q6_K,   QType::GGUF_IQ3_S};
+            QType::GGUF_IQ1_M,   QType::GGUF_MXFP4, QType::GGUF_Q6_K,   QType::GGUF_IQ3_S,
+            QType::GGUF_Q2_K};
         for (const auto format : formats) {
             run_projection(format, 37, 256, 1, false);
             run_projection(format, 65, 768, 9, true);

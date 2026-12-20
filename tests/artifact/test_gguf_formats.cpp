@@ -27,7 +27,8 @@ int main(int argc, char** argv) {
         constexpr std::array formats = {
             QType::GGUF_Q8_0, QType::GGUF_Q5_K, QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS,
             QType::GGUF_IQ3_XXS, QType::GGUF_IQ1_S, QType::GGUF_IQ4_NL, QType::GGUF_IQ2_S,
-            QType::GGUF_IQ1_M, QType::GGUF_MXFP4, QType::GGUF_Q6_K, QType::GGUF_IQ3_S};
+            QType::GGUF_IQ1_M, QType::GGUF_MXFP4, QType::GGUF_Q6_K, QType::GGUF_IQ3_S,
+            QType::GGUF_Q2_K};
         for (const auto format : formats) {
             const auto block = gguf_block_shape(format);
             const auto width = 3ULL * block.elements;
@@ -58,6 +59,10 @@ int main(int argc, char** argv) {
                     gguf_block_shape(QType::GGUF_IQ3_S).elements == 256 &&
                     gguf_block_shape(QType::GGUF_IQ3_S).bytes == 2 + 64 + 8 + 32 + 4,
                 "Q6_K/IQ3_S block shapes differ from GGML wire layouts");
+        // Q2_K = scales[16] qs[64] FP16 d FP16 dmin.
+        require(gguf_block_shape(QType::GGUF_Q2_K).elements == 256 &&
+                    gguf_block_shape(QType::GGUF_Q2_K).bytes == 16 + 64 + 2 + 2,
+                "Q2_K block shape differs from the GGML wire layout");
         require(artifact::format_name(QType::GGUF_Q6_K) != artifact::format_name(QType::GGUF_Q5_K) &&
                     artifact::format_name(QType::GGUF_IQ3_S) !=
                         artifact::format_name(QType::GGUF_IQ3_XXS),

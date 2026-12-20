@@ -77,6 +77,25 @@ dequantize_q5_K(const void* source, const int64_t block, float* destination, con
         static_cast<float>(d2 * ((low_codes[1] >> 4) + (high_codes[1] & high_mask ? 16 : 0)) - m2);
 }
 
+/* Q2_K: same value map as blocks_cpu.cpp. The products and the subtraction are rounded
+ * separately (no FMA contraction) so the result matches the CPU decoder bit for bit. */
+__device__ __forceinline__ static inline void
+dequantize_q2_K(const void* source, const int64_t block, float* destination, const int thread) {
+    const block_q2_K* blocks = (const block_q2_K*)source;
+    const int64_t half       = thread / 32;
+    const int64_t rest       = thread % 32;
+    const float dall         = low_half(blocks[block].data.dm);
+    const float dmin         = high_half(blocks[block].data.dm);
+    const uint8_t codes      = blocks[block].qs[thread];
+    for (int pair = 0; pair < 4; ++pair) {
+        const uint8_t packed = blocks[block].scales[8 * half + 2 * pair + rest / 16];
+        const float scale    = __fmul_rn(dall, static_cast<float>(packed & 0xF));
+        const float minimum  = __fmul_rn(dmin, static_cast<float>(packed >> 4));
+        const float product  = __fmul_rn(scale, static_cast<float>((codes >> (2 * pair)) & 3));
+        destination[128 * half + 32 * pair + rest] = __fsub_rn(product, minimum);
+    }
+}
+
 __device__ __forceinline__ static inline void
 dequantize_q6_K(const void* source, const int64_t block, float* destination, const int thread) {
     const block_q6_K* blocks = (const block_q6_K*)source;
@@ -316,6 +335,9 @@ __device__ __forceinline__ void decode_lane(QType format, const void* source, fl
         break;
     case QType::GGUF_Q6_K:
         if (lane < 64) { dequantize_q6_K(source, 0, destination, lane); }
+        break;
+    case QType::GGUF_Q2_K:
+        if (lane < 64) { dequantize_q2_K(source, 0, destination, lane); }
         break;
     case QType::GGUF_IQ2_XXS:
         if (lane < 32) { dequantize_iq2_xxs(source, 0, destination, lane); }

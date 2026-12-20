@@ -92,6 +92,27 @@ static inline void dequantize_q5_K(const void* source, const int64_t block, floa
         static_cast<float>(d2 * ((low_codes[1] >> 4) + (high_codes[1] & high_mask ? 16 : 0)) - m2);
 }
 
+/* Q2_K, ggml-quants.c dequantize_row_q2_K: y = (d * (sc & 0xF)) * q - (dmin * (sc >> 4)), each
+ * product rounded to FP32 before the subtraction. Block: scales[16], qs[64], FP16 d, FP16 dmin.
+ * Byte b of qs holds four 2-bit codes; code j of byte 32 * n + r is value 128 * n + 32 * j + r
+ * and uses scale 8 * n + 2 * j + r / 16. */
+static inline void dequantize_q2_K(const void* source, const int64_t block, float* destination,
+                                   const int thread) {
+    const block_q2_K* blocks = (const block_q2_K*)source;
+    const int64_t half       = thread / 32;
+    const int64_t rest       = thread % 32;
+    const float dall         = low_half(blocks[block].data.dm);
+    const float dmin         = high_half(blocks[block].data.dm);
+    const uint8_t codes      = blocks[block].qs[thread];
+    for (int pair = 0; pair < 4; ++pair) {
+        const uint8_t packed = blocks[block].scales[8 * half + 2 * pair + rest / 16];
+        const float scale    = dall * static_cast<float>(packed & 0xF);
+        const float minimum  = dmin * static_cast<float>(packed >> 4);
+        const float product  = scale * static_cast<float>((codes >> (2 * pair)) & 3);
+        destination[128 * half + 32 * pair + rest] = product - minimum;
+    }
+}
+
 static inline void dequantize_q6_K(const void* source, const int64_t block, float* destination,
                                    const int thread) {
     const block_q6_K* blocks = (const block_q6_K*)source;
@@ -323,7 +344,10 @@ void decode_blocks(QType format, std::span<const std::byte> encoded, std::span<f
             }
         } else {
             const auto threads =
-                format == QType::GGUF_Q5_K || format == QType::GGUF_Q6_K ? 64 : 32;
+                format == QType::GGUF_Q5_K || format == QType::GGUF_Q6_K ||
+                        format == QType::GGUF_Q2_K
+                    ? 64
+                    : 32;
             for (int thread = 0; thread < threads; ++thread) {
                 switch (format) {
                 case QType::GGUF_Q5_K:
@@ -331,6 +355,9 @@ void decode_blocks(QType format, std::span<const std::byte> encoded, std::span<f
                     break;
                 case QType::GGUF_Q6_K:
                     dequantize_q6_K(source, 0, destination, thread);
+                    break;
+                case QType::GGUF_Q2_K:
+                    dequantize_q2_K(source, 0, destination, thread);
                     break;
                 case QType::GGUF_IQ2_XXS:
                     dequantize_iq2_xxs(source, 0, destination, thread);

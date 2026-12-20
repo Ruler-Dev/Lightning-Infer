@@ -93,6 +93,7 @@ GGUF_IQ1_M = GgufFormat("gguf_iq1_m", 29, 256, 56)
 GGUF_MXFP4 = GgufFormat("gguf_mxfp4", 39, 32, 17)
 GGUF_Q6_K = GgufFormat("gguf_q6_k", 14, 256, 210)
 GGUF_IQ3_S = GgufFormat("gguf_iq3_s", 21, 256, 110)
+GGUF_Q2_K = GgufFormat("gguf_q2_k", 10, 256, 84)
 
 
 DIRECT_FORMATS = MappingProxyType({item.name: item for item in (BF16, FP32, INT32)})
@@ -104,7 +105,7 @@ FP8_ROW_FORMATS = MappingProxyType({FP8_E4M3FN_ROW_BF16.name: FP8_E4M3FN_ROW_BF1
 NVFP4_MUL_FORMATS = MappingProxyType({NVFP4_MUL.name: NVFP4_MUL})
 GGUF_FORMATS = MappingProxyType(
     {item.name: item for item in (
-        GGUF_Q8_0, GGUF_Q5_K, GGUF_IQ2_XXS, GGUF_IQ2_XS, GGUF_IQ3_XXS, GGUF_IQ1_S, GGUF_IQ4_NL, GGUF_IQ2_S, GGUF_IQ1_M, GGUF_MXFP4, GGUF_Q6_K, GGUF_IQ3_S
+        GGUF_Q8_0, GGUF_Q5_K, GGUF_IQ2_XXS, GGUF_IQ2_XS, GGUF_IQ3_XXS, GGUF_IQ1_S, GGUF_IQ4_NL, GGUF_IQ2_S, GGUF_IQ1_M, GGUF_MXFP4, GGUF_Q6_K, GGUF_IQ3_S, GGUF_Q2_K
     )}
 )
 GGUF_FORMATS_BY_TYPE = MappingProxyType({item.ggml_type: item for item in GGUF_FORMATS.values()})
@@ -234,6 +235,7 @@ __all__ = [
     "GGUF_MXFP4",
     "GGUF_Q6_K",
     "GGUF_IQ3_S",
+    "GGUF_Q2_K",
     "get_format",
     "decode_e2m1_word",
     "decode_e4m3fn_word",
