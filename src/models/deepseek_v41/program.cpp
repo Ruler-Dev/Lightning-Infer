@@ -3902,7 +3902,7 @@ struct SegmentExecution {
                       {static_cast<int>(width), static_cast<int>(columns)});
     }
 
-    // PREFILL_ATTENTION_BATCHED front of a tile: Engram per column (layers with Engram), then the
+    // PREFILL_ATTENTION_BATCHED front of a tile: Engram by tile or per column (layers with Engram), then the
     // HC coefficients (fn projection + coefficients kernel) and the attention input norm of every
     // column in one launch each; every column bitwise coefficients()/manifold_hc_pre_norm of the
     // per-column loop (per-token independent kernels with the same reduction order).
@@ -3912,7 +3912,17 @@ struct SegmentExecution {
                                         std::uint32_t columns, Tensor& input, Tensor& input32) {
         const int streams = static_cast<int>(c.hc_mult);
         const auto coefficient_width = 2 * c.hc_mult + c.hc_mult * c.hc_mult;
-        if (c.engram.index(layer) >= 0) {
+        const bool has_engram = c.engram.index(layer) >= 0;
+        const bool tiled = has_engram && options.toggles.prefill_engram_batched;
+        workspace.reset();
+        Tensor residuals;
+        if (tiled) { residuals = prompt_residuals(frame, batch, first, columns, false); }
+        const bool packed = tiled && engram_prompt_tile(layer, frame.begin, first, columns,
+                                                        residuals, prefix + "engram/");
+        if (packed) {
+            // The attention tail reloads the residual from the strided frame.
+            prompt_residuals(frame, batch, first, columns, true);
+        } else if (has_engram) {
             for (std::uint32_t local = 0; local < columns; ++local) {
                 const auto column = first + local;
                 workspace.reset();
@@ -3928,7 +3938,7 @@ struct SegmentExecution {
             }
         }
         workspace.reset();
-        auto residuals = prompt_residuals(frame, batch, first, columns, false);
+        if (!packed) { residuals = prompt_residuals(frame, batch, first, columns, false); }
         auto* scratch  = static_cast<float*>(batch.hc_tile.p);
         const auto tile = std::size_t(prefill_attention_tile_columns);
         Tensor mixes(scratch, DType::FP32, {static_cast<int>(c.hc_mixes()), static_cast<int>(columns)});

@@ -230,6 +230,8 @@ struct ProgramToggles {
     // the prefill indexer (query rope/round, weighted ReLU scores, candidate blocks, top-k) runs
     // per 32-column sub-tile after the tile's per-column compressor (bitwise per column).
     bool prefill_indexer_batched = false;
+    // Use packed direct Engram rows in the batched prefill front only.
+    bool prefill_engram_batched = false;
     // INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED=1 (default 0; needs PREFILL_ATTENTION_BATCHED):
     // prefill attention runs front, sparse MQA and output per 128-column tile, so the chunk keeps
     // no query/output of all its columns (-128 KiB per column: larger chunks fit; bitwise).

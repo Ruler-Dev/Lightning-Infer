@@ -567,6 +567,8 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         toggles.prefill_columns_batched = flag("INFERNIX_DEEPSEEK_PREFILL_COLUMNS_BATCHED", false);
         toggles.hc_tail_parallel = flag("INFERNIX_DEEPSEEK_HC_TAIL_PARALLEL", false);
         toggles.head_gemv_v2     = flag("INFERNIX_DEEPSEEK_HEAD_GEMV_V2", false);
+        toggles.prefill_engram_batched =
+            flag("INFERNIX_DEEPSEEK_PREFILL_ENGRAM_BATCHED", false);
         toggles.prefill_indexer_batched =
             flag("INFERNIX_DEEPSEEK_PREFILL_INDEXER_BATCHED", false);
         toggles.prefill_attention_tiled =
@@ -692,7 +694,7 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "PREFILL_EM_GPU_ROW_US", "PREFILL_EM_LINK_GBPS"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 57> schedule{
+    static constexpr std::array<std::string_view, 58> schedule{
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
         "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
         "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64", "LEAN_DECODE",
@@ -707,7 +709,7 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "CPU_LAYER_BATCH", "ATTENTION_GRAPH", "INDEX_SCORE_INT",
         "ROUTED_GROUPED", "PREFILL_COLUMNS_BATCHED",
         "HC_TAIL_PARALLEL", "HEAD_GEMV_V2", "PREFILL_INDEXER_BATCHED",
-        "PREFILL_ATTENTION_TILED"};
+        "PREFILL_ATTENTION_TILED", "PREFILL_ENGRAM_BATCHED"};
     if (std::find(schedule.begin(), schedule.end(), key) != schedule.end()) { return true; }
     for (const auto name : per_segment) {
         if (key == name) { return true; }

@@ -2382,3 +2382,51 @@ system message, so the tool goldens carry one.
 Raw SSD (unbuffered, IOCP, random offsets in the shards): 13 MB reads 1.69 GB/s at QD1,
 2.26 GB/s at QD4; 4.5 MB reads 1.30 GB/s at QD1, 2.12 GB/s at QD4. The drive is not the
 6-8 tok/s cap; serial and page-fault access patterns are.
+
+## 1214 prefill qualification, 2026-12-20
+
+Windows, GSQ RCO IQ2_XXS, split 24, SMS 70, first 8192 IDs of long32k-ids,
+32 greedy IDs for validation. No prefix reuse. The archived cf442a90
+binary with a g5-derived profile, 2048 chunks, ordinary borrowed MoE
+and 15126 resident expert records ran at 19.42 tok/s. That profile
+differed from the later tests at zero-based output offset 2. Multiple
+options and placement changed. Do not infer bitwise parity or a speedup
+versus the old binary. The historical 65 tok/s was a shorter chunk.
+
+Current build based on 3ab1a539. PREFILL_ENGRAM_BATCHED is opt-in. The
+batched attention front can consume direct Engram rows in a tile and
+store the resulting residual in the frame. Missing direct rows use the
+column path. The default stays off. Use the existing Engram qualification
+on both GPUs before changing projection arithmetic.
+
+Resident profile based on ix-env-m13, 1536 chunk, VRAM reserve 384 MiB,
+PREFILL_COLUMNS_BATCHED=1, PREFILL_ATTENTION_BATCHED=1, PREFILL_EXPERT_MAJOR=1,
+PREFILL_EM_CPU=0, ROUTED_GROUPED=0, EXPERT_VRAM_PIN_1=11072962560 and
+HOST_RUNTIME_BYTES=3489660928 (INFERNIX_DEEPSEEK_ prefix). The runner
+kept the RAM guard at 4 GiB. Measure sum of computed tokens divided by
+sum of prefill wall seconds, excluding prime. The control has a 256 MiB
+staging ring, no tiled attention, no batched indexer or batched Engram.
+
+* pfsweep-20261220-095344, 512 MiB context cache. Prime 50.36, control
+  57.14, Engram 53.62, index 52.45, tiled attention 53.52, Engram plus
+  index 48.58, all three 49.74, control 49.21 tok/s. No clear win.
+* pfring-20261220-102051 stopped at the RAM guard. Its 61.33 tok/s
+  tiled 80 MiB observation is provisional. Exclude from aggregates.
+* pfconfirm-20261220-104557, 64 MiB context cache, all 15360 experts
+  resident. Prime 45.96. In ABBA order, control 47.37, tiled attention
+  with PREFILL_EM_STAGING_MIB=80 at 52.97 and 49.54, control 48.67.
+  Aggregate 48.01 to 51.20 tok/s (+6.63%). Internal passes dropped from
+  17 and 17 to 9 and 10. Timing varies with free VRAM and Engram reads.
+  Only two timed passes per configuration. No default change.
+
+Both complete sweeps reproduced the same 32 greedy IDs. This is not a
+full logit or KV-state check. No CPU expert rows or storage fallback
+in the expert-major counters. The validation script expects a single
+prompt, profile counters, prime gate and a cleared prefix cache.
+
+```text
+python tests/models/deepseek_v41/check_prefill_sweep.py PLAN.json RESULTS.jsonl STDERR.log
+```
+
+Negative tests rejected missing summary, changed ID, reused prefix,
+nonzero CPU rows and a missing chunk.
