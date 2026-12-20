@@ -1,7 +1,7 @@
 // qwengine::Engine: public API over ModelRuntime + StepRunner + text::Frontend.
 //
 // Threading: one engine thread constructs and owns the runtime and performs every runtime call.
-// submit() enqueues into a FIFO (max_pending_requests waiting, max_running active); GenerationHandle::wait()
+// submit() enqueues into a FIFO (max_pending_requests waiting, one active); GenerationHandle::wait()
 // pumps the request's events (start, progress, timing, deltas) to the caller's OutputSink on the
 // caller thread. Cancellation (handle destruction, CancellationView, sink failure) is honoured
 // between prefill chunks and decode steps. Prompt rendering/tokenization runs on the caller thread
@@ -321,19 +321,7 @@ PreparedPrompt::operator bool() const noexcept { return impl_ != nullptr; }
 
 class Engine::Impl {
 public:
-    struct Dispatch {
-        std::mutex mu;
-        std::condition_variable cv;
-        std::deque<std::shared_ptr<RequestState>> queue;
-        bool stopping = false;
-        std::size_t running = 0;
-    };
-    explicit Impl(EngineOptions engine_options,
-                  std::shared_ptr<Dispatch> pool = std::make_shared<Dispatch>(),
-                  std::shared_ptr<model::ModelWeights> weights = {});
-    void add_lane() {
-        lanes.push_back(std::make_unique<Impl>(options, dispatch, rt_->shared_weights()));
-    }
+    explicit Impl(EngineOptions engine_options);
     ~Impl();
 
     Impl(const Impl&)            = delete;
@@ -344,13 +332,11 @@ public:
     EngineOptions options;
     text::Frontend frontend;
 
-    std::shared_ptr<Dispatch> dispatch;
-    std::mutex& mu = dispatch->mu;
-    std::condition_variable& cv = dispatch->cv;
-    std::deque<std::shared_ptr<RequestState>>& queue = dispatch->queue;
-    bool& stopping = dispatch->stopping;
-    std::shared_ptr<model::ModelWeights> shared_target;
-    std::vector<std::unique_ptr<Impl>> lanes;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::shared_ptr<RequestState>> queue;
+    bool stopping  = false;
+    bool active    = false;
     bool available = false;
     std::shared_ptr<RequestState> current;
     RuntimeStats stats;
@@ -440,8 +426,7 @@ EngineOptions resolve_initial_options(EngineOptions options) {
     return options;
 }
 
-Engine::Impl::Impl(EngineOptions engine_options, std::shared_ptr<Dispatch> pool,
-                   std::shared_ptr<model::ModelWeights> weights)
+Engine::Impl::Impl(EngineOptions engine_options)
     : options(resolve_initial_options(std::move(engine_options))),
       frontend([&] {
           try {
@@ -451,7 +436,7 @@ Engine::Impl::Impl(EngineOptions engine_options, std::shared_ptr<Dispatch> pool,
           } catch (const std::exception& error) {
               throw StartupError(std::string("cannot load the model tokenizer: ") + error.what());
           }
-      }()), dispatch(std::move(pool)), shared_target(std::move(weights)) {
+      }()) {
     std::promise<void> ready;
     auto started = ready.get_future();
     worker_      = std::thread([this, &ready] { run(&ready); });
@@ -467,9 +452,6 @@ Engine::Impl::~Impl() {
     {
         std::lock_guard lock(mu);
         stopping = true;
-        for (auto& lane : lanes) {
-            if (lane->current) lane->current->cancelled.store(true);
-        }
         if (current) current->cancelled.store(true);
     }
     cv.notify_all();
@@ -482,13 +464,12 @@ void Engine::Impl::enqueue(const std::shared_ptr<RequestState>& request) {
         if (!available || stopping) {
             throw RequestError(RequestErrorKind::Unavailable, "engine is not available");
         }
-        if (queue.size() + dispatch->running >=
-            std::size_t(options.max_pending_requests) + options.max_running) {
+        if (queue.size() >= options.max_pending_requests) {
             throw RequestError(RequestErrorKind::Overloaded, "inference request queue is full");
         }
         queue.push_back(request);
     }
-    cv.notify_one();
+    cv.notify_all();
 }
 
 void Engine::Impl::start_runtime() {
@@ -531,7 +512,7 @@ void Engine::Impl::start_runtime() {
     ro.drafter_device = options.drafter_device;
     ro.vision_device  = options.vision_device;
 
-    rt_     = std::make_unique<model::ModelRuntime>(ro, std::move(shared_target));
+    rt_     = std::make_unique<model::ModelRuntime>(ro);
     runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
                                                   /*logit_diagnostics=*/false, dflash);
     model::mem_trace("before graph warmup");
@@ -630,7 +611,7 @@ void Engine::Impl::run(std::promise<void>* ready) {
             if (stopping) break;
             request = std::move(queue.front());
             queue.pop_front();
-            ++dispatch->running;
+            active  = true;
             current = request;
         }
         try {
@@ -640,7 +621,7 @@ void Engine::Impl::run(std::promise<void>* ready) {
         }
         publish_stats();
         std::lock_guard lock(mu);
-        --dispatch->running;
+        active = false;
         current.reset();
     }
 
@@ -1232,18 +1213,7 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
 // ---------------------------------------------------------------------------------------------
 // Engine
 
-Engine::Engine(EngineOptions options) {
-    if (options.max_running < 1 || options.max_running > 10)
-        throw std::invalid_argument("--max-running must be 1..10");
-    if (options.max_running > 1 &&
-        (options.enable_vision || options.snapshots != 1 || !options.kv_cache_dir.empty() ||
-         !options.loop_dir.empty() || !options.dflash_dir.empty() || !options.max_context ||
-         options.speculative.backend != SpeculativeBackend::None))
-        throw std::invalid_argument("parallel mode requires --ctx N --spec none --no-vision "
-                                    "--snapshots 1 and no disk KV, loop or draft model");
-    impl_ = std::make_shared<Impl>(std::move(options));
-    for (std::uint32_t i = 1; i < impl_->options.max_running; ++i) impl_->add_lane();
-}
+Engine::Engine(EngineOptions options) : impl_(std::make_shared<Impl>(std::move(options))) {}
 Engine::~Engine()                            = default;
 Engine::Engine(Engine&&) noexcept            = default;
 Engine& Engine::operator=(Engine&&) noexcept = default;
@@ -1341,41 +1311,20 @@ LoadSummary Engine::load_summary() const {
 
 MemorySummary Engine::memory_summary() const {
     std::lock_guard lock(impl_->mu);
-    auto total = impl_->memory;
-    for (const auto& lane : impl_->lanes) {
-        total.state_bytes += lane->memory.state_bytes;
-        total.workspace_bytes += lane->memory.workspace_bytes;
-        total.host_pinned_bytes += lane->memory.host_pinned_bytes;
-        total.snapshot_slots += lane->memory.snapshot_slots;
-        total.snapshot_occupied += lane->memory.snapshot_occupied;
-    }
-    return total;
+    return impl_->memory;
 }
 
 RuntimeStats Engine::runtime_stats() const {
     std::lock_guard lock(impl_->mu);
     RuntimeStats stats     = impl_->stats;
     stats.waiting_requests = static_cast<std::uint32_t>(impl_->queue.size());
-    stats.active_request   = impl_->dispatch->running != 0;
-    for (const auto& lane : impl_->lanes) {
-        stats.requests += lane->stats.requests;
-        stats.computed_prefill_tokens += lane->stats.computed_prefill_tokens;
-        stats.reused_prompt_tokens += lane->stats.reused_prompt_tokens;
-        stats.committed_decode_tokens += lane->stats.committed_decode_tokens;
-        stats.decode_steps += lane->stats.decode_steps;
-        stats.prefill_seconds += lane->stats.prefill_seconds;
-        stats.decode_seconds += lane->stats.decode_seconds;
-        stats.ple_lookups += lane->stats.ple_lookups;
-        stats.snapshot_restores += lane->stats.snapshot_restores;
-    }
+    stats.active_request   = impl_->active;
     return stats;
 }
 
 bool Engine::is_available() const {
     std::lock_guard lock(impl_->mu);
-    for (const auto& lane : impl_->lanes)
-        if (!lane->available) return false;
-    return impl_->available && !impl_->stopping;
+    return impl_->available;
 }
 
 void Engine::reset_memory_peaks() noexcept {}

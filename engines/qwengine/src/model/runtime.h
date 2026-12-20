@@ -108,8 +108,7 @@ public:
     // selected already.
     static int32_t resolve_auto_context(const RuntimeOptions& options, int32_t model_max_positions);
 
-    explicit ModelRuntime(const RuntimeOptions& options, std::shared_ptr<ModelWeights> shared = {});
-    std::shared_ptr<ModelWeights> shared_weights() const noexcept { return weights_owner_; }
+    explicit ModelRuntime(const RuntimeOptions& options);
     ~ModelRuntime();
     ModelRuntime(const ModelRuntime&)            = delete;
     ModelRuntime& operator=(const ModelRuntime&) = delete;
@@ -226,8 +225,7 @@ private:
     cudaStream_t stream_     = nullptr;
     cudaStream_t bg_stream_  = nullptr;  // lowest priority; verify GDN/PLE folds
     cudaStream_t aux_stream_ = nullptr;  // short parallel branches inside a layer
-    std::shared_ptr<ModelWeights> weights_owner_;
-    ModelWeights& weights_;
+    ModelWeights weights_;
     DFlashWeights dflash_weights_;
     DmtpWeights dmtp_weights_;
     LoopWeights loop_weights_;

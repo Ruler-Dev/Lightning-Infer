@@ -111,9 +111,7 @@ int32_t ModelRuntime::resolve_auto_context(const RuntimeOptions& options,
     return std::max<int32_t>(4096, without_embed);
 }
 
-ModelRuntime::ModelRuntime(const RuntimeOptions& options, std::shared_ptr<ModelWeights> shared)
-    : options_(options), weights_owner_(shared ? shared : std::make_shared<ModelWeights>()),
-      weights_(*weights_owner_) {
+ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     if (options_.prefill_chunk < dims::kMaxStepTokens ||
         options_.prefill_chunk % dims::kMaxStepTokens != 0) {
         throw std::invalid_argument("prefill_chunk must be a positive multiple of " +
@@ -209,7 +207,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, std::shared_ptr<ModelW
         wopt.read_threads       = options_.read_threads;
         wopt.embed_vram_reserve = post_dflash_reserve + est_dflash_bytes + est_vision_bytes;
         mem_trace("before weights");
-        if (!shared) weights_ = ModelWeights::load(sf, stream_, wopt);
+        weights_                = ModelWeights::load(sf, stream_, wopt);
         mem_trace("after weights");
         if (options_.enable_vision && vision_remote) {
             ScopedDevice sd(options_.vision_device, options_.device);
@@ -402,8 +400,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, std::shared_ptr<ModelW
                 std::size_t(options_.prefill_chunk) * dims::kPleHeads * ple_store_->row_bytes();
             ple_buf_[0] = MappedHostBuffer(ple_bytes);
             ple_buf_[1] = MappedHostBuffer(ple_bytes);
-            // The file-backed pages are shared by all lane mappings.
-            if (!shared) ple_store_->start_background_prewarm();
+            ple_store_->start_background_prewarm();
         }
         const std::size_t in_bytes =
             sizeof(int32_t) * (6 * std::size_t(options_.prefill_chunk) + 128);
