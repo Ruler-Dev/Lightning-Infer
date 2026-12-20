@@ -1174,3 +1174,33 @@ Mode 5 and fused SIMD IQ2 selected for the next opt-in live trial.
 The differences among the fastest modes on the 5080 are within noise.
 The two-device mini program exercised two batched promotions and prefix
 replay with worst logit error 2.80e-6. MTP FP64 worst L2 was 4.02e-7.
+
+### Extended coding task and sparse Q2_K experiment
+
+The extended 15-turn session used low effort, 8192 tokens per reply,
+split 36, 69632 context capacity, 512/2048 prefill, full MTP residency,
+hybridgate, 48 promotions per segment per window and at turn boundaries,
+batched pinned exchanges, SIMD parity IQ2 with fused quantization and
+Q2 GPU mode 5. All 15 turns ended at EOS. Across 46,551 generated tokens,
+15.133 tok/s including promotions, 15.204 from turn six, 14.988 including
+incremental prefill. Timings omit all side trials and model load.
+
+Each turn had 11 side trials starting from the same prefix. All 165 matched
+the live prefix and serial IDs. On these windows only, serial measured
+12.092 tok/s, MTP 13.297, gated 13.783, hybrid 13.312, prompt 12.258,
+suffix 12.389, UCB 13.092, savings 12.416, recycle 13.196, calibrated
+13.569, hybridgate 13.756. The two leaders differ by about 0.2 percent.
+These checks do not certify every token of every full answer.
+
+Q8_K samples across both trials and live generation had 12.864 percent
+nonzero entries but only 18.457 percent of groups of 16 were all zero.
+The CPU sparse-down test uses 36 matrices with identical data and distinct
+addresses. Six experts per dispatch, 11 workers, medians of 24 dispatches.
+Three panel heights each ran with and without skipping groups of four
+zero inputs. At 13 percent density and in microseconds per expert, original
+77.75, 32 rows 74.91/82.12, 64 rows 77.08/74.27, 128 rows 76.93/85.46
+(dense/sparse). At 5 percent density 128-row sparse reached 55.88 versus
+79.93 original. Outputs matched the original dot bitwise and FP64 relative
+L2 stayed below 6e-8 for 5, 13, 25 and 50 percent density. Excludes layout
+conversion. The gain at realistic density does not justify a duplicate
+layout or format changes. The test stays separate from live inference.

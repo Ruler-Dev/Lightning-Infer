@@ -65,3 +65,13 @@ infernix_add_test(infernix_mistral5_mtp_test
   LIBRARIES infernix_mistral5 infernix_mistral5_reference infernix_text infernix::json)
 target_include_directories(infernix_mistral5_mtp_test PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
 set_tests_properties(infernix_mistral5_mtp_test PROPERTIES LABELS "gpu" SKIP_RETURN_CODE 77)
+
+infernix_add_test(infernix_mistral5_sparse_down_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_down.cpp"
+  LIBRARIES infernix_mistral5_cpu infernix_gguf_blocks_cpu infernix_ggml_cpu_kernels)
+set_tests_properties(infernix_mistral5_sparse_down_test PROPERTIES LABELS "cpu" SKIP_RETURN_CODE 77)
+if(MSVC)
+  target_compile_options(infernix_mistral5_sparse_down_test PRIVATE /arch:AVX2)
+else()
+  target_compile_options(infernix_mistral5_sparse_down_test PRIVATE -mavx2 -mfma -mf16c)
+endif()
