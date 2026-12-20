@@ -2,7 +2,7 @@
 
 Upstream: llama.cpp (ggml), read-only reference checkout C:\AI\refs\llama.cpp-unsloth,
 commit f2b957af64f30e889054fd4a9ac17c483b821a54. License: MIT, copied unchanged to `LICENSE`
-(Copyright (c) 2023-2026 The ggml authors). Used only by the non-canonical DeepSeek CPU expert
+(Copyright (c) 2023-2026 The ggml authors). Used by the Mistral 5 CPU expert lane and the non-canonical DeepSeek CPU expert
 path `INFERNIX_DEEPSEEK_CPU_GGML=1` (src/models/deepseek_v41/cpu/ggml_expert*.{h,cpp}).
 
 ## Files
@@ -28,6 +28,7 @@ Assembled from verbatim excerpts (function bodies unchanged; each excerpt is del
 | ggml/src/ggml-cpu/arch/x86/quants.c | 3324-3446 | `ggml_vec_dot_iq3_xxs_q8_K` |
 | ggml/src/ggml-cpu/arch/x86/quants.c | 3448-3656 | `ggml_vec_dot_iq3_s_q8_K` |
 | ggml/src/ggml-cpu/arch/x86/quants.c | 3777-3982 | `ggml_vec_dot_iq1_m_q8_K` (uses `iq1s_grid`, `IQ1M_DELTA`) |
+| ggml/src/ggml-cpu/arch/x86/quants.c | 1638-1828 | `ggml_vec_dot_q2_K_q8_K` (branch mistral5: Mistral 5 expert down matrices) |
 
 What changed:
 - The upstream include block (ggml-quants.h, ggml-impl.h, simd-mappings.h, quants.h,
@@ -49,6 +50,15 @@ What changed:
 
 C declarations of the exported functions with the upstream signatures (not an upstream file).
 
+### Local AVX2 pair kernels for Mistral 5
+
+The final section in `src/ggml_x86_iq_kernels.c` and the matching header declarations
+are local extensions under the same MIT license. The IQ2_XXS and Q2_K pair dots
+derive from the two x86/quants.c excerpts at lines 2724-2840 and 1638-1828 above.
+They share grid/sign or bit/scale decoding across two Q8_K inputs, accumulate integer
+products separately and preserve each input's original block FMA and final reduction.
+Keep this section when regenerating the verbatim excerpts.
+
 ### Shared header (not duplicated)
 
 Block layouts and grid tables (`block_q8_K`, `block_iq2_xxs`, `iq2xxs_grid`, `kvalues_fp4`,
@@ -60,3 +70,12 @@ Block layouts and grid tables (`block_q8_K`, `block_iq2_xxs`, `iq2xxs_grid`, `kv
 IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S (Q8_K activations) and MXFP4 (Q8_0), i.e. every
 format of the canonical CPU path. Weights are always read as stored (no repacking or
 requantization).
+
+The experimental infernix_iq2_gather_one and infernix_iq2_gather_pair
+entry points are local adaptations of the two-input IQ2_XXS reduction,
+with AVX2 gathers from the same ggml grid and sign tables.
+
+The infernix_iq2_simd variants reconstruct the eighth sign from byte
+parity and assemble four grid entries by blending broadcasts. This is
+a local implementation inspired by the approach discussed in
+[Strata #5765](https://github.com/Niko1221/Strata/pull/5765).

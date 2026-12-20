@@ -9,6 +9,7 @@ include(cmake/BenchSupportTests.cmake)
 include(models/qwen3_5/tests.cmake)
 include(models/qwen4_exp/tests.cmake)
 include(models/deepseek_v41/tests.cmake)
+include(models/mistral5/tests.cmake)
 include(ops/tests.cmake)
 # Multi-GPU tests: every package registers its own in a fragment of its own, so no two packages
 # edit one CMake file. GLOB sorts, so the inclusion order is stable.

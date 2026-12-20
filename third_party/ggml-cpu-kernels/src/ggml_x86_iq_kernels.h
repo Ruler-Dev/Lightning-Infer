@@ -31,6 +31,20 @@ void infernix_ggml_vec_dot_iq3_s_q8_K(int n, float* s, size_t bs, const void* vx
                                       const void* vy, size_t by, int nrc);
 void infernix_ggml_vec_dot_iq1_m_q8_K(int n, float* s, size_t bs, const void* vx, size_t bx,
                                       const void* vy, size_t by, int nrc);
+void infernix_ggml_vec_dot_q2_K_q8_K(int n, float* s, size_t bs, const void* vx, size_t bx,
+                                    const void* vy, size_t by, int nrc);
+
+// Local AVX2 two-input dots. n is a multiple of 256, vx is one shared weight row.
+void infernix_ggml_vec_dot_iq2_xxs_q8_K_pair(int n, const void *vx, const void *vy, const void *vz,
+                                            float *sy, float *sz);
+void infernix_ggml_vec_dot_q2_K_q8_K_pair(int n, const void *vx, const void *vy, const void *vz,
+                                         float *sy, float *sz);
+
+void infernix_iq2_gather_pair(int n, const void *x, const void *y, const void *z, float *a, float *b);
+void infernix_iq2_gather_one(int n, const void *x, const void *y, float *a);
+
+void infernix_iq2_simd_pair(int n, const void *x, const void *y, const void *z, float *a, float *b);
+void infernix_iq2_simd_one(int n, const void *x, const void *y, float *a);
 
 // Sizes of the activation blocks above.
 #define INFERNIX_GGML_Q8_K_BLOCK_BYTES 292

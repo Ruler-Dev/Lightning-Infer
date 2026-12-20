@@ -66,3 +66,29 @@ include(qwen3_5/frontend_sources.cmake)
 include(qwen3_5/execution_sources.cmake)
 include(qwen3_5/program_sources.cmake)
 include(qwen4_exp/program_sources.cmake)
+
+# Mistral 5 (branch mistral5): model-owned kernels, loader and the one-token GPU program.
+add_library(infernix_mistral5_kernels STATIC mistral5/kernels.cu)
+set_source_files_properties(mistral5/kernels.cu PROPERTIES COMPILE_OPTIONS "--fmad=false;--ftz=false")
+infernix_internal_includes(infernix_mistral5_kernels)
+target_include_directories(infernix_mistral5_kernels PRIVATE "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
+infernix_cuda_non_rdc_archive(infernix_mistral5_kernels)
+target_link_libraries(infernix_mistral5_kernels PRIVATE infernix_core infernix_cuda_runtime)
+add_library(infernix_mistral5 STATIC mistral5/config.cpp mistral5/gguf_storage.cpp
+  mistral5/model.cpp mistral5/program.cpp)
+infernix_internal_includes(infernix_mistral5)
+# Mistral 5 routed experts on the CPU (host-RAM tier): llama.cpp AVX2 integer dots over the stored
+# blocks. Uses the persistent worker team of the DeepSeek canonical CPU path.
+add_library(infernix_mistral5_cpu STATIC mistral5/cpu/expert.cpp mistral5/cpu/expert_avx2.cpp)
+infernix_internal_includes(infernix_mistral5_cpu)
+target_link_libraries(infernix_mistral5_cpu PUBLIC infernix_core
+  PRIVATE infernix_deepseek_canonical_cpu infernix_ggml_cpu_kernels)
+set_property(TARGET infernix_mistral5_cpu PROPERTY INTERPROCEDURAL_OPTIMIZATION FALSE)
+if(MSVC)
+  set_source_files_properties(mistral5/cpu/expert_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+else()
+  set_source_files_properties(mistral5/cpu/expert_avx2.cpp
+    PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mno-avx512f")
+endif()
+target_link_libraries(infernix_mistral5 PUBLIC infernix_mistral5_kernels infernix_mistral5_cpu
+  infernix_artifact infernix_ops infernix_gguf_blocks_cpu)

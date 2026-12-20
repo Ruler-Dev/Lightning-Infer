@@ -1,0 +1,281 @@
+#include "models/mistral5/mtp.h"
+
+#include "core/device.h"
+#include "core/device_guard.h"
+#include "models/mistral5/kernels.h"
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <stdexcept>
+
+namespace infernix::models::mistral5 {
+
+struct MtpHead::Impl {
+    const Model& model;
+    const TextConfig& c;
+    int device;
+    cudaStream_t stream;
+    std::size_t capacity, position = 0;
+    DeviceBuffer up, down;
+    StoredExpert sample;
+    std::vector<DeviceBuffer> buffers;
+    std::vector<float> embedding, scores, logits;
+    std::vector<std::uint32_t> ids;
+    float *cat, *raw, *x, *norm, *tmp, *query, *mixed, *keys, *values, *index_keys, *iq, *ik, *iw;
+    float *router, *latent, *acc, *normalized, *hidden, *out, *vocab;
+    kernels::AttentionBatch batch;
+
+    float* buffer(std::size_t size) {
+        return static_cast<float*>(buffers.emplace_back(size * sizeof(float)).p);
+    }
+
+    DeviceBuffer load(const StoredMatrix& first) {
+        const auto size = first.bytes * c.moe.experts;
+        ReadOnlyFile file(model.storage().file_path(first.file));
+        const auto bytes = file.mapped_bytes();
+        if (first.offset > bytes.size() || size > bytes.size() - first.offset) {
+            throw std::runtime_error("MTP expert stack truncated");
+        }
+        DeviceBuffer result(size);
+        constexpr std::size_t chunk = 32ULL << 20;
+        for (std::size_t off = 0; off < size; off += chunk) {
+            result.copy_from_host(bytes.data() + first.offset + off, std::min<std::size_t>(size - off, chunk), off);
+        }
+        return result;
+    }
+
+    Impl(const Model& target, DeviceContext& context, std::uint32_t cap)
+        : model(target), c(model.config()), device(context.device), stream(context.stream), capacity(cap) {
+        if (!cap || cap > c.context_length || !model.storage().has_mtp() || device != model.segments().back().device) {
+            throw std::invalid_argument("invalid MTP device, capacity or model");
+        }
+        const DeviceGuard guard(device);
+        const auto& a = c.attention;
+        const auto& i = c.index;
+        const auto& m = c.moe;
+        const std::size_t d = c.hidden_size;
+        sample = model.storage().mtp_expert(0);
+        if (m.used > kernels::DecodeExperts::limit ||
+            !((sample.up.format == QType::GGUF_IQ2_XXS && sample.down.format == QType::GGUF_Q2_K) ||
+              (sample.up.format == QType::FP32 && sample.down.format == QType::FP32))) {
+            throw std::invalid_argument("MTP requires IQ2_XXS/Q2_K or FP32 expert pairs");
+        }
+        up = load(sample.up);
+        down = load(sample.down);
+        embedding.resize(d);
+        scores.resize(m.experts);
+        logits.resize(c.vocab_size);
+        ids.resize(m.experts);
+        raw = buffer(d * 2);
+        cat = buffer(d * 2);
+        x = buffer(d);
+        norm = buffer(d);
+        tmp = buffer(d);
+        query = buffer(std::size_t{a.heads} * a.key_length);
+        mixed = buffer(std::size_t{a.heads} * a.value_length);
+        keys = buffer(capacity * a.key_length);
+        values = buffer(capacity * a.value_length);
+        index_keys = buffer(capacity * i.head_dim);
+        iq = buffer(std::size_t{i.heads} * i.head_dim);
+        ik = buffer(i.head_dim);
+        iw = buffer(i.heads);
+        batch.heads = a.heads;
+        batch.key_dim = a.key_length;
+        batch.value_dim = a.value_length;
+        batch.index_heads = i.heads;
+        batch.index_dim = i.head_dim;
+        batch.top_k = std::min(i.top_k, cap);
+        batch.queries = query;
+        batch.keys = keys;
+        batch.values = values;
+        batch.index_queries = iq;
+        batch.index_keys = index_keys;
+        batch.index_weights = iw;
+        batch.tokens = 1;
+        batch.scale = 1.0F / std::sqrt(float(a.key_length));
+        batch.index_scale = 1.0F / std::sqrt(float(i.head_dim * i.heads));
+        batch.index_scores = buffer(cap);
+        batch.index_pitch = cap;
+        batch.selected = reinterpret_cast<std::int32_t*>(buffer(batch.top_k));
+        batch.scores = buffer(std::size_t{a.heads} * batch.top_k);
+        batch.out = mixed;
+        router = buffer(m.experts);
+        latent = buffer(m.latent);
+        acc = buffer(m.latent);
+        normalized = buffer(m.latent);
+        hidden = buffer(std::size_t{m.used} * m.width);
+        out = buffer(std::size_t{m.used} * m.latent);
+        vocab = buffer(c.vocab_size);
+    }
+
+    void project(const char* name, const float* input, float* output, int rows, int cols) {
+        const Weight& w = model.weight(name);
+        if (w.n != rows || w.k != cols) { throw std::runtime_error(std::string("MTP matrix shape: ") + name); }
+        const void* data = w.qdata ? w.qdata : w.payload;
+        if (w.qtype == QType::GGUF_Q8_0) {
+            kernels::matvec_q8_0(data, rows, cols, input, output, stream);
+        } else if (w.qtype == QType::FP32) {
+            kernels::matvec_fp32(static_cast<const float*>(data), rows, cols, input, output, stream);
+        } else {
+            throw std::runtime_error(std::string("MTP matrix format: ") + name);
+        }
+    }
+
+    void rms(const float* src, const char* name, float* dest, int width) {
+        kernels::group_rms(src, model.values(name), width, 1, c.rms_norm_eps, dest, 1, stream);
+    }
+
+    void attention(bool readout) {
+        const auto& a = c.attention;
+        const auto& i = c.index;
+        const int d = c.hidden_size;
+        rms(x, "text/mtp/mixer_norm", norm, d);
+        project("text/mtp/attention/key", norm, keys + position * a.key_length, a.key_length, d);
+        project("text/mtp/attention/value", norm, values + position * a.value_length, a.value_length, d);
+        project("text/mtp/attention/index/key", norm, ik, i.head_dim, d);
+        kernels::layer_norm(ik, model.values("text/mtp/attention/index/key_norm"),
+                            model.values("text/mtp/attention/index/key_norm_bias"), i.head_dim, 1e-6F,
+                            index_keys + position * i.head_dim, 1, stream);
+        if (!readout) { return; }
+        if (position >= i.top_k) {
+            kernels::layer_norm(norm, model.values("text/mtp/attention/index/query_norm"),
+                                model.values("text/mtp/attention/index/query_norm_bias"), d, 1e-6F, tmp, 1, stream);
+            project("text/mtp/attention/index/query", tmp, iq, i.heads * i.head_dim, d);
+            project("text/mtp/attention/index/weights", norm, iw, i.heads, d);
+        }
+        project("text/mtp/attention/query", norm, query, a.heads * a.key_length, d);
+        batch.first_count = static_cast<int>(position + 1);
+        kernels::attention_tokens(batch, stream);
+        project("text/mtp/attention/output", mixed, tmp, d, a.heads * a.value_length);
+        kernels::axpy(x, tmp, 1.0F, d, stream);
+    }
+
+    void moe() {
+        const auto& m = c.moe;
+        const int d = c.hidden_size;
+        rms(x, "text/mtp/ffn_norm", norm, d);
+        project("text/mtp/moe/router", norm, router, m.experts, d);
+        project("text/mtp/moe/latent_down", norm, latent, m.latent, d);
+        CUDA_CHECK(cudaMemcpyAsync(scores.data(), router, scores.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto& bias = model.host("text/mtp/moe/router_bias");
+        ids.resize(m.experts);
+        std::iota(ids.begin(), ids.end(), 0U);
+        std::partial_sort(ids.begin(), ids.begin() + m.used, ids.end(), [&](auto l, auto r) {
+            const float a = scores[l] + bias.at(l), b = scores[r] + bias.at(r);
+            return a == b ? l < r : a > b;
+        });
+        ids.resize(m.used);
+        kernels::DecodeExperts jobs{};
+        jobs.count = m.used;
+        double den = 0, maximum = -INFINITY;
+        double weights[kernels::DecodeExperts::limit]{};
+        for (int j = 0; j < jobs.count; ++j) {
+            const auto id = ids[j];
+            jobs.up[j] = static_cast<const std::byte*>(up.p) + id * sample.up.bytes;
+            jobs.down[j] = static_cast<const std::byte*>(down.p) + id * sample.down.bytes;
+            const double v = scores[id];
+            weights[j] = std::min(v, 0.0) - std::log1p(std::exp(-std::abs(v)));
+            maximum = std::max(maximum, weights[j]);
+        }
+        for (int j = 0; j < jobs.count; ++j) { den += (weights[j] = std::exp(weights[j] - maximum)); }
+        for (int j = 0; j < jobs.count; ++j) { jobs.scale[j] = static_cast<float>(m.weight_scale * weights[j] / den); }
+        if (sample.up.format == QType::GGUF_IQ2_XXS) {
+            kernels::decode_experts(jobs, m.latent, m.width, m.clamp_scale, latent, hidden, out, acc, stream);
+        } else {
+            CUDA_CHECK(cudaMemsetAsync(acc, 0, m.latent * sizeof(float), stream));
+            for (int j = 0; j < jobs.count; ++j) {
+                kernels::matvec_fp32(static_cast<const float*>(jobs.up[j]), m.width, m.latent, latent, hidden, stream);
+                kernels::sqrelu(hidden, m.width, m.clamp_scale, stream);
+                kernels::matvec_fp32(static_cast<const float*>(jobs.down[j]), m.latent, m.width, hidden, out, stream);
+                kernels::axpy(acc, out, jobs.scale[j], m.latent, stream);
+            }
+        }
+        rms(acc, "text/mtp/moe/latent_norm", normalized, m.latent);
+        project("text/mtp/moe/latent_up", normalized, tmp, d, m.latent);
+        project("text/mtp/moe/shared_up", norm, hidden, m.width, d);
+        kernels::sqrelu(hidden, m.width, m.clamp_scale, stream);
+        project("text/mtp/moe/shared_down", hidden, norm, d, m.width);
+        kernels::axpy(tmp, norm, 1.0F, d, stream);
+        kernels::axpy(x, tmp, 1.0F, d, stream);
+    }
+
+    int append(std::span<const float> h, int token, bool readout, bool chained = false) {
+        if (position >= capacity || h.size() != c.hidden_size) { throw std::out_of_range("MTP capacity or hidden size"); }
+        const DeviceGuard guard(device);
+        const int d = c.hidden_size;
+        model.embedding(token, embedding);
+        CUDA_CHECK(cudaMemcpyAsync(raw, embedding.data(), h.size_bytes(), cudaMemcpyHostToDevice, stream));
+        if (chained) {
+            CUDA_CHECK(cudaMemcpyAsync(raw + d, norm, h.size_bytes(), cudaMemcpyDeviceToDevice, stream));
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(raw + d, h.data(), h.size_bytes(), cudaMemcpyHostToDevice, stream));
+        }
+        rms(raw, "text/mtp/embedding_norm", cat, d);
+        rms(raw + d, "text/mtp/hidden_norm", cat + d, d);
+        project("text/mtp/projection", cat, x, d, 2 * d);
+        attention(readout);
+        if (!readout) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            ++position;
+            ids.clear();
+            return -1;
+        }
+        moe();
+        rms(x, "text/mtp/head_norm", norm, d);
+        project("text/output_head", norm, vocab, c.vocab_size, d);
+        CUDA_CHECK(cudaMemcpyAsync(logits.data(), vocab, logits.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        ++position;
+        return static_cast<int>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    }
+};
+
+MtpHead::MtpHead(const Model& model, DeviceContext& device, std::uint32_t capacity)
+    : impl_(std::make_unique<Impl>(model, device, capacity)) {}
+MtpHead::~MtpHead() = default;
+void MtpHead::reset() {
+    impl_->position = 0;
+    impl_->ids.clear();
+}
+std::vector<std::int32_t> MtpHead::predict_chain(std::span<const float> hidden, std::int32_t token, std::size_t count) {
+    auto& p = *impl_;
+    if (!count || count > p.capacity - p.position) { throw std::out_of_range("MTP chain length"); }
+    std::vector<std::int32_t> drafts;
+    drafts.reserve(count);
+    drafts.push_back(p.append(hidden, token, true));
+    const auto committed = p.position;
+    auto first_routes = p.ids;
+    try {
+        for (std::size_t k = 1; k < count; ++k) {
+            drafts.push_back(p.append(hidden, drafts.back(), true, true));
+        }
+    } catch (...) {
+        p.position = committed;
+        p.ids.swap(first_routes);
+        throw;
+    }
+    p.position = committed;
+    p.ids.swap(first_routes);
+    return drafts;
+}
+void MtpHead::advance(std::span<const float> hidden, std::int32_t token) {
+    impl_->append(hidden, token, false);
+}
+const std::vector<std::uint32_t>& MtpHead::routed() const { return impl_->ids; }
+std::int32_t MtpHead::predict(std::span<const float> hidden, std::int32_t token, std::vector<float>* logits, float* margin) {
+    const int result = impl_->append(hidden, token, true);
+    if (margin) {
+        const auto& scores = impl_->logits;
+        float runner_up = -INFINITY;
+        for (std::size_t i = 0; i < scores.size(); ++i) {
+            if (i != static_cast<std::size_t>(result)) { runner_up = std::max(runner_up, scores[i]); }
+        }
+        *margin = scores[result] - runner_up;
+    }
+    if (logits) { *logits = impl_->logits; }
+    return result;
+}
+
+} // namespace infernix::models::mistral5
