@@ -74,12 +74,14 @@ void check(const Model& model, DeviceContext& device, const char* path) {
     }
     constexpr int steps = 16;
     MtpHead head(model, device, steps);
+    MtpHead streamed(model, device, steps, model.config().moe.used);
     reference::Forward oracle(path);
     std::vector<float> h(model.config().hidden_size), got;
     std::vector<int> first;
     double worst = 0;
     for (int pass = 0; pass < 3; ++pass) {
         head.reset();
+        streamed.reset();
         oracle.reset();
         for (int t = 0; t < steps; ++t) {
             for (std::size_t j = 0; j < h.size(); ++j) {
@@ -91,9 +93,15 @@ void check(const Model& model, DeviceContext& device, const char* path) {
             // Compare subsequent logits to the unabridged oracle through sparse selection.
             if (pass == 2 && t % 2 == 0) {
                 head.advance(h, token);
+                streamed.advance(h, token);
                 continue;
             }
             const int id = head.predict(h, token, &got);
+            std::vector<float> streamed_logits;
+            if (streamed.predict(h, token, &streamed_logits)!=id || streamed.routed()!=head.routed() ||
+                std::memcmp(streamed_logits.data(),got.data(),got.size()*sizeof(float))) {
+                throw std::runtime_error("MTP expert eviction changed prediction");
+            }
             if (id != std::max_element(want.begin(), want.end()) - want.begin() ||
                 head.routed() != oracle.trace().experts.at(0) || got.size() != want.size()) {
                 throw std::runtime_error("MTP argmax, routing or shape mismatch at " + std::to_string(t));
@@ -113,6 +121,9 @@ void check(const Model& model, DeviceContext& device, const char* path) {
     }
     head.reset();
     oracle.reset();
+    if (model.config().moe.used<model.config().moe.experts && streamed.uploads()<=model.config().moe.used) {
+        throw std::runtime_error("MTP cache eviction untested");
+    }
     const auto drafts = head.predict_chain(h, 65, 4);
     int input = 65;
     auto recurrent = h;
@@ -307,14 +318,20 @@ void audit_pairs(Program& program, std::span<const int> prompt) {
 
 struct Trial {
     std::vector<int> ids;
+    std::vector<std::uint32_t> draft_routes;
     int pairs = 0, accepted = 0, skipped = 0, looked_up = 0, lookup_hits = 0;
     double seconds = 0, predict_ms = 0, verify_ms = 0, advance_ms = 0;
     double cpu_ms = 0, join_ms = 0, router_ms = 0;
 };
 
-Trial generate(Program& program, MtpHead* head, std::span<const int> prompt, int eos, std::size_t limit, float min_margin, bench::Policy mode, bool reuse, unsigned live_turn = 0, unsigned live_budget = 0) {
+Trial generate(Program& program, MtpHead* head, std::span<const int> prompt, int eos, std::size_t limit, float min_margin, bench::Policy mode, bool reuse, unsigned live_turn = 0, unsigned live_budget = 0, unsigned fence = 0) {
     // All variants share the same frozen placement and target arithmetic.
-    const DecodeOptions decode{true, true, false, false, true, false, false, true, false, true};
+    DecodeOptions decode{true, true, false, false, true, false, false, true, false, true};
+    const auto schedule = [&](unsigned window) {
+        // Rotate both starting point and traversal step across live turns.
+        return fence==7 ? ((live_turn-1) + window*(1+(live_turn-1)%6))%7 : fence;
+    };
+    decode.lane_fence = schedule(0);
     if (head) { head->reset(); }
     if (reuse) { program.restore_prefix(); }
     else if (!live_turn) {
@@ -345,10 +362,15 @@ Trial generate(Program& program, MtpHead* head, std::span<const int> prompt, int
             const auto warm = Clock::now();
             const auto swaps = program.warm_turn(live_budget);
             std::cerr << "turn " << live_turn << " at " << result.ids.size() << " tps " << 128000/elapsed
+                      << " fence " << decode.lane_fence
+                      << " fence_ms " << (current.lane_fence_seconds-previous.lane_fence_seconds)*1000/128
+                      << " router_ms " << (current.route_wait_seconds-previous.route_wait_seconds)*1000/128
+                      << " cpu_ms " << (current.cpu_seconds-previous.cpu_seconds)*1000/128
                       << " cpu/token " << (current.cpu_experts-previous.cpu_experts)/128.0
                       << " join_ms " << (current.cpu_join_seconds-previous.cpu_join_seconds)*1000/128
                       << " accepted " << result.accepted << "/" << result.pairs
                       << " swaps " << swaps << " warm_ms " << ms_since(warm) << std::endl;
+            decode.lane_fence = schedule(static_cast<unsigned>(result.ids.size()/128));
             window = Clock::now();
             previous = current;
         }
@@ -365,7 +387,13 @@ Trial generate(Program& program, MtpHead* head, std::span<const int> prompt, int
             if (from_history) { ++result.looked_up; }
             if (selector.use_head()) {
                 if (from_history || !selector.should_draft()) { head->advance(hidden, known); }
-                else { draft = head->predict(hidden, known, nullptr, selector.need_margin() ? &margin : nullptr); }
+                else {
+                    draft = head->predict(hidden, known, nullptr, selector.need_margin() ? &margin : nullptr);
+                    if (live_turn) {
+                        const auto& route = head->routed();
+                        result.draft_routes.insert(result.draft_routes.end(),route.begin(),route.end());
+                    }
+                }
             }
             result.predict_ms += ms_since(draft_start);
             if (draft < 0 || (live_turn && draft == eos) || (!from_history && !selector.confident(margin, min_margin))) {
@@ -415,7 +443,7 @@ Trial generate(Program& program, MtpHead* head, std::span<const int> prompt, int
 // One persistent target, one incremental prompt per turn. Trial replays do
 // not contribute any extra heat. Only the assistant draft cache is per reply.
 void conversation(Program& program, MtpHead& head, const frontend::Tekken& tekken,
-                  const std::string& path, int eos, unsigned context, unsigned budget, bool all, int live) {
+                  const std::string& path, int eos, unsigned context, unsigned budget, bool all, int live, unsigned fence) {
     std::ifstream input(path);
     const auto task = artifact::Json::parse(input);
     const int limit = task.at("max_new").get<int>();
@@ -471,7 +499,8 @@ void conversation(Program& program, MtpHead& head, const frontend::Tekken& tekke
         for (int i = 0; i <= bench::HybridGate; ++i) {
             if (live >= 0 ? i != live : (i == bench::Spin || (!all && i != bench::Serial && i != bench::HybridGate))) { continue; }
             const auto before = program.counters();
-            auto trial = generate(program, i ? &head : nullptr, history, eos, limit, 1, static_cast<bench::Policy>(i), live < 0, live < 0 ? 0 : turn, budget);
+            const auto uploads = head.uploads();
+            auto trial = generate(program, i ? &head : nullptr, history, eos, limit, 1, static_cast<bench::Policy>(i), live < 0, live < 0 ? 0 : turn, budget, fence);
             const auto& c = program.counters();
             const auto counts = program.route_counts();
             if (!i || live >= 0) { expected = trial.ids; routes.assign(counts.begin(),counts.end()); }
@@ -490,7 +519,7 @@ void conversation(Program& program, MtpHead& head, const frontend::Tekken& tekke
             artifact::Json row{{"turn",turn},{"audit_tokens",audit_ids.size()},{"answer_tokens",answer_tokens},{"reasoning_closed",!thinking || closed!=trial.ids.end()},{"mode",bench::names[i]},{"prompt",history.size()},
                 {"delta",suffix.size()},{"prefill_s",prefill},{"tokens",trial.ids.size()},{"seconds",trial.seconds},
                 {"tps",trial.ids.size()/trial.seconds},{"match",live >= 0 || !i ? artifact::Json(nullptr) : artifact::Json(match)},{"accepted",trial.accepted},{"pairs",trial.pairs},
-                {"lookup_hits",trial.lookup_hits},{"cpu_ms",trial.cpu_ms},{"join_ms",trial.join_ms},{"router_ms",trial.router_ms},
+                {"mtp_routes",trial.draft_routes},{"mtp_uploads",head.uploads()-uploads},{"draft_ms",trial.predict_ms},{"lookup_hits",trial.lookup_hits},{"cpu_ms",trial.cpu_ms},{"join_ms",trial.join_ms},{"router_ms",trial.router_ms},
                 {"hits",c.expert_hits-before.expert_hits},{"cpu",c.cpu_experts-before.cpu_experts},
                 {"ids",trial.ids},{"text",tekken.decode(std::vector<int>(answer,trial.ids.end()))},{"eos",trial.ids.back()==eos}};
             std::cout << row.dump(-1,' ',false,artifact::Json::error_handler_t::replace) << std::endl;
@@ -608,7 +637,8 @@ int main(int argc, char** argv) try {
     const bool oracle = std::string(argv[2]) == "--oracle";
     std::vector<std::string> paths;
     std::string routes, edit_prompt, trace_prefix, session;
-    unsigned turn_budget = 48;
+    unsigned turn_budget = 48, mtp_slots = 0, workers = 11, chunk = 512, fence = 0;
+    std::vector<std::size_t> fixed_slots;
     int live = -1;
     int tokens = 64, repeats = 5, chain_tokens = 0;
     bool paired = false, policies = false;
@@ -628,6 +658,13 @@ int main(int argc, char** argv) try {
             for (int j=0; j<=bench::HybridGate; ++j) { if (name==bench::names[j] && j!=bench::Spin) { live=j; } }
             if (live<0) { throw std::invalid_argument("unknown live policy"); }
         }
+        else if (flag == "--lane-fence") { fence = std::stoul(arg()); }
+        else if (flag == "--fixed-slots") {
+            fixed_slots = {std::stoul(arg()),std::stoul(arg())};
+        }
+        else if (flag == "--cpu-workers") { workers = std::stoul(arg()); }
+        else if (flag == "--session-chunk") { chunk = std::stoul(arg()); }
+        else if (flag == "--mtp-slots") { mtp_slots = std::stoul(arg()); }
         else if (flag == "--turn-warm") { turn_budget = std::stoul(arg()); }
         else if (flag == "--policies") { policies = paired = true; }
         else if (flag == "--trace-prefix") { trace_prefix = arg(); }
@@ -643,6 +680,7 @@ int main(int argc, char** argv) try {
         else if (flag.starts_with("--")) { throw std::invalid_argument("unknown option " + flag); }
         else { paths.push_back(flag); }
     }
+    if (fence>7 || (fence && (session.empty() || live<0))) { throw std::invalid_argument("lane fence needs live conversation and mode 0..7"); }
     if (!oracle && ((paths.empty() && session.empty()) || tokens < 2 || tokens > 4096 || !split)) {
         throw std::invalid_argument("need prompt files, two segments and 2..4096 tokens");
     }
@@ -694,7 +732,10 @@ int main(int argc, char** argv) try {
         ProgramOptions options;
         options.max_context = static_cast<std::uint32_t>(std::min<std::uint64_t>(session.empty() ? 8192 : 69632, config.context_length));
         options.host_experts = options.half_caches = options.tensor_prefill = true;
-        options.prefill_tokens = options.span_tokens = session.empty() ? 128 : 512;
+        if (!workers || workers>24 || chunk<16 || chunk>1024) { throw std::invalid_argument("worker or chunk size"); }
+        options.cpu_workers = workers;
+        options.fixed_slots = fixed_slots;
+        options.prefill_tokens = options.span_tokens = session.empty() ? 128 : chunk;
         if (!session.empty()) { options.span_tokens = 2048; }
         options.segment_cache_bytes = {ProgramOptions::kAllFree, ProgramOptions::kAllFree};
         options.segment_reserve_bytes = {1ULL << 30, 2ULL << 30};
@@ -704,15 +745,17 @@ int main(int argc, char** argv) try {
         // Allocate the predictor before sizing the target cache so the full
         // 2 GiB desktop reserve remains available throughout both variants.
         std::unique_ptr<MtpHead> predictor;
-        if (paired) { predictor = std::make_unique<MtpHead>(model, *devices.back(), session.empty() ? std::max(tokens, chain_tokens) : 8192); }
+        if (paired) { predictor = std::make_unique<MtpHead>(model, *devices.back(), session.empty() ? std::max(tokens, chain_tokens) : 8192, mtp_slots); }
         Program program(model, devices, options);
+        std::cerr << "target resident slots " << artifact::Json(program.resident_slots()).dump() << std::endl;
         std::cerr << "teacher host experts GiB " << program.counters().host_bytes / double(1ULL << 30) << std::endl;
         if (paired) {
-            if (program.counters().host_bytes >= (100ULL << 30)) {
+            std::cerr << "MTP pinned bytes " << predictor->pinned_bytes() << std::endl;
+            if (program.counters().host_bytes + predictor->pinned_bytes() >= (100ULL << 30)) {
                 throw std::runtime_error("paired test exceeds the 100 GiB host expert budget");
             }
             if (!session.empty()) {
-                conversation(program, *predictor, tekken, session, config.eos_token_id, options.max_context, turn_budget, policies, live);
+                conversation(program, *predictor, tekken, session, config.eos_token_id, options.max_context, turn_budget, policies, live, fence);
                 return 0;
             }
             for (const auto& path : paths) {

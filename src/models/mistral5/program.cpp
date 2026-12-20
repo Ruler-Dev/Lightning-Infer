@@ -696,7 +696,13 @@ struct Program::Impl {
                                                       ? options.segment_reserve_bytes[index] : (1ULL << 30);
                     s.cache_budget = free_bytes > reserve ? free_bytes - reserve : 0;
                 }
-                const std::size_t slots = s.cache_budget / slot_bytes();
+                std::size_t slots = s.cache_budget / slot_bytes();
+                if (!options.fixed_slots.empty()) {
+                    if (options.fixed_slots.size()!=devices.size() || options.fixed_slots[index]>slots) {
+                        throw std::runtime_error("fixed expert slots exceed available VRAM after reserve");
+                    }
+                    slots = options.fixed_slots[index];
+                }
                 if (slots) { s.pool = DeviceBuffer(slots * slot_bytes()); }
                 for (std::size_t slot = slots; slot-- > 0;) { s.free_slots.push_back(slot); }
                 P().counters.device_cache_bytes += slots * slot_bytes();
@@ -1251,10 +1257,40 @@ struct Program::Impl {
         stamp(s, "shared");
     }
 
+    void submit_before_join(Segment& s) {
+        const auto mode = decode.lane_fence;
+        if (!mode) { return; }
+        const auto start = std::chrono::steady_clock::now();
+        if (mode == 1) {
+            const auto status = cudaStreamQuery(s.stream);
+            if (status != cudaErrorNotReady) { CUDA_CHECK(status); }
+        } else if (mode == 2) {
+            CUDA_CHECK(cudaStreamSynchronize(s.stream));
+        } else {
+            if (!s.route_ready) { CUDA_CHECK(cudaEventCreateWithFlags(&s.route_ready, cudaEventDisableTiming)); }
+            CUDA_CHECK(cudaEventRecord(s.route_ready, s.stream));
+            if (mode == 4) {
+                const auto status = cudaEventQuery(s.route_ready);
+                if (status != cudaErrorNotReady) { CUDA_CHECK(status); }
+            } else if (mode == 5) {
+                CUDA_CHECK(cudaEventSynchronize(s.route_ready));
+            } else if (mode == 6) {
+                auto status = cudaEventQuery(s.route_ready);
+                while (status == cudaErrorNotReady) {
+                    _mm_pause();
+                    status = cudaEventQuery(s.route_ready);
+                }
+                CUDA_CHECK(status);
+            }
+        }
+        P().counters.lane_fence_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    }
+
     void moe_finish(Segment& s, const std::string& base, LaneJob& job) {
         const auto& m = c.moe;
         const std::string p = base + "moe/";
         if (!P().on_cpu.empty()) {
+            if (job.result.valid()) { submit_before_join(s); }
             if (decode.flush_lane) {
                 const auto status = cudaStreamQuery(s.stream);
                 if (status != cudaErrorNotReady) { CUDA_CHECK(status); }
@@ -1665,6 +1701,7 @@ struct Program::Impl {
         kernels::sqrelu(floats(s.hidden), static_cast<int>(m.width) * P().T, m.clamp_scale, s.stream);
         project(s, p + "shared_down", floats(s.hidden), floats(s.update2));
         if (lane_job.result.valid()) {
+            submit_before_join(s);
             const auto before_join = std::chrono::steady_clock::now();
             P().counters.cpu_seconds += lane_job.result.get();
             P().counters.cpu_join_seconds +=
@@ -2193,6 +2230,11 @@ std::uint64_t Program::warm_turn(std::uint32_t budget) {
     }
     p.scratch0.counters.expert_swaps += candidates.counters.expert_swaps;
     return candidates.counters.expert_swaps;
+}
+std::vector<std::size_t> Program::resident_slots() const {
+    std::vector<std::size_t> result;
+    for (const auto& segment : impl_->segments) { result.push_back(segment.slot_owner.size()); }
+    return result;
 }
 void Program::reset() { impl_->reset(); }
 std::uint32_t Program::position() const noexcept { return impl_->context_position; }

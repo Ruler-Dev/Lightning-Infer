@@ -1204,3 +1204,30 @@ zero inputs. At 13 percent density and in microseconds per expert, original
 L2 stayed below 6e-8 for 5, 13, 25 and 50 percent density. Excludes layout
 conversion. The gain at realistic density does not justify a duplicate
 layout or format changes. The test stays separate from live inference.
+
+### Streaming the MTP experts and scheduling the join
+
+Reducing the MTP cache to 32 slots and the prefill chunk to 128 left
+1875 and 791 resident target slots. The predictor used 3.076 GiB of pinned
+RAM and target host experts used 94.7245 GiB. The live task generated
+47,756 tokens (18,719 in answers) across 15 natural EOS replies. Throughput
+was 16.206 tok/s with promotions, 16.345 after turn five, 16.049 including
+incremental prefill. The CPU join averaged 22.92 ms per token and the
+router wait 25.42 ms. The latter includes outstanding prior GPU work.
+Placement and prefill chunk changed from the earlier task, so the answers
+differ and this is not an isolated cache speedup.
+
+Replaying the actual draft routes at 10/16/32/64/128/256/512 slots gave
+22.28/20.97/18.38/14.80/10.00/4.13/0 MiB of uploads per generated token.
+At 32 slots all 142,640 uploads were accounted for. These are replayed
+volumes, not measured runtimes at the other capacities. The tiny MTP
+models also compared all predicted logits and routes against full device
+residency with capacity equal to top-k and forced evictions.
+
+With target slots fixed, a subsequent run alternated seven synchronization
+modes in 128-token windows. All 47,756 IDs, MTP routes and upload counts
+matched the previous run. Overall 16.098 tok/s. In 46 complete cycles,
+the original, query, stream wait, record, record/query, event wait and
+poll modes gave 16.614, 16.550, 16.152, 16.162, 16.252, 16.442, 16.288
+tok/s respectively excluding warm transfers. Keep the original schedule.
+Waiting early moves cost between counters and does not improve throughput.

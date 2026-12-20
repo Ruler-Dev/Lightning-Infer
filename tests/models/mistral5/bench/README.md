@@ -45,3 +45,35 @@ and each draft policy at the start of every turn. The probe order rotates.
 All policies must produce the same IDs. The target state, routing counts
 and heat are restored before the full live reply. Probe times are reported
 separately. Only the live reply contributes to sustained decode speed.
+
+### Reproduce the fixed-placement session
+
+Use the same low-effort fixture on both sides. Enable the following
+environment variables for the tested configuration before model load.
+
+```text
+INFERNIX_M5_BATCH_WARM=1
+INFERNIX_M5_FUSE_UP=1
+INFERNIX_M5_IQ2_GATHER=2
+INFERNIX_M5_Q2_WIDE=5
+```
+
+```text
+infernix_mistral5_mtp_test FLASH --placement ROUTES --conversation jobqueue-extended.json --session-chunk 128 --mtp-slots 32 --fixed-slots 1875 791 --live hybridgate --turn-warm 48
+python cache-sweep.py session.jsonl --check-slots 32
+```
+
+The two fixed slot counts depend on available VRAM. Omit the option for
+an initial discovery run and read the chosen counts from stderr. Preserve
+both counts for later comparisons. The runner refuses to override its
+configured reserve. A partial MTP cache uses a page-locked host stack
+(3,303,014,400 bytes on Flash) until the head is destroyed. It uploads
+the same quantized records selected by the router. Top-k hits are protected
+before replacing old slots. The cache contents survive assistant turns,
+while the predictor's token history starts over for each reply.
+
+Use --lane-fence 7 for a rotating comparison of six synchronization
+strategies with the original schedule. Analyze stderr with fence-sweep.py.
+The default is 0. Modes 1 and 2 query and synchronize the stream. Modes
+3 to 6 record a CUDA event, optionally query, synchronize or poll it.
+Only complete groups of seven windows enter the comparison.

@@ -27,6 +27,8 @@ struct DecodeOptions {
     bool candidate_q8 = false;
     bool events = false;
     bool graph_mixer = false;
+    // Test stream submission while the independent AVX2 lane is running.
+    unsigned lane_fence = 0;
 };
 
 struct ProgramOptions {
@@ -61,6 +63,9 @@ struct ProgramOptions {
     // entry in segment_reserve_bytes (1 GiB without one).
     static constexpr std::uint64_t kAllFree = ~0ULL;
     std::vector<std::uint64_t> segment_cache_bytes;
+    // Optional reproducible slot counts, checked against free memory after
+    // the configured reserve. Never consume desktop headroom to meet a cap.
+    std::vector<std::size_t> fixed_slots;
     std::vector<std::uint64_t> segment_reserve_bytes;
     // Attention keys, values and index keys kept as FP16 rows instead of FP32: 15.4 KB instead
     // of 30.7 KB of device memory per context row on Flash.
@@ -101,6 +106,7 @@ struct ProgramCounters {
     std::uint64_t grouped_experts = 0, expert_groups = 0;
     double warm_async_seconds = 0; // first segment background promotion work
     double warm_wait_seconds = 0; // inline exchanges and final wait for asynchronous exchanges
+    double lane_fence_seconds = 0;
     double cpu_join_seconds = 0; // decode wall time waiting for the host expert result
     double cpu_seconds = 0, route_wait_seconds = 0; // CPU lane; waiting for router logits
 };
@@ -125,6 +131,7 @@ public:
     // prefix stays resident. reset() invalidates the checkpoint.
     void save_prefix();
     void restore_prefix();
+    std::vector<std::size_t> resident_slots() const;
     // Promote from committed routing history between turns. Invalidates the prefix.
     std::uint64_t warm_turn(std::uint32_t swaps_per_segment);
     void reset();

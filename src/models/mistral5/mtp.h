@@ -8,7 +8,11 @@ namespace infernix::models::mistral5 {
 
 class MtpHead {
 public:
-    MtpHead(const Model& model, DeviceContext& device, std::uint32_t capacity);
+    // Zero keeps all draft experts resident. A smaller cache streams the
+    // selected original GGUF bytes from a page-locked host stack.
+    MtpHead(const Model& model, DeviceContext& device, std::uint32_t capacity, unsigned expert_slots = 0);
+    std::uint64_t uploads() const noexcept;
+    std::uint64_t pinned_bytes() const noexcept;
     ~MtpHead();
     void reset();
     // Given h(t) and the committed target token t+1, predict t+2.

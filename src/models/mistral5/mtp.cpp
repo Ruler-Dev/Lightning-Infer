@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <numeric>
 #include <stdexcept>
 
@@ -18,6 +19,19 @@ struct MtpHead::Impl {
     cudaStream_t stream;
     std::size_t capacity, position = 0;
     DeviceBuffer up, down;
+    struct Stack {
+        std::byte* ptr = nullptr;
+        std::size_t bytes = 0;
+        Stack() = default;
+        Stack(const Stack&) = delete;
+        Stack& operator=(const Stack&) = delete;
+        ~Stack() { if (ptr) { (void)cudaFreeHost(ptr); } }
+    } host_up, host_down;
+    std::vector<int> owners;
+    std::vector<int> slots;
+    std::vector<std::uint64_t> ages;
+    std::uint64_t tick = 0, transfers = 0;
+    unsigned resident = 0;
     StoredExpert sample;
     std::vector<DeviceBuffer> buffers;
     std::vector<float> embedding, scores, logits;
@@ -30,12 +44,20 @@ struct MtpHead::Impl {
         return static_cast<float*>(buffers.emplace_back(size * sizeof(float)).p);
     }
 
-    DeviceBuffer load(const StoredMatrix& first) {
+    DeviceBuffer load(const StoredMatrix& first, Stack& host) {
         const auto size = first.bytes * c.moe.experts;
         ReadOnlyFile file(model.storage().file_path(first.file));
         const auto bytes = file.mapped_bytes();
         if (first.offset > bytes.size() || size > bytes.size() - first.offset) {
             throw std::runtime_error("MTP expert stack truncated");
+        }
+        if (resident < c.moe.experts) {
+            void* data = nullptr;
+            CUDA_CHECK(cudaHostAlloc(&data, size, cudaHostAllocPortable));
+            host.ptr = static_cast<std::byte*>(data);
+            host.bytes = size;
+            std::memcpy(data, bytes.data()+first.offset, size);
+            return DeviceBuffer(resident*first.bytes);
         }
         DeviceBuffer result(size);
         constexpr std::size_t chunk = 32ULL << 20;
@@ -45,7 +67,34 @@ struct MtpHead::Impl {
         return result;
     }
 
-    Impl(const Model& target, DeviceContext& context, std::uint32_t cap)
+    // Protect the entire current top-k before choosing a victim. In
+    // particular an early miss cannot evict a hit later in router order.
+    void prepare_experts() {
+        if (owners.empty()) { return; }
+        ++tick;
+        for (auto id : ids) {
+            if (slots[id]>=0) { ages[slots[id]]=tick; }
+        }
+        for (auto id : ids) {
+            if (slots[id]>=0) { continue; }
+            const auto victim = std::min_element(ages.begin(),ages.end());
+            if (*victim==tick) { throw std::logic_error("MTP cache smaller than top-k"); }
+            const auto s = static_cast<int>(victim-ages.begin());
+            const auto copy = [&](const Stack& host, DeviceBuffer& device_buffer, std::size_t bytes) {
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(device_buffer.p)+s*bytes, host.ptr+id*bytes,
+                                           bytes, cudaMemcpyHostToDevice, stream));
+            };
+            copy(host_up, up, sample.up.bytes);
+            copy(host_down, down, sample.down.bytes);
+            if (owners[s]>=0) { slots[owners[s]]=-1; }
+            owners[s]=static_cast<int>(id);
+            slots[id]=s;
+            *victim=tick;
+            ++transfers;
+        }
+    }
+
+    Impl(const Model& target, DeviceContext& context, std::uint32_t cap, unsigned expert_slots)
         : model(target), c(model.config()), device(context.device), stream(context.stream), capacity(cap) {
         if (!cap || cap > c.context_length || !model.storage().has_mtp() || device != model.segments().back().device) {
             throw std::invalid_argument("invalid MTP device, capacity or model");
@@ -61,8 +110,15 @@ struct MtpHead::Impl {
               (sample.up.format == QType::FP32 && sample.down.format == QType::FP32))) {
             throw std::invalid_argument("MTP requires IQ2_XXS/Q2_K or FP32 expert pairs");
         }
-        up = load(sample.up);
-        down = load(sample.down);
+        resident = expert_slots ? expert_slots : m.experts;
+        if (resident<m.used || resident>m.experts) { throw std::invalid_argument("invalid MTP expert slots"); }
+        if (resident<m.experts) {
+            owners.assign(resident,-1);
+            ages.assign(resident,0);
+            slots.assign(m.experts,-1);
+        }
+        up = load(sample.up, host_up);
+        down = load(sample.down, host_down);
         embedding.resize(d);
         scores.resize(m.experts);
         logits.resize(c.vocab_size);
@@ -167,14 +223,16 @@ struct MtpHead::Impl {
             return a == b ? l < r : a > b;
         });
         ids.resize(m.used);
+        prepare_experts();
         kernels::DecodeExperts jobs{};
         jobs.count = m.used;
         double den = 0, maximum = -INFINITY;
         double weights[kernels::DecodeExperts::limit]{};
         for (int j = 0; j < jobs.count; ++j) {
             const auto id = ids[j];
-            jobs.up[j] = static_cast<const std::byte*>(up.p) + id * sample.up.bytes;
-            jobs.down[j] = static_cast<const std::byte*>(down.p) + id * sample.down.bytes;
+            const auto slot = owners.empty() ? id : static_cast<unsigned>(slots[id]);
+            jobs.up[j] = static_cast<const std::byte*>(up.p) + slot * sample.up.bytes;
+            jobs.down[j] = static_cast<const std::byte*>(down.p) + slot * sample.down.bytes;
             const double v = scores[id];
             weights[j] = std::min(v, 0.0) - std::log1p(std::exp(-std::abs(v)));
             maximum = std::max(maximum, weights[j]);
@@ -232,8 +290,10 @@ struct MtpHead::Impl {
     }
 };
 
-MtpHead::MtpHead(const Model& model, DeviceContext& device, std::uint32_t capacity)
-    : impl_(std::make_unique<Impl>(model, device, capacity)) {}
+MtpHead::MtpHead(const Model& model, DeviceContext& device, std::uint32_t capacity, unsigned expert_slots)
+    : impl_(std::make_unique<Impl>(model, device, capacity, expert_slots)) {}
+std::uint64_t MtpHead::uploads() const noexcept { return impl_->transfers; }
+std::uint64_t MtpHead::pinned_bytes() const noexcept { return impl_->host_up.bytes + impl_->host_down.bytes; }
 MtpHead::~MtpHead() = default;
 void MtpHead::reset() {
     impl_->position = 0;
