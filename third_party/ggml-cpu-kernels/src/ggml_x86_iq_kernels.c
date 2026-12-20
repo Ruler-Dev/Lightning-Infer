@@ -2198,28 +2198,33 @@ static inline void iq2_simd(int n, const void *vx, const void *vy, const void *v
         const __m256i seven = _mm256_or_si256(low, high);
         const __m256i index = _mm256_and_si256(_mm256_xor_si256(seven,_mm256_srli_epi16(seven,4)), _mm256_set1_epi8(15));
         const __m256i packed = _mm256_or_si256(seven, _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(parity),index));
-        for (int j = 0; j < 8; ++j) {
-            const uint8_t *g = (const uint8_t *)(x[i].qs + 4*j);
-            __m256i grid = _mm256_set1_epi64x(iq2xxs_grid[g[0]]);
-            grid = _mm256_blend_epi32(grid,_mm256_set1_epi64x(iq2xxs_grid[g[1]]),0x0c);
-            grid = _mm256_blend_epi32(grid,_mm256_set1_epi64x(iq2xxs_grid[g[2]]),0x30);
-            grid = _mm256_blend_epi32(grid,_mm256_set1_epi64x(iq2xxs_grid[g[3]]),0xc0);
-            const __m256i half = j<4 ? _mm256_permute2x128_si256(packed,packed,0) :
-                                      _mm256_permute2x128_si256(packed,packed,0x11);
-            const __m256i perm = _mm256_add_epi8(_mm256_set1_epi8((char)(4*(j&3))),
-                _mm256_set_epi64x(0x0303030303030303LL,0x0202020202020202LL,0x0101010101010101LL,0));
-            const __m256i expanded = _mm256_shuffle_epi8(half,perm);
-            const __m256i sign = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(expanded,bit),bit),_mm256_set1_epi8(1));
-            const __m256i scale = _mm256_set1_epi16((short)(2*(g[7]>>4)+1));
-            const __m256i qy = _mm256_loadu_si256((const __m256i *)(y[i].qs + 32*j));
-            const __m256i dy = _mm256_maddubs_epi16(grid, _mm256_sign_epi8(qy, sign));
-            iy = _mm256_add_epi32(iy, _mm256_madd_epi16(dy, scale));
-            if (z) {
-                const __m256i qz = _mm256_loadu_si256((const __m256i *)(z[i].qs + 32*j));
-                const __m256i dz = _mm256_maddubs_epi16(grid, _mm256_sign_epi8(qz, sign));
-                iz = _mm256_add_epi32(iz, _mm256_madd_epi16(dz, scale));
-            }
-        }
+        // MSVC ignores clang loop pragmas. Constant indices let the compiler
+        // fold both the sign shuffle and the source half selection.
+#define M5_IQ2_GROUP(j) do { \
+            const uint8_t *g = (const uint8_t *)(x[i].qs + 4*j); \
+            __m256i grid = _mm256_set1_epi64x(iq2xxs_grid[g[0]]); \
+            grid = _mm256_blend_epi32(grid,_mm256_set1_epi64x(iq2xxs_grid[g[1]]),0x0c); \
+            grid = _mm256_blend_epi32(grid,_mm256_set1_epi64x(iq2xxs_grid[g[2]]),0x30); \
+            grid = _mm256_blend_epi32(grid,_mm256_set1_epi64x(iq2xxs_grid[g[3]]),0xc0); \
+            const __m256i half = j<4 ? _mm256_permute2x128_si256(packed,packed,0) : \
+                                      _mm256_permute2x128_si256(packed,packed,0x11); \
+            const __m256i perm = _mm256_add_epi8(_mm256_set1_epi8((char)(4*(j&3))), \
+                _mm256_set_epi64x(0x0303030303030303LL,0x0202020202020202LL,0x0101010101010101LL,0)); \
+            const __m256i expanded = _mm256_shuffle_epi8(half,perm); \
+            const __m256i sign = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(expanded,bit),bit),_mm256_set1_epi8(1)); \
+            const __m256i scale = _mm256_set1_epi16((short)(2*(g[7]>>4)+1)); \
+            const __m256i qy = _mm256_loadu_si256((const __m256i *)(y[i].qs + 32*j)); \
+            const __m256i dy = _mm256_maddubs_epi16(grid, _mm256_sign_epi8(qy, sign)); \
+            iy = _mm256_add_epi32(iy, _mm256_madd_epi16(dy, scale)); \
+            if (z) { \
+                const __m256i qz = _mm256_loadu_si256((const __m256i *)(z[i].qs + 32*j)); \
+                const __m256i dz = _mm256_maddubs_epi16(grid, _mm256_sign_epi8(qz, sign)); \
+                iz = _mm256_add_epi32(iz, _mm256_madd_epi16(dz, scale)); \
+            } \
+        } while (0)
+        M5_IQ2_GROUP(0); M5_IQ2_GROUP(1); M5_IQ2_GROUP(2); M5_IQ2_GROUP(3);
+        M5_IQ2_GROUP(4); M5_IQ2_GROUP(5); M5_IQ2_GROUP(6); M5_IQ2_GROUP(7);
+#undef M5_IQ2_GROUP
         const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
         ay = _mm256_fmadd_ps(_mm256_set1_ps(d * y[i].d), _mm256_cvtepi32_ps(iy), ay);
         if (z) az = _mm256_fmadd_ps(_mm256_set1_ps(d * z[i].d), _mm256_cvtepi32_ps(iz), az);

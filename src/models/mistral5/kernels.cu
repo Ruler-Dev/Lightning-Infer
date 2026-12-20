@@ -459,15 +459,18 @@ __global__ void experts_down(DecodeExperts jobs, int latent, int width, const fl
     if ((threadIdx.x & 31) == 0) { rows[e * latent + row] = v; }
 }
 
-// Four adjacent virtual lanes share the same scale/min pair. Keep the
+// Adjacent virtual lanes share the same scale/min pair. Keep the
 // reduction tree of dot_q2_k, including the last two in-thread levels.
-__global__ void experts_down4(DecodeExperts jobs, int latent, int width, const float* hidden, float* rows) {
-    const int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 3;
+template<int Lanes>
+__global__ void experts_down_packed(DecodeExperts jobs, int latent, int width, const float* hidden, float* rows) {
+    static_assert(Lanes == 2 || Lanes == 4);
+    constexpr int group = 32/Lanes;
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / group;
     if (row >= latent) { return; }
-    const int lane = threadIdx.x & 7, e = blockIdx.y;
+    const int lane = threadIdx.x % group, e = blockIdx.y;
     const auto* w = static_cast<const unsigned*>(jobs.down[e]) + static_cast<long long>(row)*(width/256)*21;
-    const auto* x = reinterpret_cast<const float4*>(hidden + e * width);
-    float acc[4] = {};
+    const auto* x = hidden + e * width;
+    float acc[Lanes] = {};
     for (int b = 0; b < width/256; ++b) {
         const auto* block = w + b*21;
         const unsigned dm = block[20];
@@ -475,16 +478,15 @@ __global__ void experts_down4(DecodeExperts jobs, int latent, int width, const f
         const float m = __half2float(__ushort_as_half(static_cast<unsigned short>(dm >> 16)));
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const unsigned codes = block[4 + h*8 + lane];
+            const unsigned codes = block[4 + h*8 + (lane*Lanes)/4] >> ((lane*Lanes%4)*8);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const unsigned sm = (block[h*2 + j/2] >> ((j%2)*16 + (lane/4)*8)) & 255U;
+                const unsigned sm = (block[h*2 + j/2] >> ((j%2)*16 + (lane*Lanes/16)*8)) & 255U;
                 const float scale = __fmul_rn(d, float(sm & 15));
                 const float minimum = __fmul_rn(m, float(sm >> 4));
-                const float4 v = x[b*64 + h*32 + j*8 + lane];
-                const float a[] = {v.x, v.y, v.z, v.w};
+                const float* a = x + b*256 + h*128 + j*32 + lane*Lanes;
 #pragma unroll
-                for (int k = 0; k < 4; ++k) {
+                for (int k = 0; k < Lanes; ++k) {
                     const unsigned q = (codes >> (8*k + 2*j)) & 3U;
                     // Half scale times two small integers fits exactly in FP32.
                     const float value = __fmaf_rn(float(q), scale, -minimum);
@@ -494,11 +496,14 @@ __global__ void experts_down4(DecodeExperts jobs, int latent, int width, const f
         }
     }
 #pragma unroll
-    for (int step = 4; step; step >>= 1) {
+    for (int step = group/2; step; step >>= 1) {
 #pragma unroll
-        for (int k=0; k<4; ++k) { acc[k] += __shfl_down_sync(0xffffffffU, acc[k], step, 8); }
+        for (int k=0; k<Lanes; ++k) { acc[k] += __shfl_down_sync(0xffffffffU, acc[k], step, group); }
     }
-    if (!lane) { rows[e*latent+row] = (acc[0]+acc[2]) + (acc[1]+acc[3]); }
+    if (!lane) {
+        if constexpr (Lanes == 4) { rows[e*latent+row] = (acc[0]+acc[2]) + (acc[1]+acc[3]); }
+        else { rows[e*latent+row] = acc[0]+acc[1]; }
+    }
 }
 
 __global__ void experts_sum(DecodeExperts jobs, int latent, const float* rows, float* sum) {
@@ -849,16 +854,21 @@ void decode_experts(DecodeExperts jobs, int latent, int width, float clamp, cons
                     float* rows, float* sum, cudaStream_t stream) {
     experts_up<<<dim3((width + 7) / 8, jobs.count), kThreads, 0, stream>>>(jobs, latent, width, clamp, x, hidden);
     CUDA_CHECK(cudaGetLastError());
-    static const bool wide = [] {
+    static const int wide = [] {
         const auto* value = std::getenv("INFERNIX_M5_Q2_WIDE");
-        return value && *value == '1';
+        return value && *value >= '1' && *value <= '6' ? *value - '0' : 0;
     }();
     bool aligned = wide && !(latent % 32) && !(reinterpret_cast<std::uintptr_t>(hidden) & 15);
     for (int e = 0; aligned && e < jobs.count; ++e) {
         aligned = !(reinterpret_cast<std::uintptr_t>(jobs.down[e]) & 3);
     }
     if (aligned) {
-        experts_down4<<<dim3(latent / 32, jobs.count), 256, 0, stream>>>(jobs, latent, width, hidden, rows);
+        const int threads = wide > 4 ? 64 : (wide%2 ? 256 : 128);
+        if (wide <= 2 || wide == 5) {
+            experts_down_packed<4><<<dim3(latent*8/threads, jobs.count), threads, 0, stream>>>(jobs, latent, width, hidden, rows);
+        } else {
+            experts_down_packed<2><<<dim3(latent*16/threads, jobs.count), threads, 0, stream>>>(jobs, latent, width, hidden, rows);
+        }
     } else {
         experts_down<<<dim3((latent + 7) / 8, jobs.count), kThreads, 0, stream>>>(jobs, latent, width, hidden, rows);
     }

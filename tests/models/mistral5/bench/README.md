@@ -29,7 +29,9 @@ Candidate switches for controlled trials, disabled by default
 
 * INFERNIX_M5_IQ2_GATHER=1 enables AVX2 gathers, 2 uses SIMD sign parity.
 * INFERNIX_M5_FUSE_UP=1 groups eight CPU tiles with Q8_K quantization.
-* INFERNIX_M5_Q2_WIDE=1 uses four virtual lanes per CUDA thread.
+* INFERNIX_M5_Q2_WIDE=1/2 uses four virtual lanes, 3/4 uses two.
+  For 1 through 4, odd variants use 256 threads per block, even variants
+  use 128. Modes 5 and 6 use 64 threads with four and two lanes respectively.
 * INFERNIX_M5_BATCH_WARM=1 batches host/device swaps through pinned buffers.
 * INFERNIX_M5_Q2_STATS=1 samples nonzero Q8_K activations before Q2_K.
 
@@ -37,3 +39,9 @@ Use the CPU expert test with M5_CPU_RESULT set to a different file for
 each variant. Compare binary outputs in addition to the FP64 checks.
 Run the grouped GPU expert tests on both devices, comparing the original
 serial kernels and the independent FP64 reference.
+
+Use --live hybridgate --policies to time a 128-token probe for serial
+and each draft policy at the start of every turn. The probe order rotates.
+All policies must produce the same IDs. The target state, routing counts
+and heat are restored before the full live reply. Probe times are reported
+separately. Only the live reply contributes to sustained decode speed.

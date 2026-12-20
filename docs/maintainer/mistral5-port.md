@@ -1102,3 +1102,75 @@ by elapsed generation time and also include between-turn promotion time.
 Changing placement can change rounding because CPU and device expert
 arithmetic differ. Compare token IDs at fixed placement and report any
 divergences separately. Never infer greedy parity from acceptance alone.
+
+### Optimization protocol
+
+For each performance decision investigate at least five alternatives.
+Use the same inputs, warmup boundaries, exactness checks and elapsed-time
+denominator. Record rejections and the evidence for the selected option.
+Keep exploratory runs separate from speed claims. Compare complete
+multi-turn sessions, flag reasoning-only and capped turns, and include
+promotions in sustained throughput.
+
+The CPU matrix crosses three IQ2 implementations (scalar table indexing,
+AVX2 gather and SIMD parity) with two activation schedules (separate and
+fused). The CUDA Q2 matrix crosses two and four lanes per thread with
+64, 128 and 256 threads, plus the single-lane baseline. For placement,
+compare fixed, scalar and pinned batch promotion, lower frequency, and a
+cost gate based on expected reuse per link. The short decode policy sweep
+also covers ten alternatives, documented in the benchmark directory.
+
+Research leads, pending direct validation on this system
+
+* [Strata 5765](https://github.com/Niko1221/Strata/pull/5765) and
+  [llama.cpp 31420](https://github.com/ggml-org/llama.cpp/pull/31420)
+  motivate AVX2 parity and explicit unrolling on MSVC.
+* [Basalt 3406](https://github.com/jesdga95/basalt/pull/3406) motivates
+  measuring Q8_K zeros before changing Q2_K memory layout. The upstream
+  kernel targets a different format and ISA.
+* [Basalt 3100](https://github.com/jesdga95/basalt/pull/3100) motivates
+  staging only confirmed expert identities at the next prefill layer.
+* [FlashInfer 10072](https://github.com/flashinfer-ai/flashinfer/pull/10072)
+  is a candidate reference for the DeepSeek indexer, subject to exact
+  candidate selection and architecture checks.
+
+### IQ2 and Q2 qualification (2026-12-20)
+
+First exploratory persistent run, jobqueue-long.json, hybridgate with
+48 exchanges per device per 128 tokens and per turn. 42,505 generated
+tokens across 15 turns gave 13.193 tok/s including all promotions, 13.505
+from turn six onward and 13.064 including incremental prompt ingestion.
+This run overlapped web research on the host. Several replies reached
+the 4096 limit inside reasoning. Do not compare it as an A/B control
+against the longer low-effort fixture.
+
+CPU synthetic Flash shapes, 10 experts on 11 workers, medians of 20
+rounds in milliseconds (single / fully shared pair). Binary samples
+matched the baseline for all six modes. Worst relative L2 against the
+FP64 reference was 0.000386397 for IQ2_XXS/Q2_K with Q8_K activations.
+
+| IQ2 implementation | separate quantization | fused up and quantization |
+|---|---:|---:|
+| Original | 1.667 / 1.864 | 1.461 / 1.644 |
+| AVX2 gather | 1.996 / 2.303 | 1.820 / 2.056 |
+| SIMD parity and unrolling | 1.351 / 1.716 | 1.273 / 1.607 |
+
+CUDA grouped IQ2_XXS up, squared ReLU, Q2_K down and weighted sum,
+3 resident experts at Flash dimensions, median microseconds across five
+sets of 100 launches. All grouped sums matched the serial kernels bit
+for bit and passed the independent FP64 test on both devices.
+
+| Q2 mode | virtual lanes | threads | PRO 4000 | 5080 |
+|---|---:|---:|---:|---:|
+| 0 | 1 | 256 | 131.158 | 92.320 |
+| 1 | 4 | 256 | 111.644 | 75.898 |
+| 2 | 4 | 128 | 104.875 | 74.730 |
+| 3 | 2 | 256 | 110.804 | 77.511 |
+| 4 | 2 | 128 | 107.333 | 73.838 |
+| 5 | 4 | 64 | 103.352 | 73.804 |
+| 6 | 2 | 64 | 108.150 | 73.827 |
+
+Mode 5 and fused SIMD IQ2 selected for the next opt-in live trial.
+The differences among the fastest modes on the 5080 are within noise.
+The two-device mini program exercised two batched promotions and prefix
+replay with worst logit error 2.80e-6. MTP FP64 worst L2 was 4.02e-7.
