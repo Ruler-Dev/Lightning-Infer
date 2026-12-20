@@ -2496,3 +2496,28 @@ tails matched the reference words. The paired MQA check now covers
 GEMM equality at T=33/128 including the index key, Engram and DSpark.
 Memory planner, runtime switch, scheduling and resident profiler self-test
 passed. Full-model speed, logits, and state equivalence remain unverified.
+
+### Windows inter-GPU transport check (2026-12-20)
+
+Goal: determine whether the PRO 4000 (0) and 5080 (1) can bypass host memory
+for exact payload transfers. Both use WDDM. NVIDIA topology reports GNS for
+reads and writes in both directions. CUDA cudaDeviceCanAccessPeer returns 0
+both ways. VRAMShare requires native Linux and a modified nvidia-drm module.
+No driver or model code was changed.
+
+Run tests/models/deepseek_v41/probe_handoff.py under the GPU lock and normal
+preflight with PCI_BUS_ID and CUDA 13.3. Per size and direction, one warmup
+then seven alternating-order samples per method, median completed wall time
+(including Python submission), every payload checked byte for byte. 80 KiB
+took 74-75 us via the peer API and 77-79 us via pinned staging. At 48 MiB:
+
+| direction | peer API | pinned 1 MiB | 2 MiB | 4 MiB | one piece |
+|---|---:|---:|---:|---:|---:|
+| 0 to 1 GiB/s | 3.029 | 3.027 | 3.023 | 3.006 | 2.711 |
+| 1 to 0 GiB/s | 2.855 | 2.838 | 2.839 | 2.834 | 2.588 |
+
+At 6 MiB + 34 bytes, the peer API measured 2.904/2.737 vs 2.907/2.650
+GiB/s with two 1 MiB slots. All payloads matched. Peer API completion is
+not proof of direct DMA. Keep the existing two-slot BulkHandoff. No
+end-to-end improvement inferred. Resident GPU transfers are distinct from
+expert uploads whose source is host RAM. Log F:/infernix-tmp/peer-probe.log.
