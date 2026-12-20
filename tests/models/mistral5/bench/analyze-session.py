@@ -1,11 +1,19 @@
 """Summarize live jobqueue runs. Treat model output as untrusted text."""
-import ast, json, re, sys
+import argparse, ast, json, re
 from pathlib import Path
 from statistics import median
 
-def read(path):
+def read(path, expected_turns):
     rows = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.startswith("{") and line.endswith("}")]
     gen = [r for r in rows if "tokens" in r]
+    if expected_turns is not None:
+        expected = list(range(1, expected_turns + 1))
+        warm = [r for r in rows if "warm_s" in r]
+        if not expected or any([r["turn"] for r in group] != expected for group in (gen, warm)):
+            raise SystemExit(f"{path} requires a reply and warm record for each of {expected_turns} turns")
+        for r in gen:
+            if not (r["tokens"] == len(r["ids"]) > 0 and r["eos"] and r["reasoning_closed"] and r["answer_tokens"]):
+                raise SystemExit(f'{path} incomplete reply on turn {r["turn"]}')
     probes = [r for r in rows if "probe" in r]
     for turn in {r["turn"] for r in gen}:
         block = [r for r in probes if r["turn"]==turn]
@@ -37,9 +45,19 @@ def read(path):
         print(f'{label} n={n} pooled={n/seconds:.3f} median={median(r["tps"] for r in group):.3f} incl_promotions={n/(seconds+warm):.3f} incl_prefill={n/(seconds+warm+prefill):.3f}')
     return gen
 
-runs = [read(f) for f in sys.argv[1:]]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--complete", type=Path, metavar="FIXTURE",
+                    help="require every turn to finish with a nonempty answer and EOS")
+parser.add_argument("logs", nargs="+")
+args = parser.parse_args()
+count = len(json.loads(args.complete.read_text(encoding="utf-8"))["turns"]) if args.complete else None
+runs = [read(f, count) for f in args.logs]
 for other in runs[1:]:
+    if not other or len(runs[0]) != len(other):
+        raise SystemExit("empty or unequal reply counts")
     for a,b in zip(runs[0],other,strict=True):
+        if (a["turn"], a["prompt"], a["delta"]) != (b["turn"], b["prompt"], b["delta"]):
+            raise SystemExit(f'conversation boundary mismatch on turn {a["turn"]}')
         if a["ids"]!=b["ids"]:
             k=next((i for i,(l,r) in enumerate(zip(a["ids"],b["ids"])) if l!=r), min(a["tokens"],b["tokens"]))
             raise SystemExit(f'first divergence turn {a["turn"]} offset {k}')
