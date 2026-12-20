@@ -22,6 +22,13 @@ Local C++/CUDA inference engine for **Qwen3.8-Flash-Next**: 110-125 tok/s in cod
 
 ---
 
+## Additional model support
+
+The Windows integration includes two experimental model ports. The [Flash Next regression report](docs/maintainer/flash-next-integration.md) covers the reference checks, long prompts and the existing timeout with the default MTP handoff.
+
+- [Mistral 5 Flash 422B](docs/maintainer/mistral5-port.md) uses Lightning Infer for inference. Build `infernix_mistral5_run` for the text runner. The dedicated [Plancia HTTP frontend](https://github.com/Ruler-Dev/Plancia/tree/v0.1.0/native) builds separately against the same libraries. Speculative decoding is experimental.
+- [DeepSeek V4.1 Flash 1214](docs/maintainer/deepseek-v41-port.md) includes the native model implementation, hardware-specific experiments and their verification results. Check the [serving guide](docs/serving.md) for runtime options.
+
 ## Qwen4 on Windows
 
 The [standalone Qwengine source](engines/QWENGINE-WINDOWS.md) runs Qwen4-35B-A3B with optional DFlash2 and vision on a second CUDA device. It has its own build and HTTP server. The main Lightning Infer targets and Flash Next installation are independent.

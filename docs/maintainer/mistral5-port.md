@@ -1306,3 +1306,17 @@ Even pricing a wide verification at one average serial step gives only
 measurement or a bound on learned drafts. Defer a history-only wide
 verifier. A 40 tok/s result at the same per-pass cost would require
 over 3.06 tokens per pass, or a substantial reduction in pass latency.
+
+### Plancia HTTP frontend and MTP check on Windows
+
+On 2026-12-20 the [Plancia 0.1.0 frontend](https://github.com/Ruler-Dev/Plancia/tree/v0.1.0/native) ran with a 262,144-token capacity. The test used two GPUs, the local route table, 32 predictor slots and the paired load profile. Capacity here describes allocation only. No full-window quality claim is implied.
+
+An earlier HTTP A/B trial with changing expert placement gave different greedy text on the 161-token Python request. The source of that discrepancy remains unproven. For a controlled comparison, load the predictor in both modes with `--mtp --fixed-placement`, then vary `plancia_mtp` per request. In one run of [flash-live.js](https://github.com/Ruler-Dev/Plancia/blob/v0.1.0/test/flash-live.js), the complete greedy messages, finish reasons and token counts matched.
+
+| Output tokens | Serial tok/s | Hybrid tok/s | Accepted / verified |
+| ---: | ---: | ---: | ---: |
+| 161 | 14.01 | 14.73 | 56 / 75 |
+| 75 | 15.05 | 16.77 | 25 / 32 |
+| 12 | 15.34 | 20.48 | 5 / 5 |
+
+Single-token generation, nonzero temperature and presence penalties used no proposals. Ten simultaneous HTTP requests for 24 tokens each completed successfully in 20.957 seconds with a single active generator. This checks queueing and response delivery. For sustained throughput refer to the 15-turn comparison above.
