@@ -99,6 +99,45 @@ class NanoIndexTest(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("NANO_NVFP4_ROOT"), "requires verified Nano shard 4")
 class NanoRealTest(unittest.TestCase):
+    def test_native_tensor_plan(self):
+        from tools.convert.mistral5_nano import inspect_checkpoint
+        report = inspect_checkpoint(Path(os.environ["NANO_NVFP4_ROOT"]), index_only=True)
+        self.assertEqual(report["experts"], 14848)
+        self.assertEqual(report["blocks"], 44)
+        self.assertEqual(report["vision_tensors"], 276)
+        self.assertEqual(report["tensors"], 90557)
+        self.assertEqual(report["attention_blocks"], 8)
+        self.assertFalse(report["headers_checked"])
+
+    def test_full_source(self):
+        from tools.convert.mistral5_nano import inspect_checkpoint
+        root = Path(os.environ["NANO_NVFP4_ROOT"])
+        index = json.loads((root / "consolidated.safetensors.index.json").read_text())
+        if not all((root / name).is_file() for name in set(index["weight_map"].values())):
+            self.skipTest("requires all four complete Nano shards")
+        report = inspect_checkpoint(root)
+        self.assertTrue(report["headers_checked"])
+        self.assertEqual(report["expert_bytes"], 52546359296)
+        self.assertEqual(report["dense_tensors"], 1081)
+        self.assertEqual(report["scale_tensors"], 112)
+
+    def test_layout_rejects_bad_headers(self):
+        from unittest.mock import patch
+        from tools.convert.mistral5_nano_layout import check_layout
+        from tools.convert.sources.safetensors import TensorInfo
+        root = Path(os.environ["NANO_NVFP4_ROOT"])
+        params = json.loads((root / "params.json").read_text())
+        with SafetensorsSource(root / "consolidated.safetensors.index.json") as source:
+            key = "vision_encoder.ln_pre.weight"
+            shard = source.weight_map.pop(key)
+            with self.assertRaisesRegex(ValueError, "missing vision"):
+                check_layout(source, params, index_only=True)
+            source.weight_map[key] = shard
+            bad = TensorInfo(shard, (1,), "F32", 0, 4)
+            with patch.object(source, "describe", return_value=bad):
+                with self.assertRaisesRegex(ValueError, "patch_merger"):
+                    check_layout(source, params, index_only=False)
+
     def test_mtp_rows_against_scalar_fp64(self):
         root = Path(os.environ["NANO_NVFP4_ROOT"])
         with SafetensorsSource(root / "consolidated.safetensors.index.json") as source:

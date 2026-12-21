@@ -138,3 +138,21 @@ pattern and token bytes directly, independently of the runtime byte map.
 On Nano v15 and the Flash GGUF control, both vocabularies were byte-identical.
 The C++ scanner, token IDs and round trips agreed on 4,587 strings and 92,920
 tokens for each input route. This does not cover chat template equivalence.
+
+## Text, predictor and vision layout
+
+The pinned Native Nano checkpoint uses 72 sublayers grouped into 44 runtime
+blocks. The text bindings cover 1,081 weights and 112 companion FP32 scales.
+The vision inventory checks 276 BF16 tensor names, including the patch merger,
+30 transformer layers and both projection layers. It does not execute vision.
+The four source headers account for 66,203,206,078 payload bytes, of which
+52,546,359,296 are routed expert values and scales including MTP. The initial
+header check used bounded header reads while the remaining files downloaded.
+Deliberately corrupting the dtype of a GDP projection and a dense FFN scale
+caused the expected failures. Run the full inspector again on verified files.
+
+The [Mistral predictor](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/nemotron_shortcut/nvidia/mtp.py)
+uses the [shortcut block](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/nemotron_shortcut/nvidia/model.py)
+when shortcut routing is enabled. The extra MTP shortcut normalization binds
+to the projected input before attention. The shared FFN still consumes the
+post-attention residual. The two normalization weights are distinct.

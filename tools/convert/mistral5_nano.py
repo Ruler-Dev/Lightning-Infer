@@ -127,6 +127,8 @@ def inspect_checkpoint(root, *, index_only=False):
         raise ValueError("unexpected Nano expert layer count")
     with SafetensorsSource(index_path) as source:
         validate_inventory(source.weight_map, pattern, mtp, count)
+        from tools.convert.mistral5_nano_layout import check_layout
+        layout = check_layout(source, params, index_only=index_only)
         size = 0
         if not index_only:
             check_ranges(source.describe(name) for name in source.weight_map)
@@ -135,7 +137,7 @@ def inspect_checkpoint(root, *, index_only=False):
                     for part, rows, columns in (("w1", width, latent), ("w2", latent, width)):
                         matrix = expert_matrix(source, f"{prefix}.experts.{index}.{part}", rows, columns)
                         size += matrix.packed.bytes + matrix.scales.bytes + matrix.multiplier.bytes
-        return dict(tensors=len(source.weight_map), experts=len(prefixes) * count,
+        return dict(**layout, tensors=len(source.weight_map), experts=len(prefixes) * count,
                     expert_bytes=None if index_only else size, headers_checked=not index_only)
 
 
