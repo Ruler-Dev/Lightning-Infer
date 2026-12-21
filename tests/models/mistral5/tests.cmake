@@ -53,6 +53,11 @@ set_tests_properties(infernix_mistral5_cpu_expert_test PROPERTIES SKIP_RETURN_CO
 add_executable(infernix_mistral5_expert_check "${CMAKE_CURRENT_LIST_DIR}/expert_check.cpp")
 infernix_test_includes(infernix_mistral5_expert_check)
 target_link_libraries(infernix_mistral5_expert_check PRIVATE infernix_mistral5 infernix::json)
+infernix_add_test(infernix_mistral5_nano_nvfp4_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nano_nvfp4.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/mistral5/nano_storage.cpp"
+  LIBRARIES infernix_mistral5_kernels infernix_artifact infernix_core infernix_cuda_runtime)
+set_tests_properties(infernix_mistral5_nano_nvfp4_test PROPERTIES LABELS "gpu")
 infernix_add_test(infernix_mistral5_kernels_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kernels.cpp"
   LIBRARIES infernix_mistral5_kernels infernix_gguf_blocks_cpu infernix_core infernix_cuda_runtime)

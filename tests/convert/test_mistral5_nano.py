@@ -30,6 +30,36 @@ class NanoTest(unittest.TestCase):
         self.addCleanup(source.close)
         return source
 
+    def test_external_offsets(self):
+        from tools.convert.mistral5_nano_artifact import source_files
+        source = self.source()
+        files, bases = source_files(source, 4096)
+        self.assertEqual(len(files), 2)
+        self.assertEqual(bases[self.file], 4096)
+        self.assertEqual(files[1]["external"]["file_bytes"], self.file.stat().st_size)
+        self.assertEqual(source.bytes_read, 0)
+
+    def test_three_distinct_shards(self):
+        from tools.convert.mistral5_nano_artifact import source_files
+        index = {}
+        root = self.file.parent
+        for i, (name, spec) in enumerate(self.header.items()):
+            path = root / f"{i}.safetensors"
+            start, end = spec["data_offsets"]
+            header = json.dumps({name: dict(spec, data_offsets=[0, end - start])}).encode()
+            path.write_bytes(struct.pack("<Q", len(header)) + header + bytes([i + 1]) * (end - start))
+            index[name] = path.name
+        index_path = root / "consolidated.safetensors.index.json"
+        index_path.write_text(json.dumps({"weight_map": index}))
+        with SafetensorsSource(index_path) as source:
+            files, bases = source_files(source, 4096)
+            self.assertEqual(len(files), 4)
+            matrix = expert_matrix(source, "x", 1, 32)
+            stream = bytes(4096) + b"".join(Path(f["path"]).read_bytes() for f in files[1:])
+            for i, part in enumerate((matrix.packed, matrix.scales, matrix.multiplier)):
+                offset = bases[part.file] + part.offset
+                self.assertEqual(stream[offset:offset + part.bytes], bytes([i + 1]) * part.bytes)
+
     def test_exact_row(self):
         source = self.source()
         matrix = expert_matrix(source, "x", 1, 32)
@@ -120,6 +150,48 @@ class NanoRealTest(unittest.TestCase):
         self.assertEqual(report["expert_bytes"], 52546359296)
         self.assertEqual(report["dense_tensors"], 1081)
         self.assertEqual(report["scale_tensors"], 112)
+
+    def test_all_expert_offsets(self):
+        from tools.artifact.framing import HEADER, MAGIC, PAYLOAD_ALIGNMENT
+        from tools.convert.mistral5_nano_artifact import write
+        root = Path(os.environ["NANO_NVFP4_ROOT"])
+        index = root / "consolidated.safetensors.index.json"
+        with SafetensorsSource(index) as source, tempfile.TemporaryDirectory() as tmp:
+            if not all(path.is_file() for path in set(source.weight_map.values())):
+                self.skipTest("requires all four complete Nano shards")
+            output = Path(tmp) / "nano.infernix"
+            write(root, output)
+            with self.assertRaises(FileExistsError):
+                write(root, output)
+            with output.open("rb") as stream:
+                magic, length, _ = HEADER.unpack(stream.read(HEADER.size))
+                self.assertEqual(magic, MAGIC)
+                directory = json.loads(stream.read(length))
+                base = ((stream.tell() + PAYLOAD_ALIGNMENT - 1) // PAYLOAD_ALIGNMENT) * PAYLOAD_ALIGNMENT
+                logical = directory["files"][0]["payload_bytes"]
+                starts = {}
+                for shard in directory["files"][1:]:
+                    starts[Path(shard["path"])] = logical
+                    logical += shard["payload_bytes"]
+                objects = {o["id"]: o for o in directory["objects"]}
+                params = json.loads((root / "params.json").read_text())
+                pattern = params["hybrid_layer_pattern"]
+                layers = [(i - pattern[:i].count("E"), i) for i in range(len(pattern) - 1)
+                          if pattern[i + 1] == "E"]
+                tables = [(f"blocks/{block}", f"layers.{layer}") for block, layer in layers]
+                tables.append(("mtp", "mtp_layers.0"))
+                self.assertEqual(len(tables), 29)
+                for owner, layer in tables:
+                    table = objects[f"text/{owner}/moe/experts"]
+                    stream.seek(base + table["offset"])
+                    encoded = stream.read(table["bytes"])
+                    for i in range(512):
+                        expected = []
+                        for part in ("w1", "w2"):
+                            for suffix in ("weight", "weight_scale", "weight_scale_2"):
+                                info = source.describe(f"{layer}.experts.{i}.{part}.{suffix}")
+                                expected.append(starts[info.file] + info.offset)
+                        self.assertEqual(struct.unpack_from("<6Q", encoded, i * 48), tuple(expected))
 
     def test_layout_rejects_bad_headers(self):
         from unittest.mock import patch

@@ -15,6 +15,11 @@
 
 namespace infernix::models::mistral5::kernels {
 
+// Nano routed experts as stored in safetensors, without activation quantization.
+// Each matrix has row-major E2M1 pairs, E4M3 scales per 16 columns and one FP32 multiplier.
+void matvec_nano_nvfp4(const std::uint8_t* codes, const std::uint8_t* scales, float multiplier,
+                       int rows, int cols, const float* x, float* out, cudaStream_t stream);
+
 // One-token matrix-vector products over the weights as stored (decode path): one warp per row.
 // out[r] = sum_c W[r][c] x[c]. Q8_0: rows of cols / 32 blocks {fp16 scale, 32 x int8}.
 void matvec_q8_0(const void* weight, int rows, int cols, const float* x, float* out, cudaStream_t stream);

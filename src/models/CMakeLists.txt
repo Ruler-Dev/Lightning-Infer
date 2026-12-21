@@ -68,7 +68,7 @@ include(qwen3_5/program_sources.cmake)
 include(qwen4_exp/program_sources.cmake)
 
 # Mistral 5 (branch mistral5): model-owned kernels, loader and the one-token GPU program.
-add_library(infernix_mistral5_kernels STATIC mistral5/kernels.cu)
+add_library(infernix_mistral5_kernels STATIC mistral5/kernels.cu mistral5/nano_nvfp4.cu)
 set_source_files_properties(mistral5/kernels.cu PROPERTIES COMPILE_OPTIONS "--fmad=false;--ftz=false")
 infernix_internal_includes(infernix_mistral5_kernels)
 target_include_directories(infernix_mistral5_kernels PRIVATE "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")

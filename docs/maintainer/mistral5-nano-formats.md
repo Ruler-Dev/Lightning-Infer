@@ -173,3 +173,58 @@ The tiny FP32 predictor with separate shortcut norm matched routes and top-1
 through cache-only rows and rollback (worst relative L2 2.55e-7). The original
 logit-bias control also passed decode, prefill and MTP. These are policy tests
 on synthetic weights, not a Nano model benchmark.
+
+## Compact source artifact and CUDA projection
+
+Run the following from the repository root in the conversion environment.
+Keep generated files and transcripts outside the checkout. The GPU commands
+require an idle machine, resource checks and the workspace lock for each run.
+
+```text
+python -m tools.convert.mistral5_nano_artifact <root> <output.infernix>
+python tests/models/mistral5/nano_fixture.py <root> <trunk.bin> --prefix layers.66.experts.0
+python tests/models/mistral5/nano_fixture.py <root> <predictor.bin>
+infernix_mistral5_nano_nvfp4_test 0 <trunk.bin> <output.infernix> text/blocks/39/moe/experts/0
+infernix_mistral5_nano_nvfp4_test 1 <predictor.bin> <output.infernix> text/mtp/moe/experts/103
+```
+
+All four files matched the LFS digests for the pinned revision. The source
+artifact references their full file ranges. Each of 29 expert tables contains
+512 records, each with six little-endian uint64 logical offsets. W1 then W2
+each supply codes, block scales and a global multiplier. Offset zero refers to
+the beginning of the entry payload. Each shard contributes its entire header
+to the logical address space. The 16 conversion tests include checking all
+89,088 offsets against individual safetensors entries. The C++ reader also
+rejected a corrupted table with aliased W1 and W2 offsets.
+
+The initial per-plane JSON representation took tens of seconds per test
+process and 16,793,600 entry bytes. The compact version takes 5,603,328 bytes.
+Opening its directory took 34–47 ms across eight tests. Earlier process wall
+time and later directory timings have different boundaries. Neither includes
+materializing the full model.
+
+Both GPUs matched raw fixture bytes from original safetensors files. CUDA
+projection relative L2 against independent scalar FP64 was at most 1.64e-7
+on those fixtures and 1.71e-7 on synthetic inputs. Times below are medians
+of five CUDA event intervals, each containing 128 calls on resident data.
+The matrices can fit in L2. Inputs are FP32. Transfers, the activation,
+routing and the rest of the model are excluded.
+
+| GPU | Source | Up microseconds | Down microseconds |
+| --- | --- | ---: | ---: |
+| PRO 4000 | Layer 66, expert 0 | 11.83 | 12.89 |
+| RTX 5080 | Layer 66, expert 0 | 9.48 | 10.31 |
+| PRO 4000 | MTP, expert 103 | 13.89 | 13.55 |
+| RTX 5080 | MTP, expert 103 | 9.70 | 9.67 |
+
+The PRO 4000 also took 51.89 microseconds on the first synthetic up run.
+Clock state and cache effects remain unisolated. Do not extrapolate model
+throughput from these figures.
+
+### Next integration boundary
+
+This v3 artifact is for storage and projection tests only. The existing
+model program still expects GGUF storage. Add the native BF16 and scaled
+projection route, connect the offset tables to expert staging, CPU and GPU
+execution and MTP, then verify the full forward pass against a separate
+reference before measuring generation. Keep the Basalt fallback intact.
