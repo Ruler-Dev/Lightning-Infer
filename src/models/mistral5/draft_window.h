@@ -32,7 +32,8 @@ inline std::vector<int> read_draft_ids(const std::string& path) {
 template<class Trial>
 int verify_drafts(Program& program, MtpHead& head, Trial& result, std::size_t limit, int eos,
                    std::vector<float>& hidden, std::vector<float>& first_hidden,
-                   std::vector<float>& logits, DecodeOptions decode) {
+                   std::vector<float>& logits, DecodeOptions decode,
+                   std::span<const int> continuation = {}) {
     using Clock = std::chrono::steady_clock;
     const auto ms_since = [](Clock::time_point t) {
         return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
@@ -40,7 +41,15 @@ int verify_drafts(Program& program, MtpHead& head, Trial& result, std::size_t li
     const int known = result.ids.back();
     const auto draft_start = Clock::now();
     const auto count = std::min<std::size_t>(program.window_limit() - 1, limit - result.ids.size() - 1);
-    auto proposals = head.predict_chain(hidden, known, count);
+    std::vector<int> proposals;
+    if (continuation.size() >= count) {
+        // Preserve the draft KV for the anchor. Only the target may commit
+        // a retrieved token, using exactly the same rollback as MTP.
+        head.advance(hidden, known);
+        proposals.assign(continuation.begin(), continuation.begin() + count);
+    } else {
+        proposals = head.predict_chain(hidden, known, count);
+    }
     const auto stop = std::find(proposals.begin(), proposals.end(), eos);
     if (stop != proposals.end()) { proposals.erase(stop + 1, proposals.end()); }
     result.offered += static_cast<int>(proposals.size());

@@ -294,3 +294,38 @@ one. All 42 generations matched the first generation for their prompt.
 Medians in tok/s. The first baseline trial includes graph setup. Nonblocking
 variants were close, and blocking did not help consistently. These short
 diagnostics do not justify changing defaults or claiming a Windows penalty.
+
+## Dedicated expert GPU (experimental Nano runner)
+
+Replace --split 26 with --nano-offload in the adaptive-cache MXFP8 run.
+PCI_BUS_ID device 1 (5080) now owns the full target, recurrent state,
+KV and predictor. Device 0 (PRO 4000) holds 21.44 GiB of resident NVFP4
+experts. The CPU handles the remaining routes during decode. In prefill
+the 5080 still processes transient experts. This is fixed placement,
+with 24,576 context and no expert promotions. It is not a server preset.
+
+The PRO reuses the latent vectors already read back for routing and sends
+one weighted sum per row through portable pinned memory. It runs while
+the CPU lane and the 5080 process independent work. The next router
+readback fences the pinned buffer reuse. A cross-device CUDA event
+variant reached only 65.16 tok/s versus 67.45 for an explicit join on
+three 512-token turns. Both passed serial comparison. Keep the explicit
+join. The first prefill fell to 819 tok/s on this short trial.
+
+Add --lookup-min 6 to try committed prompt or generated continuations
+when six or more tokens match. The MTP cache advances on the anchor,
+and target verification and rejection handling are unchanged. Only 67
+of 2866 windows used history, accepting 127 tokens in total. The
+following result measures the combined configuration, not an isolated
+effect of retrieval.
+
+| Turn | Serial tok/s | MTP tok/s | Windows | Accepted / offered | Matched |
+|---|---:|---:|---:|---:|---:|
+| Ledger | 40.20 | 70.35 | 927 | 1119 / 2778 | 2048 |
+| Rollback | 40.24 | 69.81 | 971 | 1076 / 2911 | 2048 |
+| Snapshots | 40.44 | 71.06 | 968 | 1078 / 2903 | 2048 |
+
+Total 6144 tokens in 87.2713 seconds, 70.40 tok/s. Cold prefill 815.53
+tok/s. Mean CPU experts per window by turn were 144, 144 and 142.
+Serial equality checks only validate speculation relative to this target
+and placement. They do not prove BF16 parity or equivalent task quality.

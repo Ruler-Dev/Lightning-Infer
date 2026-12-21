@@ -6,6 +6,8 @@
 // --chat-jsonl PATH: replay each messages array independently, preserving expert residency.
 // --reuse-prefix: checkpoint every replay prompt except its last token, reuse only on exact prefix match.
 // --mtp-window 2|4: Nano greedy speculation with fixed placement. --draft-vocab PATH limits proposals.
+// --lookup-min N: use a verified history continuation after an exact N-token suffix match.
+// --nano-offload: dense on PCI device 1, resident experts on device 0, fixed placement.
 // --nano-mx8: experimental lossy MXFP8 for large Nano block projections and decode head.
 // --mtp-check runs a separate serial comparison after every trial. --overlap-nano uses the transfer stream.
 // --bench-span N (repeatable): interleave --repeat trials per span before the ordinary run.
@@ -31,6 +33,7 @@
 // (same prompt): final hidden state, logits of generated positions, and follows the dump's tokens.
 #include "artifact/schema.h"
 #include "models/mistral5/draft_window.h"
+#include "models/mistral5/prompt_lookup.h"
 #include "core/device.h"
 #include "core/device_guard.h"
 #include "models/mistral5/frontend/chat.h"
@@ -74,8 +77,9 @@ int main(int argc, char** argv) try {
     ReasoningEffort effort = ReasoningEffort::None;
     int max_tokens = 32;
     bool half_caches = false;
-    bool mx8 = false;
+    bool mx8 = false, offload = false;
     int fp4_terms = 0;
+    int lookup_min = 0;
     int mtp_window = 0;
     bool check_mtp = false;
     bool overlap_nano = false;
@@ -100,8 +104,10 @@ int main(int argc, char** argv) try {
             return std::string(argv[++index]);
         };
         if (flag == "--user") { users.push_back(value()); }
+        else if (flag == "--nano-offload") { offload = true; }
         else if (flag == "--nano-mx8") { mx8 = true; }
         else if (flag == "--nano-fp4") { fp4_terms = std::stoi(value()); }
+        else if (flag == "--lookup-min") { lookup_min = std::stoi(value()); }
         else if (flag == "--mtp-window") { mtp_window = std::stoi(value()); }
         else if (flag == "--mtp-check") { check_mtp = true; }
         else if (flag == "--overlap-nano") { overlap_nano = true; }
@@ -205,7 +211,12 @@ int main(int argc, char** argv) try {
                                     "and no --repeat, dumps or route export");
     }
     std::vector<std::unique_ptr<DeviceContext>> contexts;
-    contexts.push_back(std::make_unique<DeviceContext>(0));
+    if (lookup_min && (lookup_min < 2 || lookup_min > 64 || !mtp_window))
+        throw std::invalid_argument("--lookup-min requires MTP and 2..64 matching tokens");
+    if (offload && (split || !host || warm || !overlap_nano || mtp_window != 4 || !mx8 || fp4_terms)) {
+        throw std::invalid_argument("--nano-offload needs --host-experts --nano-mx8 --overlap-nano --mtp-window 4, no split, warm or FP4");
+    }
+    contexts.push_back(std::make_unique<DeviceContext>(offload ? 1 : 0));
     if (split > 0) { contexts.push_back(std::make_unique<DeviceContext>(1)); }
     std::vector<DeviceContext*> devices;
     for (auto& item : contexts) { devices.push_back(item.get()); }
@@ -232,6 +243,7 @@ int main(int argc, char** argv) try {
     }
     ProgramOptions options;
     options.paired_verification = mtp_window != 0;
+    if (offload) options.nano_expert_device = 0;
     options.nano_fp4_terms = fp4_terms;
     options.overlap_nano_experts = overlap_nano;
     options.four_row_verification = mtp_window == 4;
@@ -447,9 +459,25 @@ int main(int argc, char** argv) try {
             std::vector<float> rows;
             if (predictor) { predictor->reset(); }
             const auto eos = model.config().eos_token_id;
+            PromptLookup lookup;
+            size_t indexed = 0, retrieved = 0, retrieved_hits = 0;
+            if (lookup_min) for (const int id : prompt) lookup.append(id);
             while (static_cast<int>(generated.size()) < max_tokens) {
                 if (predictor && !generated.empty() && generated.size() + 1 < max_tokens) {
-                    token = verify_drafts(program, *predictor, stats, max_tokens, eos, hidden, rows, logits, decode_options);
+                    std::span<const int> continuation;
+                    if (lookup_min) {
+                        while (indexed < generated.size()) lookup.append(generated[indexed++]);
+                        const auto match = lookup.lookup();
+                        if (match.length >= size_t(lookup_min) && match.continuation.size() >= program.window_limit()-1)
+                            continuation = match.continuation;
+                    }
+                    const int prior_hits = stats.accepted;
+                    token = verify_drafts(program, *predictor, stats, max_tokens, eos, hidden, rows, logits,
+                                          decode_options, continuation);
+                    if (!continuation.empty()) {
+                        ++retrieved;
+                        retrieved_hits += stats.accepted - prior_hits;
+                    }
                     if (generated.back() == eos) { generated.pop_back(); break; }
                 } else {
                     program.step(token, (predictor || dump.is_open()) ? &hidden : nullptr, &logits, decode_options);
@@ -460,6 +488,7 @@ int main(int argc, char** argv) try {
                 generated.push_back(token);
             }
             const double decode = seconds(start);
+            if (lookup_min) std::cerr << "History windows " << retrieved << " accepted " << retrieved_hits << '\n';
             if (predictor) {
                 std::cerr << "MTP windows " << stats.pairs << " accepted " << stats.accepted << "/" << stats.offered
                           << " draft ms " << stats.predict_ms << " verify ms " << stats.verify_ms

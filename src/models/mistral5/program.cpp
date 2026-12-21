@@ -255,6 +255,8 @@ struct Program::Impl {
     const TextConfig& c;
     ProgramOptions options;
     std::uint32_t capacity = 1; // tokens one forward can take
+    std::unique_ptr<DeviceContext> expert_context;
+    std::unique_ptr<Segment> remote_experts;
     std::vector<Segment> segments;
     std::vector<BlockState> blocks;
     std::vector<std::size_t> block_segment;
@@ -277,6 +279,10 @@ struct Program::Impl {
     std::vector<float> heat;
 
     ~Impl() {
+        if (remote_experts) {
+            const DeviceGuard guard(remote_experts->device);
+            (void)cudaStreamSynchronize(remote_experts->stream);
+        }
         for (std::vector<Segment>* list : {&segments, &helpers}) {
             for (Segment& s : *list) {
                 const DeviceGuard guard(s.device);
@@ -390,7 +396,7 @@ struct Program::Impl {
                 if (c.blocks[b].ffn != Ffn::Moe) { continue; }
                 NanoExpertTable table(model.reader(), "text/blocks/" + std::to_string(b) + "/moe/experts");
                 Segment& s = segments[block_segment[b]];
-                const DeviceGuard guard(s.device);
+                const DeviceGuard guard(remote_experts ? remote_experts->device : s.device);
                 for (std::uint32_t id = 0; id < experts; ++id) {
                     const auto at = place[b][id];
                     for (int down = 0; down < 2; ++down) {
@@ -627,6 +633,29 @@ struct Program::Impl {
             capacity = std::max<std::size_t>(capacity, c.moe.used);
         }
         span_cap = std::max<std::size_t>(capacity, options.span_tokens);
+        if (options.nano_expert_device >= 0) {
+            if (!model.nano() || devices.size() != 1 || devices.front()->device == options.nano_expert_device ||
+                !options.overlap_nano_experts || !options.paired_verification || !options.four_row_verification ||
+                options.expert_swaps_per_token || options.nano_fp4_terms || c.moe.latent != 768 || c.moe.width != 4096) {
+                throw std::invalid_argument("Nano offload requires one distinct dense device and fixed four-row verification");
+            }
+            const DeviceGuard guard(options.nano_expert_device);
+            expert_context = std::make_unique<DeviceContext>(options.nano_expert_device);
+            remote_experts = std::make_unique<Segment>();
+            auto& r = *remote_experts;
+            r.device = expert_context->device;
+            r.stream = expert_context->stream;
+            r.latent = zeroed(span_cap * c.moe.latent);
+            r.accumulated = zeroed(span_cap * c.moe.latent);
+            r.hidden_pairs = zeroed(capacity * c.moe.width);
+            r.out_pairs = zeroed(capacity * c.moe.latent);
+            r.pair_rows = zeroed(span_cap * c.moe.used);
+            r.pair_weights = zeroed(span_cap * c.moe.used);
+            r.slices = DeviceBuffer(2 * capacity * c.moe.used * sizeof(kernels::MatmatSlice));
+            r.gather = DeviceBuffer((span_cap + capacity + 1) * sizeof(std::int32_t));
+            r.tables.allocate(std::size_t{8} << 20);
+            r.host_result.allocate(span_cap * c.moe.latent * sizeof(float));
+        }
         if (devices.size() != model.segments().size()) {
             throw std::invalid_argument("Mistral 5 Program: one device context per model segment");
         }
@@ -757,6 +786,7 @@ struct Program::Impl {
                         CUDA_CHECK(cudaEventCreateWithFlags(event, cudaEventDisableTiming));
                     }
                 }
+                const DeviceGuard cache_guard(remote_experts ? remote_experts->device : s.device);
                 if (s.cache_budget == ProgramOptions::kAllFree) {
                     std::size_t free_bytes = 0, total_bytes = 0;
                     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
@@ -1214,11 +1244,38 @@ struct Program::Impl {
         route_row(s, b, p, P().host.data(), floats(s.latent), floats(s.accumulated));
     }
 
+    // The pinned router input is ready when CPU selection completes. The next
+    // router readback is ordered after consumption of the previous result.
+    void send_experts(const kernels::DecodeExperts* jobs, int n, const void* input) {
+        auto& r = *remote_experts;
+        const DeviceGuard guard(r.device);
+        const auto& m = c.moe;
+        const size_t bytes = size_t(n) * m.latent * sizeof(float);
+        CUDA_CHECK(cudaMemcpyAsync(r.latent.p, input, bytes, cudaMemcpyHostToDevice, r.stream));
+        kernels::decode_nano_window(jobs, n, m.latent, m.width, m.clamp_scale, floats(r.latent),
+                                    floats(r.hidden_pairs), floats(r.out_pairs), floats(r.accumulated), r.stream, nullptr, 0);
+        CUDA_CHECK(cudaMemcpyAsync(r.host_result.p, r.accumulated.p, bytes, cudaMemcpyDeviceToHost, r.stream));
+    }
+
+    void receive_experts(Segment& s, float* dst, size_t bytes) {
+        auto& r = *remote_experts;
+        {
+            const DeviceGuard guard(r.device);
+            CUDA_CHECK(cudaStreamSynchronize(r.stream));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(dst, r.host_result.p, bytes, cudaMemcpyHostToDevice, s.stream));
+    }
+
     void launch_resident(Segment& s, const kernels::DecodeExperts& jobs, float* latent, float* accumulated) {
         const auto& m = c.moe;
         if (jobs.count) {
             ++P().counters.expert_groups;
             P().counters.grouped_experts += jobs.count;
+            if (remote_experts) {
+                send_experts(&jobs, 1, decode.fast_router ? static_cast<const void*>(router_readback.p) : P().host_latent.data());
+                receive_experts(s, accumulated, m.latent * sizeof(float));
+                return;
+            }
             if (s.mma_scratch.p) {
                 kernels::decode_nano_window(&jobs, 1, m.latent, m.width, m.clamp_scale, latent, floats(s.hidden_pairs),
                                             floats(s.out_pairs), accumulated, s.stream, s.mma_scratch.p, options.nano_fp4_terms);
@@ -1366,10 +1423,14 @@ struct Program::Impl {
         if (model.nano() && options.overlap_nano_experts) {
             // The router event above has already synchronized the input.
             // Reuse the prefill transfer stream and its idle event until the join.
-            kernels::decode_nano_window(pending, n, m.latent, m.width, m.clamp_scale, floats(s.latent),
-                                        floats(s.hidden_pairs), floats(s.out_pairs), floats(s.accumulated), s.copy_stream,
-                                        s.mma_scratch.p, options.nano_fp4_terms);
-            CUDA_CHECK(cudaEventRecord(s.copy_done[0], s.copy_stream));
+            if (remote_experts) {
+                send_experts(pending, n, pair_inputs.p);
+            } else {
+                kernels::decode_nano_window(pending, n, m.latent, m.width, m.clamp_scale, floats(s.latent),
+                                            floats(s.hidden_pairs), floats(s.out_pairs), floats(s.accumulated), s.copy_stream,
+                                            s.mma_scratch.p, options.nano_fp4_terms);
+                CUDA_CHECK(cudaEventRecord(s.copy_done[0], s.copy_stream));
+            }
             for (int i = 0; i < n; ++i) {
                 if (pending[i].count) { ++P().counters.expert_groups; }
                 P().counters.grouped_experts += pending[i].count;
@@ -1690,6 +1751,23 @@ struct Program::Impl {
                 P().uploads.push_back(job);
             }
         }
+        if (remote_experts) {
+            auto& r = *remote_experts;
+            const size_t bytes = size_t(P().S) * m.latent * sizeof(float);
+            if (resident.empty()) return;
+            {
+                const DeviceGuard guard(r.device);
+                CUDA_CHECK(cudaMemcpyAsync(r.latent.p, P().host_latents.data(), bytes, cudaMemcpyHostToDevice, r.stream));
+                CUDA_CHECK(cudaMemcpyAsync(r.pair_rows.p, P().pair_rows.data(), P().pair_rows.size()*4, cudaMemcpyHostToDevice, r.stream));
+                CUDA_CHECK(cudaMemcpyAsync(r.pair_weights.p, P().pair_weights.data(), P().pair_weights.size()*4, cudaMemcpyHostToDevice, r.stream));
+                CUDA_CHECK(cudaMemsetAsync(r.accumulated.p, 0, bytes, r.stream));
+                run_jobs(r, resident);
+                CUDA_CHECK(cudaMemcpyAsync(r.host_result.p, r.accumulated.p, bytes, cudaMemcpyDeviceToHost, r.stream));
+            }
+            receive_experts(s, floats(s.accumulated), bytes);
+            r.tables_used = 0;
+            return;
+        }
         if (!P().pair_rows.empty()) {
             CUDA_CHECK(cudaMemcpyAsync(s.pair_rows.p, P().pair_rows.data(), P().pair_rows.size() * 4, cudaMemcpyHostToDevice, s.stream));
             CUDA_CHECK(cudaMemcpyAsync(s.pair_weights.p, P().pair_weights.data(), P().pair_weights.size() * 4,
@@ -1827,7 +1905,7 @@ struct Program::Impl {
         const auto& m       = c.moe;
         const std::string p = base + "moe/";
         if (verifying && model.nano() && options.overlap_nano_experts) {
-            CUDA_CHECK(cudaStreamWaitEvent(s.stream, s.copy_done[0], 0));
+            if (!remote_experts) CUDA_CHECK(cudaStreamWaitEvent(s.stream, s.copy_done[0], 0));
         } else {
             shared_expert(s, base);
         }
@@ -1838,6 +1916,9 @@ struct Program::Impl {
             P().counters.cpu_seconds += lane_job.result.get();
             P().counters.cpu_join_seconds +=
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - before_join).count();
+        }
+        if (remote_experts && verifying) {
+            receive_experts(s, floats(s.accumulated), size_t(P().S)*m.latent*sizeof(float));
         }
         const auto tail = [&] {
             if (host) {
@@ -2402,6 +2483,7 @@ void Program::restore_prefix() { impl_->transfer_prefix(true); }
 std::uint64_t Program::warm_turn(std::uint32_t budget) {
     auto& p = *impl_;
     if (!budget || p.place.empty()) { return 0; }
+    if (p.remote_experts) throw std::logic_error("Nano offload requires fixed placement");
     p.prefix_valid = false;
     if (std::getenv("INFERNIX_M5_BATCH_WARM")) {
         std::uint64_t swaps = 0;
