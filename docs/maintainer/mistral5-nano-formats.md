@@ -128,3 +128,13 @@ directory to include the optional real-data test in test_mistral5_nano.py.
 On shard four, six rows from both projections of predictor expert 103 matched
 the independent scalar FP64 decoder exactly (14,592 values). This checks
 storage interpretation only, not the quality of the repack or GPU arithmetic.
+
+## Native Tekken input
+
+Run `tests/models/mistral5/tekken_reference.py --tekken <tekken.json> --out-dir <dir>`
+with the conversion interpreter. Pass the resulting vocabulary and vector
+files to `infernix_mistral5_tekken_test`. The reference reads the native
+pattern and token bytes directly, independently of the runtime byte map.
+On Nano v15 and the Flash GGUF control, both vocabularies were byte-identical.
+The C++ scanner, token IDs and round trips agreed on 4,587 strings and 92,920
+tokens for each input route. This does not cover chat template equivalence.

@@ -1,17 +1,21 @@
 """Independent Tekken reference: writes the vocabulary resource and encode vectors.
 
 The pre-tokenizer here is one `regex` pattern and the BPE is the tiktoken algorithm over a
-bytes->rank dict; the C++ tokenizer is a hand-written scanner. The pattern is this project's
+bytes->rank dict; the C++ tokenizer is a hand-written scanner. For GGUF input the pattern is this project's
 reading of DwarfStar's Tekken scanner (ds4.c, bpe_tokenize_tiktoken with tekken=true), not a
 copy of mistral-common's tekken.json: agreement shows the two implementations of that reading
 agree, not that either equals Mistral's tokenizer.
 
+For native input use the tokenizer file directly for the pattern and BPE ranks.
+
+  python tests/models/mistral5/tekken_reference.py --tekken tekken.json --out-dir DIR
   python tests/models/mistral5/tekken_reference.py --gguf model.gguf --out-dir DIR [--text FILE ...]
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import random
 import struct
@@ -100,25 +104,40 @@ def cases(rng: random.Random, extra: list[str]) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--gguf", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--gguf", type=Path)
+    source.add_argument("--tekken", type=Path, help="Native tekken.json, using its own regex and byte ranks")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--text", type=Path, action="append", default=[])
     arguments = parser.parse_args()
-    kv = GGUFFile(arguments.gguf).kv
-    tokens, special = kv["tokenizer.ggml.tokens"], kv["tokenizer.ggml.tekken_special_count"]
-    decoder = byte_decoder()
-    ranks, duplicates = {}, 0
-    for index in range(special, len(tokens)):
-        raw = bytes(decoder[char] for char in tokens[index])
-        if raw in ranks:
-            duplicates += 1
-        else:
-            ranks[raw] = index
+    pattern = PATTERN
+    if arguments.tekken:
+        from tools.convert.mistral5_nano import tekken_vocabulary
+        data = json.loads(arguments.tekken.read_text(encoding="utf-8"))
+        pattern = regex.compile(data["config"]["pattern"])
+        special = data["config"]["default_num_special_tokens"]
+        tokens = [t["token_str"] for t in data["special_tokens"]]
+        ranks = {base64.b64decode(t["token_bytes"]): special + t["rank"] for t in data["vocab"]}
+        duplicates = len(data["vocab"]) - len(ranks)
+        vocabulary = tekken_vocabulary(data)
+        vocab_size = data["config"]["default_vocab_size"]
+    else:
+        kv = GGUFFile(arguments.gguf).kv
+        tokens, special = kv["tokenizer.ggml.tokens"], kv["tokenizer.ggml.tekken_special_count"]
+        decoder = byte_decoder()
+        ranks, duplicates = {}, 0
+        for index in range(special, len(tokens)):
+            raw = bytes(decoder[char] for char in tokens[index])
+            if raw in ranks:
+                duplicates += 1
+            else:
+                ranks[raw] = index
+        encoded = [token.encode("utf-8") for token in tokens]
+        vocabulary = struct.pack("<I", len(encoded)) + b"".join(struct.pack("<I", len(t)) + t for t in encoded)
+        vocab_size = len(tokens)
     missing_bytes = [b for b in range(256) if bytes([b]) not in ranks]
-    encoded = [token.encode("utf-8") for token in tokens]
     arguments.out_dir.mkdir(parents=True, exist_ok=True)
-    (arguments.out_dir / "tekken_vocabulary.bin").write_bytes(
-        struct.pack("<I", len(encoded)) + b"".join(struct.pack("<I", len(t)) + t for t in encoded))
+    (arguments.out_dir / "tekken_vocabulary.bin").write_bytes(vocabulary)
     extra = []
     for path in arguments.text:
         text = path.read_text(encoding="utf-8")
@@ -127,7 +146,7 @@ def main() -> int:
     for text in cases(random.Random(5), extra):
         raw = text.encode("utf-8")
         cuts, ids = [], []
-        for match in PATTERN.finditer(text):
+        for match in pattern.finditer(text):
             piece = match.group().encode("utf-8")
             cuts.append((cuts[-1] if cuts else 0) + len(piece))
             ids += bpe(piece, ranks)
@@ -135,9 +154,9 @@ def main() -> int:
             raise SystemExit(f"the pattern does not cover {text!r}")
         vectors.append({"text": raw.hex(), "cuts": cuts, "ids": ids})
     (arguments.out_dir / "tekken_vectors.json").write_text(
-        json.dumps({"special_count": special, "vocab_size": len(tokens), "vectors": vectors}),
+        json.dumps({"special_count": special, "vocab_size": vocab_size, "vectors": vectors}),
         encoding="utf-8")
-    print(json.dumps({"vocab": len(tokens), "special": special, "duplicate_byte_strings": duplicates,
+    print(json.dumps({"vocab": vocab_size, "special": special, "duplicate_byte_strings": duplicates,
                       "missing_single_bytes": missing_bytes, "vectors": len(vectors),
                       "tokens": sum(len(v["ids"]) for v in vectors),
                       "specials": {tokens[i]: i for i in range(40) if not tokens[i].startswith("<SPECIAL_")}}))

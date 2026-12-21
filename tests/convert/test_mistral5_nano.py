@@ -68,6 +68,17 @@ class NanoTest(unittest.TestCase):
             expert_matrix(self.source(), "x", 1, 32)
 
 
+class NanoTokenizerTest(unittest.TestCase):
+    def test_duplicate_special(self):
+        from tools.convert.mistral5_nano import tekken_vocabulary
+        data = {"config": {"version": "v15", "default_num_special_tokens": 3, "default_vocab_size": 3},
+                "special_tokens": [{"rank": i, "token_str": text}
+                                   for i, text in enumerate(("<s>", "<s>", "</s>"))],
+                "vocab": []}
+        with self.assertRaisesRegex(ValueError, "duplicate Tekken special"):
+            tekken_vocabulary(data)
+
+
 class NanoIndexTest(unittest.TestCase):
     def test_sublayer_numbers_and_mtp(self):
         from tools.convert.mistral5_nano import expert_prefixes

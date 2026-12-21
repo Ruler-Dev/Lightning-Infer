@@ -139,6 +139,51 @@ def inspect_checkpoint(root, *, index_only=False):
                     expert_bytes=None if index_only else size, headers_checked=not index_only)
 
 
+def tekken_vocabulary(data):
+    """Encode the native byte ranks in the existing Mistral5 vocabulary resource."""
+    import base64
+    import struct
+
+    config = data["config"]
+    special = data["special_tokens"]
+    vocab = data["vocab"]
+    size = config["default_vocab_size"]
+    if (len(special) != config["default_num_special_tokens"] or size != len(special) + len(vocab)
+            or config["version"] != "v15"):
+        raise ValueError("unexpected Tekken version or token counts")
+    for group in (special, vocab):
+        if any(token["rank"] != rank for rank, token in enumerate(group)):
+            raise ValueError("non-contiguous Tekken token ranks")
+    if len({t["token_str"] for t in special}) != len(special):
+        raise ValueError("duplicate Tekken special token")
+    if [t["token_str"] for t in special[1:3]] != ["<s>", "</s>"]:
+        raise ValueError("unexpected Tekken BOS/EOS ids")
+
+    # The runtime reverses GPT-2 byte-to-Unicode, including bytes outside UTF-8.
+    extra = iter(range(256, 512))
+    chars = [chr(i if 33 <= i <= 126 or 161 <= i <= 172 or i >= 174 else next(extra))
+             for i in range(256)]
+    output = bytearray(struct.pack("<I", size))
+
+    def append(text):
+        encoded = text.encode("utf-8")
+        output.extend(struct.pack("<I", len(encoded)))
+        output.extend(encoded)
+
+    for token in special:
+        append(token["token_str"])
+    seen = set()
+    for token in vocab:
+        raw = base64.b64decode(token["token_bytes"], validate=True)
+        if not raw or raw in seen:
+            raise ValueError("empty or duplicate Tekken token")
+        seen.add(raw)
+        append("".join(chars[b] for b in raw))
+    if any(bytes([i]) not in seen for i in range(256)):
+        raise ValueError("incomplete Tekken byte alphabet")
+    return bytes(output)
+
+
 if __name__ == "__main__":
     import argparse
     import json
