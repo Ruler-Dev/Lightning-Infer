@@ -1,5 +1,5 @@
 // Mistral 5 weights on their devices: dense parameters materialised per block segment, routed
-// experts left in the GGUF (GgufStorage), the token embedding read row by row from the file.
+// experts left in GGUF or Nano shards, the token embedding read row by row from the file.
 #pragma once
 
 #include "artifact/binder.h"
@@ -30,7 +30,9 @@ public:
     Model& operator=(const Model&) = delete;
 
     const TextConfig& config() const noexcept { return config_; }
-    const GgufStorage& storage() const noexcept { return *storage_; }
+    bool nano() const noexcept { return nano_; }
+    const artifact::Reader& reader() const noexcept { return *reader_; }
+    const GgufStorage& storage() const;
     std::span<const DeviceSegment> segments() const noexcept { return segments_; }
     const Weight& weight(const std::string& name) const { return weights_.at(name); }
     const float* values(const std::string& name) const {
@@ -44,6 +46,8 @@ public:
 
 private:
     TextConfig config_;
+    bool nano_ = false;
+    std::vector<DeviceBuffer> nano_vectors_;
     std::unique_ptr<artifact::Reader> reader_;
     std::vector<DeviceSegment> segments_;
     artifact::MaterializedArtifact backing_;

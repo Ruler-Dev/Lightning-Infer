@@ -6,16 +6,41 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
+#include <iostream>
 #include <stdexcept>
 
 namespace infernix::models::mistral5 {
+namespace {
+
+void expand_bf16(std::span<const std::byte> bytes, std::span<float> out) {
+    if (bytes.size() != 2 * out.size()) { throw artifact::ArtifactError("invalid Nano BF16 length"); }
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        std::uint16_t bits;
+        std::memcpy(&bits, bytes.data() + 2 * i, sizeof(bits));
+        out[i] = std::bit_cast<float>(std::uint32_t{bits} << 16);
+    }
+}
+
+} // namespace
+
+const GgufStorage& Model::storage() const {
+    if (!storage_) { throw std::logic_error("Nano has no GGUF storage"); }
+    return *storage_;
+}
 
 Model::Model(const std::filesystem::path& path, std::span<DeviceContext* const> devices,
              std::span<const std::uint32_t> segment_ends, bool load_mtp)
     : reader_(std::make_unique<artifact::Reader>(path)) {
     const artifact::Reader& reader = *reader_;
-    config_ = parse_text_config(reader.directory().component("text").config);
+    const auto& text = reader.directory().component("text").config;
+    config_ = parse_text_config(text);
+    nano_ = text.value("expert_storage", "") == "nano_nvfp4_v1";
+    if (nano_ && (config_.moe.experts != 512 || config_.moe.used != 10 ||
+                  config_.moe.width != 4096 || config_.moe.latent != 768)) {
+        throw artifact::ArtifactError("unexpected Nano NVFP4 expert dimensions");
+    }
     const auto block_count = static_cast<std::uint32_t>(config_.blocks.size());
     if (devices.empty() || devices.size() != segment_ends.size() || devices.size() >= 255) {
         throw std::invalid_argument("Mistral 5 Model: one device per nonempty block segment required");
@@ -44,15 +69,27 @@ Model::Model(const std::filesystem::path& path, std::span<DeviceContext* const> 
     artifact::Binder binder(reader);
     binder.set_segment_count(static_cast<std::uint8_t>(devices.size()));
     std::vector<artifact::ParameterReference> parameters;
+    std::vector<std::vector<artifact::ParameterReference>> vectors(devices.size());
+    std::size_t qscales = 0;
     for (const auto& [name, binding] : reader.directory().bindings) {
+        if (nano_ && !name.starts_with("text/")) { continue; }
+        if (!load_mtp && name.starts_with("text/mtp/")) { continue; }
+        if (nano_ && name.ends_with("/qscale")) {
+            ++qscales;
+            continue;
+        }
         if (binding.parts.empty()) { throw artifact::ArtifactError(name + ": empty binding"); }
         const auto& geometry = reader.geometry(binding.parts.front().object);
+        if (nano_ && (!binding.whole_object || geometry.layout != QuantLayout::Contiguous ||
+                      geometry.format != (name.ends_with("/router_bias") ? QType::FP32 : QType::BF16))) {
+            throw artifact::ArtifactError(name + ": unexpected Nano storage");
+        }
         if (name == "text/token_embedding") {
             // Read from the file one row per token; it never occupies VRAM.
             const auto& object = reader.directory().tensor(binding.parts.front().object);
             const bool blocks  = geometry.layout == QuantLayout::GgufBlocks;
             if (geometry.shape.size() != 2 || geometry.shape[0] != config_.vocab_size ||
-                geometry.shape[1] != config_.hidden_size || (!blocks && geometry.format != QType::FP32)) {
+                geometry.shape[1] != config_.hidden_size || (!nano_ && !blocks && geometry.format != QType::FP32)) {
                 throw artifact::ArtifactError("Mistral 5 Model: unexpected token embedding storage");
             }
             embedding_format_    = geometry.format;
@@ -65,7 +102,18 @@ Model::Model(const std::filesystem::path& path, std::span<DeviceContext* const> 
             }
             continue;
         }
-        if (!load_mtp && name.starts_with("text/mtp/")) { continue; }
+        if (nano_) {
+            const auto segment = segment_of(name);
+            // Convolution taps and router gates also have two axes, but their consumers use FP32.
+            if (geometry.shape.size() == 1 || name.ends_with("_conv") || name.ends_with("/moe/router")) {
+                vectors[segment].push_back(binder.parameter(name, geometry.shape, artifact::Residency::Values));
+            } else {
+                if (geometry.shape.size() != 2) { throw artifact::ArtifactError(name + ": expected Nano matrix"); }
+                parameters.push_back(binder.parameter(name, geometry.shape, artifact::Residency::Device,
+                                                      QType::BF16, segment));
+            }
+            continue;
+        }
         const bool floating = geometry.format == QType::FP32;
         if (!floating && geometry.layout != QuantLayout::GgufBlocks) {
             throw artifact::ArtifactError(name + ": unsupported Mistral 5 parameter storage");
@@ -78,8 +126,47 @@ Model::Model(const std::filesystem::path& path, std::span<DeviceContext* const> 
         const auto bytes = binder.host_object(binder.resource("text", name));
         return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     };
-    storage_ = std::make_unique<GgufStorage>(artifact::Json::parse(resource("gguf_storage.json")), config_);
-    storage_->validate_files();
+    if (nano_) {
+        std::clog << "Mistral 5 Nano baseline uses stored BF16 directly, ignoring " << qscales
+                  << " companion qscale tensors (assumed quantization metadata)\n";
+        for (std::size_t i = 0; i < vectors.size(); ++i) {
+            // Upload one aligned buffer per device. No second device copy of the source BF16.
+            std::vector<float> staging;
+            std::vector<std::size_t> offsets;
+            for (const auto& p : vectors[i]) {
+                const auto source = binder.values(p.binding);
+                const auto offset = (staging.size() + 63) / 64 * 64;
+                offsets.push_back(offset);
+                staging.resize(offset + source.elements);
+                auto values = std::span(staging).subspan(offset);
+                if (source.format == QType::BF16) {
+                    expand_bf16(source.data, values);
+                } else {
+                    std::memcpy(values.data(), source.data.data(), values.size_bytes());
+                }
+                if (values.size() <= 4096) {
+                    host_.try_emplace(p.name, values.begin(), values.end());
+                }
+            }
+            if (staging.empty()) { continue; }
+            const DeviceGuard guard(segments_[i].device);
+            auto& buffer = nano_vectors_.emplace_back(staging.size() * sizeof(float));
+            buffer.copy_from_host(staging.data(), buffer.bytes);
+            for (std::size_t j = 0; j < vectors[i].size(); ++j) {
+                const auto& p = vectors[i][j];
+                auto* data = static_cast<float*>(buffer.p) + offsets[j];
+                tensors_.emplace(p.name, Tensor(data, DType::FP32, {static_cast<std::int32_t>(p.binding.elements)}));
+                if (p.shape.size() == 2) {
+                    const WeightParent parent{weight_geometry(QType::FP32, QuantLayout::Contiguous, p.shape),
+                                              reinterpret_cast<const std::byte*>(data)};
+                    weights_.emplace(p.name, native_weight({p.shape, {{&parent, 0, p.binding.elements}}}));
+                }
+            }
+        }
+    } else {
+        storage_ = std::make_unique<GgufStorage>(artifact::Json::parse(resource("gguf_storage.json")), config_);
+        storage_->validate_files();
+    }
     vocabulary_ = resource("tekken_vocabulary");
 
     backing_ = artifact::materialize(reader, std::move(binder).finish(), devices);
@@ -122,7 +209,9 @@ void Model::embedding(std::int32_t token, std::span<float> out) const {
         read  = reader_->read_range(embedding_offset_ + at, embedding_row_bytes_);
         bytes = read;
     }
-    if (embedding_format_ == QType::FP32) {
+    if (embedding_format_ == QType::BF16) {
+        expand_bf16(bytes, out);
+    } else if (embedding_format_ == QType::FP32) {
         std::memcpy(out.data(), bytes.data(), bytes.size());
     } else {
         ops::gguf::decode_blocks(embedding_format_, bytes, out);

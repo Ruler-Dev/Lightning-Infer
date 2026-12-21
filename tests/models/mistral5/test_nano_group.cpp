@@ -1,0 +1,148 @@
+#include "core/device.h"
+#include "models/mistral5/kernels.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace infernix;
+namespace k = models::mistral5::kernels;
+
+namespace {
+constexpr int latent = 768, width = 4096;
+constexpr int elements = latent * width;
+
+template<class T>
+T* upload(const std::vector<T>& data) {
+    T* p = nullptr;
+    CUDA_CHECK(cudaMalloc(&p, sizeof(T) * data.size()));
+    CUDA_CHECK(cudaMemcpy(p, data.data(), sizeof(T) * data.size(), cudaMemcpyHostToDevice));
+    return p;
+}
+
+struct Matrix {
+    std::vector<std::uint8_t> bytes;
+    float multiplier;
+    std::uint8_t* device;
+
+    Matrix(std::mt19937& rng, float factor) : bytes(elements * 9 / 16 + sizeof(float)), multiplier(factor) {
+        for (int i = 0; i < elements * 9 / 16; ++i) {
+            bytes[i] = static_cast<std::uint8_t>(rng() % (i < elements / 2 ? 256 : 127));
+        }
+        bytes[elements / 2] = 128;
+        std::memcpy(bytes.data() + elements * 9 / 16, &factor, sizeof(float));
+        device = upload(bytes);
+    }
+    ~Matrix() { cudaFree(device); }
+
+    double dot(int row, int cols, const float* x) const {
+        constexpr double levels[] = {0, .5, 1, 1.5, 2, 3, 4, 6};
+        double sum = 0;
+        for (int c = 0; c < cols; ++c) {
+            const int i = row * cols + c;
+            const int code = bytes[i / 2] >> (4 * (i % 2));
+            const int s = bytes[elements / 2 + i / 16] & 127;
+            const int exponent = s >> 3;
+            const double scale = std::ldexp(double((exponent ? 8 : 0) + (s & 7)), exponent ? exponent - 10 : -9);
+            sum += (code & 8 ? -1 : 1) * levels[code & 7] * scale * x[c];
+        }
+        return sum * multiplier;
+    }
+};
+
+void check(const float* device, const std::vector<double>& expected, double tolerance) {
+    std::vector<float> actual(expected.size());
+    CUDA_CHECK(cudaMemcpy(actual.data(), device, actual.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    double error = 0, norm = 0;
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        const double diff = expected[i] - actual[i];
+        error += diff * diff;
+        norm += expected[i] * expected[i];
+    }
+    const double relative = std::sqrt(error / norm);
+    std::cout << "relative L2 " << relative << '\n';
+    if (!(relative < tolerance)) { throw std::runtime_error("Nano grouped projection mismatch"); }
+}
+} // namespace
+
+int main(int argc, char** argv) try {
+    CUDA_CHECK(cudaSetDevice(argc > 1 ? std::stoi(argv[1]) : 0));
+    std::mt19937 rng(37);
+    Matrix up[] = {{rng, .00031F}, {rng, .00042F}};
+    Matrix down[] = {{rng, .00021F}, {rng, .00033F}};
+    std::vector<float> x(2 * latent);
+    for (float& v : x) { v = std::generate_canonical<float, 24>(rng) * 2 - 1; }
+    auto* dx = upload(x);
+    auto* hidden = upload(std::vector<float>(65 * width));
+    auto* rows = upload(std::vector<float>(2 * latent));
+    auto* sum = upload(std::vector<float>(latent));
+    std::vector<double> expected(65 * width);
+    for (int r = 0; r < width; ++r) {
+        expected[r] = up[0].dot(r, latent, x.data() + latent);
+        const double value = up[1].dot(r, latent, x.data());
+        for (int t = 1; t <= 64; ++t) { expected[t * width + r] = value; }
+    }
+    for (bool tensor : {false, true}) {
+        std::vector<k::MatmatSlice> slices{{up[0].device, 2, 1}, {up[1].device, 3, tensor ? 64 : 32}};
+        if (!tensor) { slices.push_back({up[1].device, 35, 32}); }
+        auto* jobs = upload(slices);
+        std::vector<int> mapping(67);
+        mapping[2] = 1;
+        auto* gather = upload(mapping);
+        CUDA_CHECK(cudaMemset(hidden, 0xff, expected.size() * sizeof(float)));
+        k::matmat_slices(QType::NVFP4_MUL, jobs, static_cast<int>(slices.size()), true, width, latent,
+                         dx, latent, gather, hidden, width, 2, nullptr, tensor);
+        check(hidden, expected, tensor ? 8e-4 : 2e-6);
+        CUDA_CHECK(cudaFree(gather));
+        CUDA_CHECK(cudaFree(jobs));
+    }
+
+    std::vector<float> input(2 * width);
+    for (float& v : input) { v = std::generate_canonical<float, 24>(rng) * 2 - 1; }
+    CUDA_CHECK(cudaMemcpy(hidden, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice));
+    auto* projections = upload<k::MatmatSlice>({{down[0].device, 2, 1}, {down[1].device, 3, 1}});
+    std::vector<double> projected(2 * latent);
+    for (int e = 0; e < 2; ++e) {
+        for (int r = 0; r < latent; ++r) {
+            projected[e * latent + r] = down[e].dot(r, width, input.data() + e * width);
+        }
+    }
+    for (bool tensor : {false, true}) {
+        CUDA_CHECK(cudaMemset(rows, 0xff, projected.size() * sizeof(float)));
+        k::matmat_slices(QType::NVFP4_MUL, projections, 2, false, latent, width, hidden, width,
+                         nullptr, rows, latent, 2, nullptr, tensor);
+        check(rows, projected, tensor ? 8e-4 : 2e-6);
+    }
+    CUDA_CHECK(cudaFree(projections));
+
+    k::DecodeExperts batch{};
+    batch.count = 2;
+    batch.nano = true;
+    std::vector<double> result(latent);
+    for (int e = 0; e < 2; ++e) {
+        batch.up[e] = up[e].device;
+        batch.down[e] = down[e].device;
+        batch.scale[e] = e ? .7F : .3F;
+        std::vector<float> h(width);
+        for (int r = 0; r < width; ++r) {
+            const double v = 2 * std::tanh(up[e].dot(r, latent, x.data()) / 2);
+            h[r] = v > 0 ? static_cast<float>(v * v) : 0;
+        }
+        for (int r = 0; r < latent; ++r) { result[r] += batch.scale[e] * down[e].dot(r, width, h.data()); }
+    }
+    k::decode_experts(batch, latent, width, 2, dx, hidden, rows, sum, nullptr);
+    check(sum, result, 3e-6);
+    CUDA_CHECK(cudaFree(dx));
+    CUDA_CHECK(cudaFree(hidden));
+    CUDA_CHECK(cudaFree(rows));
+    CUDA_CHECK(cudaFree(sum));
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

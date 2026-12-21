@@ -1,4 +1,6 @@
 #include "models/mistral5/program.h"
+#include "models/mistral5/nano_dense.h"
+#include "models/mistral5/nano_storage.h"
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -56,6 +58,15 @@ struct ResidentExpert {
 };
 
 Weight make_weight(const StoredMatrix& stored, const std::byte* data, WeightParent& parent) {
+    if (stored.format == QType::NVFP4_MUL) {
+        Weight w{};
+        w.qtype = stored.format;
+        w.payload = w.qdata = data;
+        w.payload_bytes = stored.bytes;
+        w.n = static_cast<int>(stored.shape[0]);
+        w.k = static_cast<int>(stored.shape[1]);
+        return w;
+    }
     const std::array shape{stored.shape[0], stored.shape[1]};
     parent.geometry = weight_geometry(
         stored.format, stored.format == QType::FP32 ? QuantLayout::Contiguous : QuantLayout::GgufBlocks, shape);
@@ -300,7 +311,7 @@ struct Program::Impl {
         constexpr std::uint32_t kChunk = 16; // experts per read
         const auto start = std::chrono::steady_clock::now();
         const std::uint32_t experts = c.moe.experts, block_count = static_cast<std::uint32_t>(c.blocks.size());
-        const StoredExpert sample = model.storage().expert(first_moe(), 0);
+        const StoredExpert sample = stored_expert(first_moe(), 0);
         const bool cpu_ok = cpu::expert_format(sample.up.format) && cpu::expert_format(sample.down.format);
         frame_up = sample.up.bytes, frame_down = sample.down.bytes;
         place.assign(block_count, {});
@@ -349,7 +360,7 @@ struct Program::Impl {
             if (c.blocks[block].ffn != Ffn::Moe) { continue; }
             for (std::uint32_t id = 0; id < experts; ++id) { take(block, id); }
             for (std::uint32_t id = 0; id < experts; ++id) {
-                const StoredExpert stored = model.storage().expert(block, id);
+                const StoredExpert stored = stored_expert(block, id);
                 if (stored.up.bytes != frame_up || stored.down.bytes != frame_down ||
                     stored.up.format != sample.up.format || stored.down.format != sample.down.format) {
                     throw std::runtime_error("Mistral 5 Program: routed experts differ in storage");
@@ -370,53 +381,74 @@ struct Program::Impl {
             host_chunks.push_back(static_cast<std::byte*>(::operator new(host_chunk_bytes.back(), std::align_val_t(4096))));
         }
         P().counters.host_bytes = std::uint64_t{frames} * (frame_up + frame_down);
-        std::atomic<std::size_t> next{0};
-        std::atomic<bool> failed{false};
-        const std::uint64_t temp_bytes = (std::max(frame_up, frame_down) * kChunk + 2 * kPage) / kPage * kPage;
-        const auto work = [&] {
-            // One handle per thread: overlapped reads without an event must not share a handle.
-            const ReadOnlyFile file(model.storage().file_path(0), FileMapping::None);
-            auto* temp = static_cast<std::byte*>(::operator new(temp_bytes, std::align_val_t(4096)));
-            for (std::size_t index; !failed && (index = next.fetch_add(1)) < jobs.size();) {
-                const Job& job = jobs[index];
-                const auto matrix = [&](std::uint32_t id) {
-                    const StoredExpert stored = model.storage().expert(job.block, id);
-                    return job.which ? stored.down : stored.up;
-                };
-                const StoredMatrix head = matrix(job.first), tail = matrix(job.first + job.count - 1);
-                const std::uint64_t begin = head.offset / kPage * kPage;
-                const std::uint64_t end   = tail.offset + tail.bytes;
-                const std::uint64_t want  = (end - begin + kPage - 1) / kPage * kPage;
-                if (tail.offset < head.offset || want > temp_bytes) {
-                    failed = true;
-                    break;
-                }
-                // The last page of the file may be short; everything the experts need must be there.
-                if (begin + file.read_direct(begin, std::span(temp, want)) < end) {
-                    failed = true;
-                    break;
-                }
-                Segment& s = segments[block_segment[job.block]];
+        if (model.nano()) {
+            std::vector<std::byte> temp(frame_up);
+            for (std::uint32_t b = 0; b < block_count; ++b) {
+                if (c.blocks[b].ffn != Ffn::Moe) { continue; }
+                NanoExpertTable table(model.reader(), "text/blocks/" + std::to_string(b) + "/moe/experts");
+                Segment& s = segments[block_segment[b]];
                 const DeviceGuard guard(s.device);
-                for (std::uint32_t id = job.first; id < job.first + job.count; ++id) {
-                    const StoredMatrix stored = matrix(id);
-                    const std::byte* source   = temp + (stored.offset - begin);
-                    const std::int32_t at     = place[job.block][id];
-                    if (at >= 0) {
-                        CUDA_CHECK(cudaMemcpy(slot_base(s, static_cast<std::size_t>(at)) + (job.which ? up_bytes() : 0),
-                                              source, stored.bytes, cudaMemcpyHostToDevice));
-                    } else {
-                        std::memcpy(host_frame(at) + (job.which ? frame_up : 0), source, stored.bytes);
+                for (std::uint32_t id = 0; id < experts; ++id) {
+                    const auto at = place[b][id];
+                    for (int down = 0; down < 2; ++down) {
+                        auto* dst = at < 0 ? host_frame(at) + (down ? frame_up : 0) : temp.data();
+                        table.read_frame(id, down != 0, {dst, frame_up});
+                        if (at >= 0) {
+                            CUDA_CHECK(cudaMemcpy(slot_base(s, at) + (down ? up_bytes() : 0), dst,
+                                                  frame_up, cudaMemcpyHostToDevice));
+                        }
                     }
                 }
             }
-            ::operator delete(temp, std::align_val_t(4096));
-        };
-        std::vector<std::thread> pool;
-        for (int index = 0; index < 3; ++index) { pool.emplace_back(work); }
-        work();
-        for (auto& thread : pool) { thread.join(); }
-        if (failed) { throw std::runtime_error("Mistral 5 Program: short read of an expert stack"); }
+        } else {
+            std::atomic<std::size_t> next{0};
+            std::atomic<bool> failed{false};
+            const std::uint64_t temp_bytes = (std::max(frame_up, frame_down) * kChunk + 2 * kPage) / kPage * kPage;
+            const auto work = [&] {
+                // One handle per thread: overlapped reads without an event must not share a handle.
+                const ReadOnlyFile file(model.storage().file_path(0), FileMapping::None);
+                auto* temp = static_cast<std::byte*>(::operator new(temp_bytes, std::align_val_t(4096)));
+                for (std::size_t index; !failed && (index = next.fetch_add(1)) < jobs.size();) {
+                    const Job& job = jobs[index];
+                    const auto matrix = [&](std::uint32_t id) {
+                        const StoredExpert stored = stored_expert(job.block, id);
+                        return job.which ? stored.down : stored.up;
+                    };
+                    const StoredMatrix head = matrix(job.first), tail = matrix(job.first + job.count - 1);
+                    const std::uint64_t begin = head.offset / kPage * kPage;
+                    const std::uint64_t end   = tail.offset + tail.bytes;
+                    const std::uint64_t want  = (end - begin + kPage - 1) / kPage * kPage;
+                    if (tail.offset < head.offset || want > temp_bytes) {
+                        failed = true;
+                        break;
+                    }
+                    // The last page of the file may be short; everything the experts need must be there.
+                    if (begin + file.read_direct(begin, std::span(temp, want)) < end) {
+                        failed = true;
+                        break;
+                    }
+                    Segment& s = segments[block_segment[job.block]];
+                    const DeviceGuard guard(s.device);
+                    for (std::uint32_t id = job.first; id < job.first + job.count; ++id) {
+                        const StoredMatrix stored = matrix(id);
+                        const std::byte* source   = temp + (stored.offset - begin);
+                        const std::int32_t at     = place[job.block][id];
+                        if (at >= 0) {
+                            CUDA_CHECK(cudaMemcpy(slot_base(s, static_cast<std::size_t>(at)) + (job.which ? up_bytes() : 0),
+                                                  source, stored.bytes, cudaMemcpyHostToDevice));
+                        } else {
+                            std::memcpy(host_frame(at) + (job.which ? frame_up : 0), source, stored.bytes);
+                        }
+                    }
+                }
+                ::operator delete(temp, std::align_val_t(4096));
+            };
+            std::vector<std::thread> pool;
+            for (int index = 0; index < 3; ++index) { pool.emplace_back(work); }
+            work();
+            for (auto& thread : pool) { thread.join(); }
+            if (failed) { throw std::runtime_error("Mistral 5 Program: short read of an expert stack"); }
+        }
         // Every expert has the same storage, so a slot's weights describe whichever expert it holds.
         for (Segment& s : segments) {
             for (std::size_t slot = 0; slot < s.entries.size(); ++slot) {
@@ -581,6 +613,10 @@ struct Program::Impl {
 
     Impl(const Model& model_, std::span<DeviceContext* const> devices, ProgramOptions options_)
         : model(model_), c(model_.config()), options(options_), capacity(std::max<std::uint32_t>(1, options_.prefill_tokens)) {
+        if (model.nano()) {
+            options.host_experts = true;
+            capacity = std::max<std::size_t>(capacity, c.moe.used);
+        }
         span_cap = std::max<std::size_t>(capacity, options.span_tokens);
         if (devices.size() != model.segments().size()) {
             throw std::invalid_argument("Mistral 5 Program: one device context per model segment");
@@ -665,7 +701,7 @@ struct Program::Impl {
                 }
             }
             // The expert cache comes last, so "all free" sees what the context already took.
-            if (c.moe.experts && model.storage().expert_bytes()) {
+            if (c.moe.experts && (model.nano() || model.storage().expert_bytes())) {
                 if (capacity > 1 && options.host_experts) {
                     Segment& h = helpers.emplace_back();
                     h.device = range.device, h.index = index;
@@ -711,7 +747,7 @@ struct Program::Impl {
         }
         route_counts.assign(c.blocks.size() * std::size_t{c.moe.experts}, 0);
         heat.assign(route_counts.size(), 0.0F);
-        files.emplace_back(model.storage().file_path(0));
+        if (!model.nano()) { files.emplace_back(model.storage().file_path(0)); }
         if (options.host_experts) { options.cpu_experts = true; }
         if (options.cpu_experts && c.moe.experts) {
             if (!cpu::available()) { throw std::runtime_error("Mistral 5 Program: CPU experts need AVX2/FMA/F16C"); }
@@ -792,7 +828,9 @@ struct Program::Impl {
         if (tokens < 0) { tokens = P().T; }
         const auto run = [&] {
             const void* data = weight.qdata ? weight.qdata : weight.payload;
-            if (verifying && tokens == 2 && !rows) {
+            if (weight.qtype == QType::BF16 && !rows) {
+                kernels::nano_dense(data, weight.n, weight.k, input, output, tokens, s.stream, options.tensor_prefill && (tc_parts & 1));
+            } else if (verifying && tokens == 2 && !rows) {
                 if (weight.qtype == QType::GGUF_Q8_0) {
                     kernels::matvec_q8_0_pair(data, weight.n, weight.k, input, output, s.stream);
                 } else {
@@ -967,9 +1005,14 @@ struct Program::Impl {
         project(s, p + "output", floats(s.attention_mixed), floats(s.update));
     }
 
-    std::size_t up_bytes() const { return (model.storage().expert(first_moe(), 0).up.bytes + 255) / 256 * 256; }
+    StoredExpert stored_expert(std::uint32_t block, std::uint32_t id) const {
+        if (!model.nano()) { return model.storage().expert(block, id); }
+        return nano_expert_layout();
+    }
+
+    std::size_t up_bytes() const { return (stored_expert(first_moe(), 0).up.bytes + 255) / 256 * 256; }
     std::size_t slot_bytes() const {
-        return up_bytes() + (model.storage().expert(first_moe(), 0).down.bytes + 255) / 256 * 256;
+        return up_bytes() + (stored_expert(first_moe(), 0).down.bytes + 255) / 256 * 256;
     }
     std::uint32_t first_moe() const {
         for (std::uint32_t block = 0; block < c.blocks.size(); ++block) {
@@ -1003,7 +1046,7 @@ struct Program::Impl {
             ++P().counters.expert_hits;
             return &s.cache.front().second;
         }
-        const StoredExpert stored = model.storage().expert(block, id);
+        const StoredExpert stored = stored_expert(block, id);
         if (P().lane && s.free_slots.empty() &&
             cpu::expert_format(stored.up.format) && cpu::expert_format(stored.down.format)) {
             ++P().counters.cpu_experts;
@@ -1154,6 +1197,7 @@ struct Program::Impl {
         bool initialized = false;
         P().on_cpu.clear();
         kernels::DecodeExperts jobs{};
+        jobs.nano = model.nano();
         // Static residency guarantees uniform formats and stable slots until the
         // segment finishes. Reuse prefill scratch only when it holds all pairs.
         const bool group = decode.group_experts && !place.empty() && options.fast_matvec && !options.profile &&
@@ -1167,14 +1211,14 @@ struct Program::Impl {
             }
             ResidentExpert* e = expert(s, b, ranked[slot]);
             if (!e) {
-                const StoredExpert stored = model.storage().expert(b, ranked[slot]);
+                const StoredExpert stored = stored_expert(b, ranked[slot]);
                 P().on_cpu.push_back({stored.up.format, stored.down.format,
                                   place.empty() ? mapped(stored.up) : host_matrix(b, 0, ranked[slot]),
                                   place.empty() ? mapped(stored.down) : host_matrix(b, 1, ranked[slot]),
                                   weight});
                 continue;
             }
-            if (group && e->up.qtype == QType::GGUF_IQ2_XXS && e->down.qtype == QType::GGUF_Q2_K) {
+            if (model.nano() || (group && e->up.qtype == QType::GGUF_IQ2_XXS && e->down.qtype == QType::GGUF_Q2_K)) {
                 jobs.up[jobs.count] = e->up.qdata ? e->up.qdata : e->up.payload;
                 jobs.down[jobs.count] = e->down.qdata ? e->down.qdata : e->down.payload;
                 jobs.scale[jobs.count++] = weight;
@@ -1529,7 +1573,7 @@ struct Program::Impl {
             (e || upload ? P().counters.expert_hits : P().counters.cpu_experts) += pairs.size() - 1;
             if (upload) { --P().counters.cpu_experts, ++P().counters.expert_hits, ++P().counters.uploaded_experts; }
             if (!e && !upload) {
-                const StoredExpert stored = model.storage().expert(b, id);
+                const StoredExpert stored = stored_expert(b, id);
                 for (const auto& [token, weight] : pairs) {
                     P().cpu_views[static_cast<std::size_t>(token)].push_back(
                         {stored.up.format, stored.down.format,
@@ -2080,12 +2124,13 @@ Program::~Program() = default;
 
 std::uint64_t Program::prefetch_experts(unsigned threads) {
     Impl& impl = *impl_;
+    if (impl.model.nano()) { return 0; }
     constexpr std::uint64_t kChunk = 32ULL << 20;
     std::vector<std::pair<const std::byte*, std::uint64_t>> chunks;
     std::uint64_t total = 0;
     for (std::uint32_t block = 0; block < impl.c.blocks.size(); ++block) {
         if (impl.c.blocks[block].ffn != Ffn::Moe) { continue; }
-        const StoredExpert first = impl.model.storage().expert(block, 0);
+        const StoredExpert first = impl.stored_expert(block, 0);
         for (const StoredMatrix* matrix : {&first.up, &first.down}) {
             // Experts of a block are stacked contiguously in the file.
             const std::uint64_t bytes = matrix->bytes * impl.c.moe.experts;

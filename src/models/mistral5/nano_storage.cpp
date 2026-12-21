@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 
 namespace infernix::models::mistral5 {
 namespace {
@@ -69,6 +70,15 @@ float NanoExpertTable::read(std::uint32_t expert, bool down, std::span<std::byte
         }
     }
     return multiplier;
+}
+
+void NanoExpertTable::read_frame(std::uint32_t expert, bool down, std::span<std::byte> destination) const {
+    if (destination.size() != nano_expert_layout().up.bytes) {
+        throw artifact::ArtifactError("invalid Nano frame size");
+    }
+    const auto payload = destination.first(destination.size() - sizeof(float));
+    const auto mul = read(expert, down, payload);
+    std::memcpy(destination.data() + payload.size(), &mul, sizeof(float));
 }
 
 } // namespace infernix::models::mistral5

@@ -80,3 +80,13 @@ if(MSVC)
 else()
   target_compile_options(infernix_mistral5_sparse_down_test PRIVATE -mavx2 -mfma -mf16c)
 endif()
+
+infernix_add_test(infernix_mistral5_nano_dense_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nano_dense.cpp"
+  LIBRARIES infernix_mistral5_kernels infernix_core infernix_cuda_runtime)
+set_tests_properties(infernix_mistral5_nano_dense_test PROPERTIES LABELS "gpu")
+
+infernix_add_test(infernix_mistral5_nano_group_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nano_group.cpp"
+  LIBRARIES infernix_mistral5_kernels infernix_core infernix_cuda_runtime)
+set_tests_properties(infernix_mistral5_nano_group_test PROPERTIES LABELS "gpu")
