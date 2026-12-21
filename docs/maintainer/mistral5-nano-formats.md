@@ -109,3 +109,22 @@ All six responses hit the length limit. These runs measure throughput only.
 No correctness, long-context, multi-client or cross-engine conclusion yet.
 The target remains at least 2,000 prefill tokens/s and faster decode than
 Basalt with equivalent quality on matched workloads and five repetitions.
+
+## NVFP4 source checks
+
+For the [sojufx repack](https://huggingface.co/sojufx/NemoChonk-Nano-95B-A7B-Preview/tree/5d2bd225d8166ca954b4a6f949d3394c51673505),
+use Python 3.11 in the conversion environment. Run
+`python -m tools.convert.mistral5_nano <directory> --index-only` to check
+expert names without payload files. Omit the flag to check ranges across the
+indexed tensors and the shapes, types and sizes of all expert matrices.
+This does not validate weight hashes or create a runnable artifact.
+
+The pinned index has 90,557 tensors, including six entries per expert for
+14,336 trunk experts and 512 MTP experts. The Megatron names count sublayers,
+including E, whereas the runtime combines each E with its preceding mixer.
+The row reader uses packed E2M1 low nibble first, one E4M3 scale per 16
+columns and an FP32 multiplier per matrix. Set NANO_NVFP4_ROOT to the local
+directory to include the optional real-data test in test_mistral5_nano.py.
+On shard four, six rows from both projections of predictor expert 103 matched
+the independent scalar FP64 decoder exactly (14,592 values). This checks
+storage interpretation only, not the quality of the repack or GPU arithmetic.

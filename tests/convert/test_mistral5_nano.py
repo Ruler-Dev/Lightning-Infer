@@ -1,0 +1,118 @@
+"""NVFP4 byte layout, independent scalar decoding and malformed source checks."""
+import json
+import os
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+
+from tools.convert.mistral5_nano import expert_matrix, unpack_row
+from tools.convert.sources.safetensors import SafetensorsSource
+
+
+class NanoTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.file = Path(tmp.name) / "fixture.safetensors"
+        self.header = {
+            "x.weight": dict(dtype="U8", shape=[1, 16], data_offsets=[0, 16]),
+            "x.weight_scale": dict(dtype="F8_E4M3", shape=[1, 2], data_offsets=[16, 18]),
+            "x.weight_scale_2": dict(dtype="F32", shape=[1], data_offsets=[18, 22]),
+        }
+
+    def source(self, scale=0.25):
+        header = json.dumps(self.header).encode()
+        codes = bytes(range(0x10, 0x100, 0x22)) * 2
+        self.file.write_bytes(struct.pack("<Q", len(header)) + header + codes
+                              + bytes([0x38, 0x40]) + struct.pack("<f", scale))
+        source = SafetensorsSource(self.file)
+        self.addCleanup(source.close)
+        return source
+
+    def test_exact_row(self):
+        source = self.source()
+        matrix = expert_matrix(source, "x", 1, 32)
+        self.assertEqual(source.bytes_read, 0)
+        values = [0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6]
+        self.assertEqual(unpack_row(source, matrix, 0).tolist(),
+                         [x * scale for scale in (.25, .5) for x in values])
+        self.assertEqual(source.bytes_read, 22)
+        with self.assertRaises(IndexError):
+            unpack_row(source, matrix, 1)
+
+    def test_wrong_format(self):
+        self.header["x.weight_scale"]["dtype"] = "U8"
+        with self.assertRaisesRegex(ValueError, "weight_scale"):
+            expert_matrix(self.source(), "x", 1, 32)
+
+    def test_invalid_multiplier(self):
+        source = self.source(float("nan"))
+        with self.assertRaises(ValueError):
+            unpack_row(source, expert_matrix(source, "x", 1, 32), 0)
+
+    def test_overlapping_scale(self):
+        self.header["x.weight_scale"]["data_offsets"] = [14, 16]
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            expert_matrix(self.source(), "x", 1, 32)
+
+    def test_no_fallback_to_alternate_index(self):
+        from tools.convert.mistral5_nano import inspect_checkpoint
+        (self.file.parent / "model.safetensors.index.json").write_text("{}")
+        with self.assertRaisesRegex(FileNotFoundError, "consolidated"):
+            inspect_checkpoint(self.file.parent, index_only=True)
+
+    def test_short_payload(self):
+        self.header["x.weight"]["data_offsets"][1] = 15
+        with self.assertRaisesRegex(ValueError, "x.weight"):
+            expert_matrix(self.source(), "x", 1, 32)
+
+
+class NanoIndexTest(unittest.TestCase):
+    def test_sublayer_numbers_and_mtp(self):
+        from tools.convert.mistral5_nano import expert_prefixes
+        self.assertEqual(list(expert_prefixes("M-*EME", 1)),
+                         [(2, "layers.2"), (3, "layers.4"), (None, "mtp_layers.0")])
+
+    def test_missing_and_unexpected_expert(self):
+        from tools.convert.mistral5_nano import validate_inventory
+        keys = {"layers.0.experts.0." + part + suffix
+                for part in ("w1", "w2")
+                for suffix in (".weight", ".weight_scale", ".weight_scale_2")}
+        validate_inventory(keys, "ME", 0, 1)
+        with self.assertRaisesRegex(ValueError, "missing"):
+            validate_inventory(keys, "ME", 1, 1)
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            validate_inventory(keys | {"layers.0.experts.1.w1.weight"}, "ME", 0, 1)
+
+
+@unittest.skipUnless(os.environ.get("NANO_NVFP4_ROOT"), "requires verified Nano shard 4")
+class NanoRealTest(unittest.TestCase):
+    def test_mtp_rows_against_scalar_fp64(self):
+        root = Path(os.environ["NANO_NVFP4_ROOT"])
+        with SafetensorsSource(root / "consolidated.safetensors.index.json") as source:
+            for part, rows, columns in (("w1", 4096, 768), ("w2", 768, 4096)):
+                matrix = expert_matrix(source, "mtp_layers.0.experts.103." + part, rows, columns)
+                for row in (0, rows // 2, rows - 1):
+                    actual = unpack_row(source, matrix, row)
+                    self.assertEqual(actual.tolist(), self.scalar_row(matrix, row, columns))
+
+    @staticmethod
+    def scalar_row(matrix, row, columns):
+        def read(info, index, stride):
+            with info.file.open("rb") as stream:
+                stream.seek(info.offset + index * stride)
+                return stream.read(stride)
+
+        data = read(matrix.packed, row, columns // 2)
+        scales = read(matrix.scales, row, columns // 16)
+        multiplier, = struct.unpack("<f", read(matrix.multiplier, 0, 4))
+        expected = []
+        for i in range(columns):
+            code = data[i // 2] // (16 ** (i % 2)) % 16
+            exponent, fraction = divmod(code % 8, 2)
+            value = (2 * bool(exponent) + fraction) * 2.0 ** (max(1, exponent) - 2)
+            exp, mantissa = divmod(scales[i // 16], 8)
+            scale = (8 * bool(exp) + mantissa) * 2.0 ** (max(exp, 1) - 10)
+            expected.append((-value if code >= 8 else value) * scale * multiplier)
+        return expected
