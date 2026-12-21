@@ -3,6 +3,8 @@
 //       [--max-tokens N] [--raw] [--split BLOCK] [--context N] [--cache-gib G0[,G1]]
 //       [--check FILE] [--cpu-experts] [--cpu-workers N] [--host-experts]
 //       [--user-file PATH] [--routes-out FILE] [--placement FILE] [--half-caches]
+// --chat-jsonl PATH: replay each messages array independently, preserving expert residency.
+// --reuse-prefix: checkpoint every replay prompt except its last token, reuse only on exact prefix match.
 // --bench-span N (repeatable): interleave --repeat trials per span before the ordinary run.
 // --decode-mode M (repeatable, default 27 for --host-experts, 0 otherwise): mask 1 overlap CPU, 2 pinned router and partial sort,
 // 4 four-row Q8 tiles, 8 overlap first-segment promotions, 16 grouped device experts. Multiple modes alternate order with fixed expert placement.
@@ -22,6 +24,7 @@
 // --split puts blocks [0, BLOCK) on device 0 and the rest on device 1.
 // --check compares every position with a dump written by infernix_mistral5_reference_run
 // (same prompt): final hidden state, logits of generated positions, and follows the dump's tokens.
+#include "artifact/schema.h"
 #include "core/device.h"
 #include "core/device_guard.h"
 #include "models/mistral5/frontend/chat.h"
@@ -60,10 +63,12 @@ std::vector<std::uint32_t> read_routes(const std::string& path, std::uint32_t bl
 int main(int argc, char** argv) try {
     if (argc < 2) { throw std::runtime_error("usage: <model.infernix> --user TEXT [options]"); }
     std::vector<std::string> users;
+    std::vector<std::vector<ChatMessage>> histories;
     std::string system, check, routes_out, placement;
     ReasoningEffort effort = ReasoningEffort::None;
     int max_tokens = 32;
     bool half_caches = false;
+    bool reuse_prefix = false;
     bool raw = false, cpu_experts = false, profile = false, generic = false, prefetch = false, host = false, serial_segments = false;
     double pin_gib = 0;
     int repeat = 1, decode_repeat = 1;
@@ -83,6 +88,32 @@ int main(int argc, char** argv) try {
             return std::string(argv[++index]);
         };
         if (flag == "--user") { users.push_back(value()); }
+        else if (flag == "--reuse-prefix") { reuse_prefix = true; }
+        else if (flag == "--chat-jsonl") {
+            if (!users.empty()) { throw std::invalid_argument("pass --chat-jsonl alone"); }
+            std::ifstream in(value(), std::ios::binary);
+            if (!in) { throw std::runtime_error("cannot open --chat-jsonl"); }
+            for (std::string line; std::getline(in, line);) {
+                if (line.empty()) { continue; }
+                const auto request = artifact::Json::parse(line);
+                auto& history = histories.emplace_back();
+                for (const auto& m : request.at("messages")) {
+                    ChatMessage msg;
+                    const auto role = m.at("role").get<std::string>();
+                    if (role == "assistant") { msg.role = ChatRole::Assistant; }
+                    else if (role == "system") { msg.role = ChatRole::System; }
+                    else if (role == "user") { msg.role = ChatRole::User; }
+                    else { throw std::invalid_argument("unsupported replay role"); }
+                    msg.parts.push_back(MessagePart{.kind = MessagePartKind::Text,
+                                                    .text = m.at("content").get<std::string>()});
+                    history.push_back(std::move(msg));
+                }
+                if (history.empty() || history.back().role != ChatRole::User) {
+                    throw std::invalid_argument("replay must end with user");
+                }
+                users.emplace_back();
+            }
+        }
         else if (flag == "--user-file") {
             std::ifstream in(value(), std::ios::binary);
             if (!in) { throw std::runtime_error("cannot open the --user-file"); }
@@ -147,6 +178,14 @@ int main(int argc, char** argv) try {
         return std::chrono::duration<double>(Clock::now() - since).count();
     };
     auto start = Clock::now();
+    if (!histories.empty() && (users.size() != histories.size() || raw || !system.empty())) {
+        throw std::invalid_argument("pass --chat-jsonl without other prompt options");
+    }
+    if (reuse_prefix && (histories.empty() || !host || warm || batch < 2 || repeat != 1 || decode_repeat != 1 ||
+                         modes.size() > 1 || !check.empty() || !routes_out.empty())) {
+        throw std::invalid_argument("--reuse-prefix requires --chat-jsonl, batched prefill, fixed host experts "
+                                    "and a single trial without dumps or route export");
+    }
     std::vector<std::unique_ptr<DeviceContext>> contexts;
     contexts.push_back(std::make_unique<DeviceContext>(0));
     if (split > 0) { contexts.push_back(std::make_unique<DeviceContext>(1)); }
@@ -260,12 +299,15 @@ int main(int argc, char** argv) try {
     double prefill_seconds = 0, decode_seconds = 0;
     std::size_t prefill_tokens = 0, decode_tokens = 0;
     std::vector<std::uint32_t> counted;
+    std::vector<int> saved;
     for (const std::string& user : users) {
         if (routes_first && static_cast<std::size_t>(&user - users.data()) == routes_first) {
             counted.assign(program.route_counts().begin(), program.route_counts().end());
         }
         std::vector<int> prompt;
-        if (raw) {
+        if (!histories.empty()) {
+            prompt = frontend::render_chat(tekken, histories[&user - users.data()], {.reasoning_effort = effort}).ids;
+        } else if (raw) {
             prompt.push_back(model.config().bos_token_id);
             tekken.encode(user, prompt);
         } else {
@@ -336,10 +378,19 @@ int main(int argc, char** argv) try {
             const DecodeOptions decode_options{bool(mode & 1), bool(mode & 2), bool(mode & 4), bool(mode & 8), bool(mode & 16),
                                       bool(mode & 32), bool(mode & 64), bool(mode & 128), bool(mode & 256), bool(mode & 512)};
             auto& rates = trials[index];
-            program.reset();
+            const auto prefix = std::span(prompt).first(prompt.size() - 1);
+            const auto cached = reuse_prefix && saved.size() <= prefix.size() &&
+                                std::equal(saved.begin(), saved.end(), prefix.begin()) ? saved.size() : 0;
+            const auto fresh = prefix.size() - cached;
+            if (!cached) { program.reset(); }
             start = Clock::now();
+            if (cached) { program.restore_prefix(); }
             if (batch > 1 && !dump.is_open()) {
-                program.prefill(std::span(prompt).first(prompt.size() - 1));
+                if (fresh) { program.prefill(prefix.subspan(cached)); }
+                if (reuse_prefix) {
+                    program.save_prefix();
+                    saved.assign(prefix.begin(), prefix.end());
+                }
             } else {
                 for (std::size_t index = 0; index + 1 < prompt.size(); ++index) {
                     program.step(prompt[index], dump.is_open() ? &hidden : nullptr, nullptr);
@@ -361,13 +412,14 @@ int main(int argc, char** argv) try {
                 generated.push_back(token);
             }
             const double decode = seconds(start);
-            std::cerr << "prompt " << prompt.size() << " tokens: prefill " << prompt.size() - 1 << " in " << prefill
-                      << " s (" << (prompt.size() - 1) / std::max(prefill, 1e-9) << " tok/s), decode "
+            if (reuse_prefix) { std::cerr << "prefix reused " << cached << " tokens\n"; }
+            std::cerr << "prompt " << prompt.size() << " tokens: prefill " << fresh << " in " << prefill
+                      << " s (" << fresh / std::max(prefill, 1e-9) << " tok/s), decode "
                       << generated.size() << " in " << decode << " s (" << generated.size() / std::max(decode, 1e-9)
                       << " tok/s); experts on devices so far " << program.counters().expert_hits << ", on cpu "
                       << program.counters().cpu_experts << ", exchanges " << program.counters().expert_swaps << "\n";
             prefill_seconds += prefill, decode_seconds += decode;
-            prefill_tokens += prompt.size() - 1, decode_tokens += generated.size();
+            prefill_tokens += fresh, decode_tokens += generated.size();
             if (decode_repeat > 1) {
                 const auto& after = program.counters();
                 const auto steps = after.tokens - before.tokens;

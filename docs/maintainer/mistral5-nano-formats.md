@@ -221,10 +221,121 @@ The PRO 4000 also took 51.89 microseconds on the first synthetic up run.
 Clock state and cache effects remain unisolated. Do not extrapolate model
 throughput from these figures.
 
-### Next integration boundary
+### Native execution on two Blackwell GPUs
 
-This v3 artifact is for storage and projection tests only. The existing
-model program still expects GGUF storage. Add the native BF16 and scaled
-projection route, connect the offset tables to expert staging, CPU and GPU
-execution and MTP, then verify the full forward pass against a separate
-reference before measuring generation. Keep the Basalt fallback intact.
+The compact v3 artifact now runs through the Mistral 5 text program.
+Use the Nano converter and retain its original shards. The loader rejects
+other expert geometries. Each projection frame consists of 1,572,864 bytes
+of E2M1 pairs, 196,608 E4M3 scales and one FP32 multiplier. The device cache
+pads the frames, the CPU lane consumes them without padding. A frame is
+local to Nano and must never go through the general swizzled NVFP4 loader.
+
+The program reads BF16 matrices directly. It expands vectors, convolution
+taps and router weights to FP32. The 104 companion qscales outside MTP are
+assumed to be quantizer metadata and are skipped. This assumption still
+needs an independent full-model reference. The batch path rounds dense
+inputs to BF16 for WMMA when T >= 16 and K is divisible by 32. Disable
+tensor prefill with `--exact-prefill` for component comparisons. The
+decoder uses FP32 accumulation. No Plancia preset changes are needed for
+these tests. Basalt remains the production engine.
+
+Run the GPU executables one at a time under the workspace GPU lock.
+Use `infernix_mistral5_nano_dense_test` and
+`infernix_mistral5_nano_group_test` with device 0 and 1, plus
+`infernix_mistral5_cpu_expert_test`. Against the FP64 references,
+the CPU pair L2 error was 2.93e-7 or less for Nano, the grouped CUDA
+decode error was 1.91e-7 and the tensor expert projections were within
+3.05e-4. The BF16 tensor test includes partial tiles (71 tokens and
+123 channels) and requires each row to stay below 0.004 relative L2.
+These checks do not establish end-to-end equivalence across quantizations.
+
+### Frozen coding replay
+
+Record the requests with `tests/models/mistral5/bench/nano_baseline.py`
+on the idle Basalt server, using 1,280 rows, 2,048 output tokens and
+`--record requests.jsonl`. Keep the recording local. The first Basalt
+run starts without a cached prompt. The second run records the visible
+assistant text for the next turn. Replay only the messages, setting
+effort and length explicitly. The runner is greedy. Example arguments
+for `infernix_mistral5_run` with device order PCI_BUS_ID (PRO 4000, 5080):
+
+```text
+nano-compact.infernix --host-experts --split 26 --context 24576 --cache-gib 14,7
+--half-caches --prefill-tokens 1024 --span-tokens 8192 --warm 2 --max-tokens 2048
+--effort high --chat-jsonl requests.jsonl --routes-out coding.routes
+```
+
+All turns run in one process. This first experiment reprocesses the
+full transcript, keeping expert residency and promotions. Basalt 0.10.0
+uses MXFP4 with INT8 KV, 10 slots, GPU order 1,0 and a 1M ceiling.
+Lightning Infer uses NVFP4 with FP16 KV, a single sequence and 24,576
+allocated positions. It reports one extra input token and processes
+the last prompt token in the decode timer. This is a comparison of the
+two configurations, not an isolated kernel speedup. Only turn one
+compares full prefill. Throughput includes reasoning tokens. Hitting
+the length cap does not certify a complete or correct coding answer.
+
+| Task | LI prefill tokens | LI prefill tok/s | Basalt uncached tokens | Basalt prefill tok/s | LI decode tok/s | Basalt decode tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| Ledger | 11,866 | 994.2 | 11,866 | 409.2 | 24.59 | 93.7 |
+| Atomic rollback | 12,399 | 1,021.9 | 534 | 340.4 | 24.93 | 113.1 |
+| Durable snapshots | 12,935 | 1,009.0 | 537 | 328.0 | 24.98 | 99.3 |
+
+The native process loaded in 75.65 s including 69.86 s for residency
+(20.99 GiB of experts on device and 26.26 GiB in RAM). Excluding load,
+37,200 prefill tokens took 36.89 s (1,008.44 tok/s) and 6,144 generated
+tokens took 247.44 s (24.83 tok/s). The three-turn decode median was
+24.93 versus 99.3 tok/s on Basalt. A repeat on Basalt with the initial
+prompt cached measured 95.4, 110.1 and 99.2 tok/s. No speed claim for
+a 1M LI window, output quality or production readiness follows from this.
+The first full prefill is 2.43 times Basalt and falls short of the
+2,000 tok/s promotion target.
+
+### MTP verification
+
+Run `infernix_mistral5_mtp_test` with these arguments:
+
+```text
+nano-compact.infernix --paired --split 26 --repeat 3 --fixed-slots 4200 1850
+--tokens 128 --placement coding.routes paired.txt
+```
+
+The UTF-8 prompt without trailing newline was
+"Build a Python 3.11 event ledger for (sequence, account, amount) tuples. Support duplicate delivery, replay in order and account totals. Provide complete code with unittest cases."
+
+With the full MTP head on the 5080, fixed residency from the preceding
+workload and no explicit reasoning setting, serial runs measured 37.27,
+37.77 and 37.63 tok/s. Paired verification measured 43.98, 44.12 and
+44.35 tok/s. Median gain was 17.22%. Each run accepted 50 of 77 drafts,
+all greedy IDs matched, and the bitwise checks covered rejection,
+acceptance and continuation. The small MTP FP64 test passed with
+2.55e-7 worst relative L2. This short paired result does not measure
+the long conversation. The replay runner uses ordinary greedy decode.
+
+### Prefix replay with fixed placement
+
+From the full-run command remove `--warm 2` and `--routes-out coding.routes`,
+change span to 13312 and add `--reuse-prefix --placement coding.routes
+--decode-mode 659`. Keep the 2,048-token limit. The benchmark restores a
+saved state only when every saved token matches. It includes checkpoint
+transfer time in prefill. This variant benefits from placement learned
+on the same workload. Span, placement and decode options all changed.
+
+| Turn | Reused | Fresh | LI prefill s | Basalt prefill s | LI decode tok/s |
+|---|---:|---:|---:|---:|---:|
+| 1 | 0 | 11,866 | 14.031 | 28.999 | 26.64 |
+| 2 | 11,866 | 533 | 1.511 | 1.569 | 26.66 |
+| 3 | 12,399 | 536 | 1.519 | 1.637 | 26.64 |
+
+Load increased to 125.65 s. Initial prefill fell to 845.72 tok/s.
+Aggregate decode on 6,144 tokens was 26.65 tok/s against 101.45 on
+Basalt (101.28 on its recorded repeat). The hashes of all three
+recorded requests match the replay input. Basalt's initial run has
+matching user prompts and token counts but lacks full request hashes.
+The two runners differ by one token in prompt accounting.
+
+For the next comparison, hold placement, span, prompt and decode options
+fixed. Measure MTP on the full replay and profile dense BF16 traffic and
+router waits on that same run. Retain the short rejection and continuation
+checks as regression tests. Before promoting a preset, verify the qscale
+assumption, long-context correctness and task completion independently.
