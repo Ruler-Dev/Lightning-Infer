@@ -27,7 +27,7 @@
 // --check compares every position with a dump written by infernix_mistral5_reference_run
 // (same prompt): final hidden state, logits of generated positions, and follows the dump's tokens.
 #include "artifact/schema.h"
-#include "draft_window.h"
+#include "models/mistral5/draft_window.h"
 #include "core/device.h"
 #include "core/device_guard.h"
 #include "models/mistral5/frontend/chat.h"
@@ -71,6 +71,7 @@ int main(int argc, char** argv) try {
     ReasoningEffort effort = ReasoningEffort::None;
     int max_tokens = 32;
     bool half_caches = false;
+    int fp4_terms = 0;
     int mtp_window = 0;
     bool check_mtp = false;
     bool overlap_nano = false;
@@ -95,6 +96,7 @@ int main(int argc, char** argv) try {
             return std::string(argv[++index]);
         };
         if (flag == "--user") { users.push_back(value()); }
+        else if (flag == "--nano-fp4") { fp4_terms = std::stoi(value()); }
         else if (flag == "--mtp-window") { mtp_window = std::stoi(value()); }
         else if (flag == "--mtp-check") { check_mtp = true; }
         else if (flag == "--overlap-nano") { overlap_nano = true; }
@@ -220,10 +222,12 @@ int main(int argc, char** argv) try {
     if (mtp_window) {
         if (!model.nano()) { throw std::invalid_argument("MTP replay requires Nano"); }
         predictor = std::make_unique<MtpHead>(model, *devices.back(), std::min<unsigned>(context, max_tokens));
+        if (fp4_terms) { predictor->set_nano_fp4(fp4_terms); }
         if (!draft_vocab.empty()) { predictor->set_draft_vocab(read_draft_ids(draft_vocab)); }
     }
     ProgramOptions options;
     options.paired_verification = mtp_window != 0;
+    options.nano_fp4_terms = fp4_terms;
     options.overlap_nano_experts = overlap_nano;
     options.four_row_verification = mtp_window == 4;
     options.max_context        = context;

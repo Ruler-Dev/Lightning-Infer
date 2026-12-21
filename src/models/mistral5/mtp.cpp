@@ -21,7 +21,8 @@ struct MtpHead::Impl {
     int device;
     cudaStream_t stream;
     std::size_t capacity, position = 0;
-    DeviceBuffer up, down, draft_matrix;
+    DeviceBuffer up, down, draft_matrix, mma_scratch;
+    int terms = 0;
     std::vector<int> draft_ids;
     struct Stack {
         std::byte* ptr = nullptr;
@@ -259,7 +260,10 @@ struct MtpHead::Impl {
         }
         for (int j = 0; j < jobs.count; ++j) { den += (weights[j] = std::exp(weights[j] - maximum)); }
         for (int j = 0; j < jobs.count; ++j) { jobs.scale[j] = static_cast<float>(m.weight_scale * weights[j] / den); }
-        if (model.nano() || sample.up.format == QType::GGUF_IQ2_XXS) {
+        if (terms) {
+            kernels::decode_nano_window(&jobs, 1, m.latent, m.width, m.clamp_scale, latent, hidden, out, acc,
+                                        stream, mma_scratch.p, terms);
+        } else if (model.nano() || sample.up.format == QType::GGUF_IQ2_XXS) {
             kernels::decode_experts(jobs, m.latent, m.width, m.clamp_scale, latent, hidden, out, acc, stream);
         } else {
             CUDA_CHECK(cudaMemsetAsync(acc, 0, m.latent * sizeof(float), stream));
@@ -325,6 +329,14 @@ MtpHead::MtpHead(const Model& model, DeviceContext& device, std::uint32_t capaci
 std::uint64_t MtpHead::uploads() const noexcept { return impl_->transfers; }
 std::uint64_t MtpHead::pinned_bytes() const noexcept { return impl_->host_up.bytes + impl_->host_down.bytes; }
 MtpHead::~MtpHead() = default;
+void MtpHead::set_nano_fp4(int terms) {
+    auto& p = *impl_;
+    if (!p.model.nano() || (terms != 2 && terms != 8)) { throw std::invalid_argument("Nano MMA terms"); }
+    const DeviceGuard guard(p.device);
+    p.mma_scratch = DeviceBuffer(kernels::nano_mma_scratch(1));
+    p.terms = terms;
+}
+
 void MtpHead::set_draft_vocab(std::span<const int> ids) {
     auto& p = *impl_;
     const auto& w = p.model.weight("text/output_head");

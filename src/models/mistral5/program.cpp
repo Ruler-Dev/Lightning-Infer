@@ -230,6 +230,7 @@ struct Program::Impl {
         DeviceBuffer q, k, v, qc, kc, vc, decay, beta, gate, mixed, normed;
         DeviceBuffer hidden, latent, accumulated, expert_out, router;
         DeviceBuffer attention_query, attention_mixed, index_query, index_key, index_weights;
+        DeviceBuffer mma_scratch;
         DeviceBuffer hidden_pairs, out_pairs, pair_rows, pair_weights; // token-batched routed experts
         DeviceBuffer slices;                                           // [2][pairs] MatmatSlice
         DeviceBuffer gather;                                           // token starts, then pair lists
@@ -613,6 +614,9 @@ struct Program::Impl {
 
     Impl(const Model& model_, std::span<DeviceContext* const> devices, ProgramOptions options_)
         : model(model_), c(model_.config()), options(options_), capacity(std::max<std::uint32_t>(1, options_.prefill_tokens)) {
+        if (options.nano_fp4_terms && (!model.nano() || (options.nano_fp4_terms != 2 && options.nano_fp4_terms != 8))) {
+            throw std::invalid_argument("Nano MMA requires NVFP4 and 2 or 8 terms");
+        }
         if (model.nano()) {
             options.host_experts = true;
             if (options.overlap_nano_experts) {
@@ -669,6 +673,9 @@ struct Program::Impl {
             s.row_index       = zeroed(cap * c.index.head_dim);
             s.index_weights   = zeroed(cap * c.index.heads);
             if (span_cap > 1 && c.moe.experts) {
+                if (options.nano_fp4_terms) {
+                    s.mma_scratch = DeviceBuffer(kernels::nano_mma_scratch(max_window()));
+                }
                 s.hidden_pairs = zeroed(cap * c.moe.width), s.out_pairs = zeroed(cap * c.moe.latent);
                 s.pair_rows    = zeroed(span_cap * c.moe.used), s.pair_weights = zeroed(span_cap * c.moe.used);
                 s.slices       = DeviceBuffer(2 * cap * c.moe.used * sizeof(kernels::MatmatSlice));
@@ -1178,6 +1185,11 @@ struct Program::Impl {
         if (jobs.count) {
             ++P().counters.expert_groups;
             P().counters.grouped_experts += jobs.count;
+            if (s.mma_scratch.p) {
+                kernels::decode_nano_window(&jobs, 1, m.latent, m.width, m.clamp_scale, latent, floats(s.hidden_pairs),
+                                            floats(s.out_pairs), accumulated, s.stream, s.mma_scratch.p, options.nano_fp4_terms);
+                return;
+            }
             kernels::decode_experts(jobs, m.latent, m.width, m.clamp_scale, latent, floats(s.hidden_pairs),
                                     floats(s.out_pairs), accumulated, s.stream);
         }
@@ -1312,7 +1324,8 @@ struct Program::Impl {
             // The router event above has already synchronized the input.
             // Reuse the prefill transfer stream and its idle event until the join.
             kernels::decode_nano_window(pending, n, m.latent, m.width, m.clamp_scale, floats(s.latent),
-                                        floats(s.hidden_pairs), floats(s.out_pairs), floats(s.accumulated), s.copy_stream);
+                                        floats(s.hidden_pairs), floats(s.out_pairs), floats(s.accumulated), s.copy_stream,
+                                        s.mma_scratch.p, options.nano_fp4_terms);
             CUDA_CHECK(cudaEventRecord(s.copy_done[0], s.copy_stream));
             for (int i = 0; i < n; ++i) {
                 if (pending[i].count) { ++P().counters.expert_groups; }

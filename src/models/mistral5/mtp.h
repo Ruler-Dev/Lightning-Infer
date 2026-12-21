@@ -16,6 +16,7 @@ public:
     ~MtpHead();
     void reset();
     // Only the proposal chain is restricted. Target verification always uses all logits.
+    void set_nano_fp4(int terms);
     void set_draft_vocab(std::span<const int> ids);
     // Given h(t) and the committed target token t+1, predict t+2.
     std::int32_t predict(std::span<const float> hidden, std::int32_t token,

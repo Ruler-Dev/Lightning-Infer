@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "ops/linear/gguf/blocks_cuda.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
+#include "ops/linear/nvfp4/nvfp4_residual.cuh"
 
 #include <cuda_fp16.h>
 #include <cstdlib>
@@ -591,6 +592,56 @@ struct NanoWindow {
     DecodeExperts jobs[4];
 };
 
+template<bool Up, int Terms>
+__global__ void pack_window(const __grid_constant__ NanoWindow window, const float* x, unsigned char* packed) {
+    constexpr int cols = Up ? 768 : 4096;
+    const int t = blockIdx.z, e = blockIdx.y;
+    if (e >= window.jobs[t].count) { return; }
+    const int index = Up ? t : t * DecodeExperts::limit + e;
+    const int pair = blockDim.x * blockIdx.x + threadIdx.x;
+    const auto value = reinterpret_cast<const float2*>(x + index * cols)[pair];
+    ops::detail::pack_residual8<Terms>(value, packed + index * (cols * 9 / 2), cols, pair);
+}
+
+template<bool Up, int Terms>
+__global__ void mma_window(const __grid_constant__ NanoWindow window, const unsigned char* packed,
+                           float clamp, float* out) {
+    constexpr int cols = Up ? 768 : 4096, rows = Up ? 4096 : 768;
+    const int t = blockIdx.z, e = blockIdx.y;
+    const auto& job = window.jobs[t];
+    if (e >= job.count) { return; }
+    const int index = t * DecodeExperts::limit + e;
+    constexpr int splits = Up ? 1 : 8;
+    const int base = (blockIdx.x * blockDim.x + threadIdx.x) / (32 * splits) * 16;
+    const auto* w = static_cast<const unsigned char*>(Up ? job.up[e] : job.down[e]);
+    const auto* a = reinterpret_cast<const unsigned*>(w);
+    const auto* x = packed + (Up ? t : index) * (cols * 9 / 2);
+    auto dots = ops::detail::residual8_mma<Terms, splits>(a, a + cols * rows / 8, x, base, cols);
+    if constexpr (!Up) {
+        __shared__ float2 partial[8][8];
+        const int group = (threadIdx.x & 31) / 4;
+        if (!(threadIdx.x & 3)) { partial[threadIdx.x / 32][group] = dots; }
+        __syncthreads();
+        if (threadIdx.x >= 32) { return; }
+#pragma unroll
+        for (int j = 1; j < splits; ++j) {
+            dots.x += partial[j][group].x;
+            dots.y += partial[j][group].y;
+        }
+    }
+    if ((threadIdx.x & 3) != 0) { return; }
+    const float gain = DecodeNano::factor(w);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        float v = (i ? dots.y : dots.x) * gain;
+        if constexpr (Up) {
+            if (clamp > 0) { v = clamp * tanhf(v / clamp); }
+            v = v > 0 ? v * v : 0.f;
+        }
+        out[index * rows + base + (threadIdx.x & 31) / 4 + i * 8] = v;
+    }
+}
+
 template<bool Up>
 __global__ void window_project(const __grid_constant__ NanoWindow window, int latent, int width,
                                float clamp, const float* x, float* out) {
@@ -959,7 +1010,7 @@ void matvec_fp32(const float* weight, int rows, int cols, const float* x, float*
 }
 
 void decode_nano_window(const DecodeExperts* jobs, int tokens, int latent, int width, float clamp,
-                        const float* x, float* hidden, float* rows, float* sum, cudaStream_t stream) {
+                        const float* x, float* hidden, float* rows, float* sum, cudaStream_t stream, void* mma, int terms) {
     if (!jobs || tokens < 1 || tokens > 4 || latent != 768 || width != 4096) {
         throw std::invalid_argument("invalid Nano expert window");
     }
@@ -972,7 +1023,22 @@ void decode_nano_window(const DecodeExperts* jobs, int tokens, int latent, int w
         window.jobs[i] = jobs[i];
         most = std::max(most, jobs[i].count);
     }
-    if (most) {
+    if (most && mma) {
+        auto* packed = static_cast<unsigned char*>(mma);
+        const auto launch = [&]<int Terms>() {
+            pack_window<true, Terms><<<dim3(latent / 256, 1, tokens), 128, 0, stream>>>(window, x, packed);
+            CUDA_CHECK(cudaGetLastError());
+            mma_window<true, Terms><<<dim3(width / 64, most, tokens), 128, 0, stream>>>(window, packed, clamp, hidden);
+            CUDA_CHECK(cudaGetLastError());
+            pack_window<false, Terms><<<dim3(width / 256, most, tokens), 128, 0, stream>>>(window, hidden, packed);
+            CUDA_CHECK(cudaGetLastError());
+            mma_window<false, Terms><<<dim3(latent / 16, most, tokens), 256, 0, stream>>>(window, packed, clamp, rows);
+            CUDA_CHECK(cudaGetLastError());
+        };
+        if (terms == 2) { launch.operator()<2>(); }
+        else if (terms == 8) { launch.operator()<8>(); }
+        else { throw std::invalid_argument("NVFP4 MMA expects 2 or 8 terms"); }
+    } else if (most) {
         window_project<true><<<dim3(width / 8, most, tokens), kThreads, 0, stream>>>(window, latent, width, clamp, x, hidden);
         CUDA_CHECK(cudaGetLastError());
         window_project<false><<<dim3(latent / 8, most, tokens), kThreads, 0, stream>>>(window, latent, width, clamp, hidden, rows);

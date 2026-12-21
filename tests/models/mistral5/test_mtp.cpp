@@ -15,7 +15,7 @@
 #include "models/deepseek_v41/cpu/canonical_team.h"
 #include "models/mistral5/frontend/chat.h"
 #include "models/mistral5/mtp.h"
-#include "draft_window.h"
+#include "models/mistral5/draft_window.h"
 #include "models/mistral5/prompt_lookup.h"
 #include "models/mistral5/program.h"
 #include "models/mistral5/reference/forward.h"

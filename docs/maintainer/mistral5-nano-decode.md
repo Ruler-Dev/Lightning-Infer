@@ -124,3 +124,39 @@ including a small number of unpaired boundary steps. Effective yield
 was around 2.22 versus 2.13 tokens per window. This points to verifier
 latency as the priority. Separate hardware placement from quantization
 in follow-up experiments. Retain the current path as the exact reference.
+
+### Blackwell block-scaled expert experiment
+
+Add `--nano-fp4 2` or `--nano-fp4 8` to the four-row replay.
+Omitting the flag keeps the SIMT path. Resident target and draft experts
+use native E2M1 ? E2M1 with UE4M3 scales. The B columns encode successive
+residuals of the same finite activation vector. This is specific to the
+Nano NVFP4 layout. It does not convert an IQ codebook, Q2_K or BF16 dense
+weights. The Windows sm_120a group-test binary contains
+`OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X`.
+
+With distinct inputs, an empty token and ten jobs on the last token, the
+independent FP64 oracle measured relative L2 0.012808 for two terms and
+4.19e-7 for eight. Tests overwrite all scratch before each call and check
+the activated intermediate too. The earlier uniform-input test could
+reuse stale intermediate values. The timed case remains four rows with
+six jobs, 200 iterations after warmup, in microseconds per window.
+
+| GPU | SIMT | MMA 2 | MMA 8 |
+|---|---:|---:|---:|
+| PRO 4000 | 66.58 | 68.17 | 73.88 |
+| 5080 | 47.59 | 50.69 | 51.30 |
+
+| Turn | Serial tok/s | MTP tok/s | Accepted / offered | Matched |
+|---|---:|---:|---:|---:|
+| Ledger | 25.26 | 33.30 | 1075 / 2915 | 2048 |
+| Rollback | 25.75 | 38.95 | 1157 / 2668 | 2048 |
+| Snapshots | 25.83 | 36.63 | 1081 / 2898 | 2048 |
+
+Two terms generated 6144 tokens in 170.005 s (36.14 tok/s). Cold prefill
+was 961.57 tok/s. Load took 233.86 s, excluded. The previous SIMT replay
+was 37.28 tok/s. Single runs cannot establish a small speed difference.
+The MMA path requires two additional packing launches. Keep it opt-in.
+All ID checks compare against serial at the same precision and placement.
+The two-term path can change the text and expert routing. The oracle
+error is a projection error, not a model quality score.

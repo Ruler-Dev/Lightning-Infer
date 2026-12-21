@@ -146,6 +146,67 @@ int main(int argc, char** argv) try {
     for (int i : {0, 2, 3}) { std::copy(result.begin(), result.end(), expected_window.begin() + i * latent); }
     k::decode_nano_window(jobs, 4, latent, width, 2, all, hidden, rows, sum, nullptr);
     check(sum, expected_window, 3e-6);
+    auto* workspace = upload(std::vector<unsigned char>(k::nano_mma_scratch(4)));
+    // Distinct inputs, a CPU-only token and the very last scratch slot.
+    auto edge = batch;
+    edge.count = k::DecodeExperts::limit;
+    for (int e = 2; e < edge.count; ++e) {
+        edge.up[e] = batch.up[e % 2];
+        edge.down[e] = batch.down[e % 2];
+        edge.scale[e] = batch.scale[e % 2];
+    }
+    k::DecodeExperts mixed[4]{batch, {}, batch, edge};
+    std::copy_n(x.begin() + latent, latent, repeated.begin() + 2 * latent);
+    std::fill_n(repeated.begin() + 2 * latent, 16, 0.f);
+    for (int j = 3 * latent; j < 4 * latent; ++j) { repeated[j] *= -0.5f; }
+    CUDA_CHECK(cudaMemcpy(all, repeated.data(), repeated.size() * sizeof(float), cudaMemcpyHostToDevice));
+    std::fill(expected_window.begin(), expected_window.end(), 0.);
+    std::vector<double> activation[4][2];
+    for (int t : {0, 2, 3}) {
+        for (int e = 0; e < 2; ++e) {
+            std::vector<float> h(width);
+            for (int r = 0; r < width; ++r) {
+                const double v = 2 * std::tanh(up[e].dot(r, latent, repeated.data() + t * latent) / 2);
+                activation[t][e].push_back(v > 0 ? v * v : 0);
+                h[r] = static_cast<float>(activation[t][e].back());
+            }
+            for (int r = 0; r < latent; ++r) {
+                expected_window[t * latent + r] += (mixed[t].count / 2) * double(batch.scale[e]) * down[e].dot(r, width, h.data());
+            }
+        }
+    }
+    for (int terms : {8, 2}) {
+        CUDA_CHECK(cudaMemset(workspace, 0xff, k::nano_mma_scratch(4)));
+        CUDA_CHECK(cudaMemset(hidden, 0xff, 4 * k::DecodeExperts::limit * width * sizeof(float)));
+        CUDA_CHECK(cudaMemset(rows, 0xff, 4 * k::DecodeExperts::limit * latent * sizeof(float)));
+        CUDA_CHECK(cudaMemset(sum, 0xff, 4 * latent * sizeof(float)));
+        k::decode_nano_window(mixed, 4, latent, width, 2, all, hidden, rows, sum, nullptr, workspace, terms);
+        check(sum, expected_window, terms == 8 ? 4e-6 : 0.04);
+        for (int t : {0, 2, 3}) {
+            for (int e = 0; e < mixed[t].count; ++e) {
+                check(hidden + (t * k::DecodeExperts::limit + e) * width, activation[t][e % 2], terms == 8 ? 4e-6 : 0.04);
+            }
+        }
+    }
+    for (int i = 0; i < 4; ++i) { std::copy_n(x.begin(), latent, repeated.begin() + i * latent); }
+    CUDA_CHECK(cudaMemcpy(all, repeated.data(), repeated.size() * sizeof(float), cudaMemcpyHostToDevice));
+    for (int terms : {0, 2, 8}) {
+        cudaEvent_t start, stop;
+        CUDA_CHECK(cudaEventCreate(&start));
+        CUDA_CHECK(cudaEventCreate(&stop));
+        for (int i = -10; i < 200; ++i) {
+            if (!i) { CUDA_CHECK(cudaEventRecord(start)); }
+            k::decode_nano_window(jobs, 4, latent, width, 2, all, hidden, rows, sum, nullptr, terms ? workspace : nullptr, terms);
+        }
+        CUDA_CHECK(cudaEventRecord(stop));
+        CUDA_CHECK(cudaEventSynchronize(stop));
+        float ms = 0;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+        std::cout << (terms ? "MMA " : "SIMT ") << terms << " terms " << ms * 5 << " us/window\n";
+        CUDA_CHECK(cudaEventDestroy(start));
+        CUDA_CHECK(cudaEventDestroy(stop));
+    }
+    CUDA_CHECK(cudaFree(workspace));
     CUDA_CHECK(cudaFree(all));
     CUDA_CHECK(cudaFree(dx));
     CUDA_CHECK(cudaFree(hidden));

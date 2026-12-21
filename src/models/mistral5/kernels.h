@@ -54,8 +54,15 @@ void decode_experts(DecodeExperts jobs, int latent, int width, float clamp, cons
                     float* rows, float* sum, cudaStream_t stream);
 
 // One job list per token. Scratch needs tokens * DecodeExperts::limit rows.
+// MMA requires finite activations, 8-byte aligned x and hidden buffers,
+// and 4-byte aligned packed weights and workspace.
+// Optional per-stream packed residual workspace. The largest operation is
+// the down projection with ten expert vectors of 4096 values per token.
+constexpr std::size_t nano_mma_scratch(int tokens) {
+    return static_cast<std::size_t>(tokens) * DecodeExperts::limit * 4096 * 9 / 2;
+}
 void decode_nano_window(const DecodeExperts* jobs, int tokens, int latent, int width, float clamp,
-                        const float* x, float* hidden, float* rows, float* sum, cudaStream_t stream);
+                        const float* x, float* hidden, float* rows, float* sum, cudaStream_t stream, void* mma = nullptr, int terms = 8);
 
 // ---- Token-batched kernels. Activations are token-major: value d of token t at a[t * pitch + d]
 // (pitch = the vector length where none is given); `tokens` = 1 is the one-token case.
