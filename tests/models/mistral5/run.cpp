@@ -2,7 +2,7 @@
 //   infernix_mistral5_run <model.infernix> --user TEXT [--system TEXT] [--effort none|low|high|max]
 //       [--max-tokens N] [--raw] [--split BLOCK] [--context N] [--cache-gib G0[,G1]]
 //       [--check FILE] [--cpu-experts] [--cpu-workers N] [--host-experts]
-//       [--user-file PATH] [--routes-out FILE] [--placement FILE] [--half-caches]
+//       [--user-file PATH] [--routes-out FILE] [--placement FILE] [--half-caches | --int8-caches]
 // --chat-jsonl PATH: replay each messages array independently, preserving expert residency.
 // --reuse-prefix: checkpoint every replay prompt except its last token, reuse only on exact prefix match.
 // --mtp-window 2|4: Nano greedy speculation with fixed placement. --draft-vocab PATH limits proposals.
@@ -29,6 +29,7 @@
 // --warm N: with --host-experts, up to N experts per device and token move from RAM to the device
 // in place of colder ones.
 // --prefill-tokens N: the prompt is advanced N tokens per pass (batched prefill) instead of one.
+// --int8-caches stores Nano keys, values and index keys as signed bytes with FP32 row scales.
 // --half-caches keeps the attention caches as FP16 rows (half the device memory per context row).
 // --user and --user-file may repeat: the prompts run one after another from an empty context.
 // --host-experts: static residency (devices + process RAM). --placement names a route-count file
@@ -83,7 +84,7 @@ int main(int argc, char** argv) try {
     std::string system, check, routes_out, placement;
     ReasoningEffort effort = ReasoningEffort::None;
     int max_tokens = 32;
-    bool half_caches = false;
+    bool half_caches = false, int8_caches = false;
     bool stripe = false;
     bool mx8 = false, offload = false, local_cache = false, compact_head = false, ram_embedding = false;
     int fp4_terms = 0;
@@ -167,6 +168,7 @@ int main(int argc, char** argv) try {
         else if (flag == "--check") { check = value(); }
         else if (flag == "--max-tokens") { max_tokens = std::stoi(value()); }
         else if (flag == "--raw") { raw = true; }
+        else if (flag == "--int8-caches") { int8_caches = true; }
         else if (flag == "--half-caches") { half_caches = true; }
         else if (flag == "--warm") { warm = static_cast<unsigned>(std::stoul(value())); }
         else if (flag == "--prefill-tokens") { batch = static_cast<unsigned>(std::stoul(value())); }
@@ -199,6 +201,7 @@ int main(int argc, char** argv) try {
         } else { throw std::runtime_error("unknown option " + flag); }
     }
     // Explicit mode 0 keeps the serial CPU/router path for comparisons.
+    if (int8_caches && half_caches) throw std::invalid_argument("select one cache format");
     if (modes.empty()) { modes.push_back(host ? 27 : 0); }
     if (!thresholds.empty() && (!mtp_window || !compact_head || draft_vocab.empty() ||
         (thresholds.size() != 1 && thresholds.size() != modes.size())))
@@ -294,6 +297,7 @@ int main(int argc, char** argv) try {
                   << static_cast<double>(free_bytes) / (1ULL << 30) << " GiB free\n";
     }
     options.half_caches = half_caches;
+    options.int8_caches = int8_caches;
     options.expert_swaps_per_token = warm;
     options.prefill_tokens = batch;
     options.tensor_prefill = !exact_prefill;
@@ -320,7 +324,7 @@ int main(int argc, char** argv) try {
         options.expert_priority = std::move(keys);
     }
     Program program(model, devices, options);
-    std::cerr << "context " << context << " rows (" << (half_caches ? "FP16" : "FP32") << " caches), expert cache "
+    std::cerr << "context " << context << " rows (" << (int8_caches ? "INT8" : half_caches ? "FP16" : "FP32") << " caches), expert cache "
               << static_cast<double>(program.counters().device_cache_bytes) / (1ULL << 30) << " GiB on the devices\n";
     if (host) {
         const auto& made = program.counters();

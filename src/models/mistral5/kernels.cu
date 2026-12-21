@@ -7,6 +7,7 @@
 
 #include <cuda_fp16.h>
 #include <cstdlib>
+#include <type_traits>
 
 #include <algorithm>
 #include <cmath>
@@ -1639,6 +1640,32 @@ void gdp_update(const GdpGeometry& geometry, float* state, const float* q, const
     CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void store_i8_rows(const float* input, signed char* output, int dim) {
+    __shared__ double shared[kThreads];
+    const int d = threadIdx.x;
+    const float value = d < dim ? input[size_t(blockIdx.x) * dim + d] : 0.f;
+    const float scale = float(block_max(shared, fabsf(value)) / 127.0);
+    auto* row = output + size_t(blockIdx.x) * (dim + sizeof(float));
+    if (!d) *reinterpret_cast<float*>(row + dim) = scale;
+    if (d < dim) row[d] = scale ? max(-127, min(127, __float2int_rn(value / scale))) : 0;
+}
+
+void store_int8(const float* x, void* out, int dim, int rows, cudaStream_t stream) {
+    if ((dim != 128 && dim != 256) || rows < 1) throw std::invalid_argument("invalid INT8 cache geometry");
+    store_i8_rows<<<rows, kThreads, 0, stream>>>(x, static_cast<signed char*>(out), dim);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template<class T>
+__device__ __forceinline__ float read_cache(const T* base, long long row, int width, int d) {
+    if constexpr (std::is_same_v<T, signed char>) {
+        const auto* p = base + row * (width + sizeof(float));
+        return float(p[d]) * *reinterpret_cast<const float*>(p + width);
+    } else {
+        return as_float(base[row * width + d]);
+    }
+}
+
 void store_half(const float* x, void* out, int count, cudaStream_t stream) {
     store_half_kernel<<<blocks_for(count), kThreads, 0, stream>>>(x, static_cast<__half*>(out), count);
     CUDA_CHECK(cudaGetLastError());
@@ -1669,11 +1696,11 @@ __global__ void index_scores_batch_kernel(const float* queries, const T* keys, c
     __syncthreads();
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= count) { return; }
-    const T* key = keys + static_cast<long long>(row) * dim;
+
     float dot[FixedHeads ? FixedHeads : kMaxBatchHeads];
     for (int head = 0; head < heads; ++head) { dot[head] = 0.0F; }
     for (int d = 0; d < dim; ++d) {
-        const float value = as_float(key[d]);
+        const float value = read_cache(keys, row, dim, d);
         for (int head = 0; head < heads; ++head) { dot[head] += q[head * dim + d] * value; }
     }
     float score = 0.0F;
@@ -1767,11 +1794,11 @@ __global__ void nano_scores(AttentionBatch a) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= min(a.top_k, a.first_count + t)) { return; }
     const int row = a.selected[t * a.top_k + i];
-    const auto* key = static_cast<const T*>(a.keys) + row * 256;
+    const auto* key = static_cast<const T*>(a.keys);
     const float* query = a.queries + head * 256;
     float sum = 0;
 #pragma unroll 16
-    for (int d = 0; d < 256; ++d) { sum += query[d] * as_float(key[d]); }
+    for (int d = 0; d < 256; ++d) { sum += query[d] * read_cache(key, row, 256, d); }
     a.scores[head * a.top_k + i] = sum * a.scale;
 }
 
@@ -1785,7 +1812,7 @@ __global__ void nano_mix(AttentionBatch a) {
     const float* scores = a.scores + head * a.top_k;
     float sum = 0;
 #pragma unroll 16
-    for (int i = 0; i < used; ++i) { sum += scores[i] * as_float(values[selected[i] * 256 + d]); }
+    for (int i = 0; i < used; ++i) { sum += scores[i] * read_cache(values, selected[i], 256, d); }
     a.out[head * 256 + d] = sum;
 }
 
@@ -1804,11 +1831,11 @@ __global__ void attention_scores_batch_kernel(const float* queries, const T* key
     __syncthreads();
     const int index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= used) { return; }
-    const T* key = keys + static_cast<long long>(selected[static_cast<long long>(token) * top_k + index]) * key_dim;
+    const int key_row = selected[static_cast<long long>(token) * top_k + index];
     float dot[kMaxBatchHeads];
     for (int head = 0; head < heads; ++head) { dot[head] = 0.0F; }
     for (int d = 0; d < key_dim; ++d) {
-        const float value = as_float(key[d]);
+        const float value = read_cache(keys, key_row, key_dim, d);
         for (int head = 0; head < heads; ++head) { dot[head] += q[head * key_dim + d] * value; }
     }
     for (int head = 0; head < heads; ++head) {
@@ -1858,7 +1885,7 @@ __global__ void attention_mix_batch_kernel(const float* weights, const T* values
         __syncthreads();
         if (d < value_dim) {
             for (int r = 0; r < tile; ++r) {
-                const float value = as_float(values[static_cast<long long>(rows[r]) * value_dim + d]);
+                const float value = read_cache(values, rows[r], value_dim, d);
                 for (int head = 0; head < heads; ++head) { sum[head] += w[head * kTile + r] * value; }
             }
         }
@@ -2007,7 +2034,7 @@ __global__ void __launch_bounds__(128) attention_scores_tc_kernel(const float* q
     const int lr = tid >> 1, lh = tid & 1;
     const bool row_ok = r0 + lr < used, col_ok = lr < heads;
     const long long key_row = row_ok ? selected[static_cast<long long>(token) * top_k + r0 + lr] : 0;
-    const T* krow           = keys + key_row * key_dim + lh * 32;
+
     const float* qrow       = queries + (static_cast<long long>(token) * heads + (col_ok ? lr : 0)) * key_dim + lh * 32;
     float acc[2][2][4];
 #pragma unroll
@@ -2017,7 +2044,14 @@ __global__ void __launch_bounds__(128) attention_scores_tc_kernel(const float* q
     }
     for (int k0 = 0; k0 < key_dim; k0 += 64) {
         uint4 a[4], b[4];
-        load_half32(krow + k0, row_ok, a);
+        if constexpr (std::is_same_v<T, signed char>) {
+            __half* target = reinterpret_cast<__half*>(a);
+#pragma unroll
+            for (int j = 0; j < 32; ++j)
+                target[j] = __float2half_rn(row_ok ? read_cache(keys, key_row, key_dim, k0 + lh*32 + j) : 0.f);
+        } else {
+            load_half32(keys + key_row * key_dim + lh * 32 + k0, row_ok, a);
+        }
         if (lr < 32) { load_half32(qrow + k0, col_ok, b); }
         __syncthreads();
         uint4* da = reinterpret_cast<uint4*>(sa + lr * kQ8Ld + lh * 32);
@@ -2095,9 +2129,9 @@ __global__ void __launch_bounds__(128) attention_mix_tc_kernel(const float* weig
                 target[i] = __floats2half2_rn(u, v);
             }
             const bool ok = k0 + r < used;
-            const T* row  = values + static_cast<long long>(ok ? pick[k0 + r] : 0) * value_dim;
+            const int row = ok ? pick[k0 + r] : 0;
             for (int d = part * 128; d < part * 128 + 128; ++d) {
-                sb[d * kQ8Ld + r] = __float2half_rn(ok && d < value_dim ? cache_value(row + d) : 0.0F);
+                sb[d * kQ8Ld + r] = __float2half_rn(ok && d < value_dim ? read_cache(values, row, value_dim, d) : 0.0F);
             }
         }
         __syncthreads();
@@ -2140,6 +2174,9 @@ __global__ void __launch_bounds__(128) attention_mix_tc_kernel(const float* weig
 } // namespace
 
 void attention_tokens(const AttentionBatch& a, cudaStream_t stream) {
+    if (a.int8 && (a.half || a.index_heads != 4 || a.index_dim != 128 ||
+                   a.key_dim != 256 || a.value_dim != 256 || a.heads != 16))
+        throw std::invalid_argument("INT8 attention requires Nano geometry");
     if (a.heads > kMaxBatchHeads || a.index_heads > kMaxBatchHeads) {
         throw std::runtime_error("mistral5 attention: more heads than the batched kernels hold");
     }
@@ -2161,7 +2198,11 @@ void attention_tokens(const AttentionBatch& a, cudaStream_t stream) {
     } else if (last > a.top_k) {
         const dim3 grid(blocks_for(last), a.tokens);
         const std::size_t shared = static_cast<std::size_t>(a.index_heads) * (a.index_dim + 1) * sizeof(float);
-        if (a.nano_window && a.index_heads == 4 && a.half) {
+        if (a.int8) {
+            index_scores_batch_kernel<signed char, 4><<<grid, kThreads, shared, stream>>>(
+                a.index_queries, static_cast<const signed char*>(a.index_keys), a.index_weights, a.index_heads, a.index_dim,
+                a.first_count, a.index_scale, a.index_scores, a.index_pitch);
+        } else if (a.nano_window && a.index_heads == 4 && a.half) {
             index_scores_batch_kernel<__half, 4><<<grid, kThreads, shared, stream>>>(
                 a.index_queries, static_cast<const __half*>(a.index_keys), a.index_weights, a.index_heads, a.index_dim,
                 a.first_count, a.index_scale, a.index_scores, a.index_pitch);
@@ -2181,7 +2222,11 @@ void attention_tokens(const AttentionBatch& a, cudaStream_t stream) {
     const int used = last < a.top_k ? last : a.top_k;
     if (tensor) {
         const dim3 tiles((used + 63) / 64, a.tokens);
-        if (a.half) {
+        if (a.int8) {
+            attention_scores_tc_kernel<signed char><<<tiles, 128, 0, stream>>>(
+                a.queries, static_cast<const signed char*>(a.keys), a.selected, a.top_k, a.first_count, a.heads, a.key_dim,
+                a.scale, a.scores);
+        } else if (a.half) {
             attention_scores_tc_kernel<__half><<<tiles, 128, 0, stream>>>(
                 a.queries, static_cast<const __half*>(a.keys), a.selected, a.top_k, a.first_count, a.heads, a.key_dim,
                 a.scale, a.scores);
@@ -2194,7 +2239,11 @@ void attention_tokens(const AttentionBatch& a, cudaStream_t stream) {
         attention_normalize_kernel<<<dim3(a.heads, a.tokens), kThreads, 0, stream>>>(a.scores, a.top_k, a.first_count,
                                                                                     a.heads);
         CUDA_CHECK(cudaGetLastError());
-        if (a.half) {
+        if (a.int8) {
+            attention_mix_tc_kernel<signed char><<<a.tokens, 128, 0, stream>>>(
+                a.scores, static_cast<const signed char*>(a.values), a.selected, a.top_k, a.first_count, a.heads, a.value_dim,
+                a.out);
+        } else if (a.half) {
             attention_mix_tc_kernel<__half><<<a.tokens, 128, 0, stream>>>(
                 a.scores, static_cast<const __half*>(a.values), a.selected, a.top_k, a.first_count, a.heads, a.value_dim,
                 a.out);
@@ -2216,13 +2265,18 @@ void attention_tokens(const AttentionBatch& a, cudaStream_t stream) {
             nano_mix<T><<<dim3(4, 16, a.tokens), 64, 0, stream>>>(a);
             CUDA_CHECK(cudaGetLastError());
         };
-        if (a.half) { launch.operator()<__half>(); }
+        if (a.int8) { launch.operator()<signed char>(); }
+        else if (a.half) { launch.operator()<__half>(); }
         else { launch.operator()<float>(); }
         return;
     }
     const dim3 score_grid(blocks_for(used), a.tokens);
     const std::size_t shared = static_cast<std::size_t>(a.heads) * a.key_dim * sizeof(float);
-    if (a.half) {
+    if (a.int8) {
+        attention_scores_batch_kernel<signed char><<<score_grid, kThreads, shared, stream>>>(
+            a.queries, static_cast<const signed char*>(a.keys), a.selected, a.top_k, a.first_count, a.heads, a.key_dim,
+            a.scale, a.scores);
+    } else if (a.half) {
         attention_scores_batch_kernel<__half><<<score_grid, kThreads, shared, stream>>>(
             a.queries, static_cast<const __half*>(a.keys), a.selected, a.top_k, a.first_count, a.heads, a.key_dim,
             a.scale, a.scores);
@@ -2235,7 +2289,10 @@ void attention_tokens(const AttentionBatch& a, cudaStream_t stream) {
     attention_normalize_kernel<<<dim3(a.heads, a.tokens), kThreads, 0, stream>>>(a.scores, a.top_k, a.first_count, a.heads);
     CUDA_CHECK(cudaGetLastError());
     const dim3 mix_grid(blocks_for(a.value_dim), a.tokens);
-    if (a.half) {
+    if (a.int8) {
+        attention_mix_batch_kernel<signed char><<<mix_grid, kThreads, 0, stream>>>(
+            a.scores, static_cast<const signed char*>(a.values), a.selected, a.top_k, a.first_count, a.heads, a.value_dim, a.out);
+    } else if (a.half) {
         attention_mix_batch_kernel<__half><<<mix_grid, kThreads, 0, stream>>>(
             a.scores, static_cast<const __half*>(a.values), a.selected, a.top_k, a.first_count, a.heads, a.value_dim, a.out);
     } else {

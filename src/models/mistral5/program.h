@@ -76,6 +76,7 @@ struct ProgramOptions {
     // Attention keys, values and index keys kept as FP16 rows instead of FP32: 15.4 KB instead
     // of 30.7 KB of device memory per context row on Flash.
     bool half_caches = false;
+    bool int8_caches = false; // Nano only, mutually exclusive with half_caches
     // Host-RAM tier: once a segment's device cache is full, further experts are computed on the
     // CPU straight from the mapped GGUF (AVX2 lane) instead of evicting and uploading.
     // Synchronise around every projection and report time per kind (slow; diagnosis only).

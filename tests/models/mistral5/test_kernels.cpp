@@ -238,7 +238,7 @@ bool check_decode_experts(int count, int latent, int width, float clamp) {
 
 // The batched attention at Flash's geometry: tensor-core forms against the FP32 ones, and the
 // FP32 selection against a host top-k.
-bool check_attention(bool half, int first_count, int tokens, std::mt19937_64& rng, bool nano = false) {
+bool check_attention(bool half, int first_count, int tokens, std::mt19937_64& rng, bool nano = false, bool int8 = false, bool tc8 = false) {
     const int heads = nano ? 16 : 32, key_dim = 256, value_dim = 256, index_heads = nano ? 4 : 8, index_dim = 128, top_k = 2048;
     const int rows = first_count + tokens - 1;
     std::normal_distribution<float> normal(0.0F, 1.0F);
@@ -253,9 +253,36 @@ bool check_attention(bool half, int first_count, int tokens, std::mt19937_64& rn
         if (host) { CUDA_CHECK(cudaMemcpy(p, host, bytes, cudaMemcpyHostToDevice)); }
         return p;
     };
+    std::vector<std::vector<float>> reference;
     const auto cache = [&](std::size_t count, float scale) {
-        const auto values = filled(count, scale);
+        auto values = filled(count, scale);
+        if (int8) std::fill_n(values.begin(), count / rows, 0.f);
         void* fp32        = device(values.data(), count * 4);
+        if (int8) {
+            const int dim = int(count / rows);
+            const size_t stride = dim + sizeof(float);
+            void* packed = device(nullptr, stride * rows);
+            kernels::store_int8(static_cast<float*>(fp32), packed, dim, 1, nullptr);
+            kernels::store_int8(static_cast<float*>(fp32) + dim, static_cast<char*>(packed) + stride, dim, rows - 1, nullptr);
+            std::vector<signed char> host(stride * rows);
+            CUDA_CHECK(cudaMemcpy(host.data(), packed, host.size(), cudaMemcpyDeviceToHost));
+            for (int r = 0; r < rows; ++r) {
+                double peak = 0;
+                for (int d = 0; d < dim; ++d) peak = std::max(peak, std::abs(double(values[r*dim+d])));
+                float factor;
+                std::memcpy(&factor, host.data() + r*stride + dim, sizeof(float));
+                if (factor != float(peak / 127.0)) throw std::runtime_error("INT8 row scale");
+                for (int d = 0; d < dim; ++d) {
+                    const double decoded = double(host[r*stride+d]) * factor;
+                    if (!(std::abs(decoded - values[r*dim+d]) <= factor * 0.50002))
+                        throw std::runtime_error("INT8 cache reconstruction");
+                    values[r*dim+d] = float(decoded);
+                }
+            }
+            reference.push_back(std::move(values));
+            CUDA_CHECK(cudaFree(fp32));
+            return packed;
+        }
         if (!half) { return fp32; }
         void* fp16 = device(nullptr, count * 2);
         kernels::store_half(static_cast<float*>(fp32), fp16, static_cast<int>(count), nullptr);
@@ -272,6 +299,7 @@ bool check_attention(bool half, int first_count, int tokens, std::mt19937_64& rn
     batch.queries       = static_cast<float*>(device(queries.data(), queries.size() * 4));
     batch.index_queries = static_cast<float*>(device(index_queries.data(), index_queries.size() * 4));
     batch.index_weights = static_cast<float*>(device(index_weights.data(), index_weights.size() * 4));
+    batch.int8 = int8;
     batch.half = half, batch.heads = heads, batch.key_dim = key_dim, batch.value_dim = value_dim;
     batch.index_heads = index_heads, batch.index_dim = index_dim, batch.top_k = top_k;
     batch.first_count = first_count, batch.tokens = tokens;
@@ -285,7 +313,7 @@ bool check_attention(bool half, int first_count, int tokens, std::mt19937_64& rn
     std::vector<std::int32_t> selected[2];
     double micro[2] = {};
     for (int which = 0; which < 2; ++which) {
-        batch.tensor = !nano && which == 1;
+        batch.tensor = (!nano || tc8) && which == 1;
         batch.nano_window = nano && which == 1;
         CUDA_CHECK(cudaMemset(batch.out, 0xff, std::size_t(tokens) * heads * value_dim * 4));
         kernels::attention_tokens(batch, nullptr);
@@ -300,12 +328,27 @@ bool check_attention(bool half, int first_count, int tokens, std::mt19937_64& rn
         if (which == 0) { CUDA_CHECK(cudaMemcpy(scores.data(), batch.index_scores, scores.size() * 4, cudaMemcpyDeviceToHost)); }
     }
     if (nano) {
-        if (out[0] != out[1]) { throw std::runtime_error("Nano attention changed FP32 results"); }
+        if (!tc8 && out[0] != out[1]) { throw std::runtime_error("Nano attention changed FP32 results"); }
         // Independent double precision attention for the chosen rows of the first head.
         if (!half) {
             std::vector<float> keys(rows * key_dim), values(rows * value_dim);
-            CUDA_CHECK(cudaMemcpy(keys.data(), batch.keys, keys.size() * 4, cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(values.data(), batch.values, values.size() * 4, cudaMemcpyDeviceToHost));
+            if (int8) {
+                keys = reference[0];
+                values = reference[1];
+                if (rows > top_k) for (int r = 0; r < rows; ++r) {
+                    double score = 0;
+                    for (int h = 0; h < index_heads; ++h) {
+                        double dot = 0;
+                        for (int d = 0; d < index_dim; ++d)
+                            dot += double(index_queries[((tokens-1)*index_heads+h)*index_dim+d]) * reference[2][r*index_dim+d];
+                        score += std::max(0.0, dot) * index_weights[(tokens-1)*index_heads+h] * batch.index_scale;
+                    }
+                    if (!(std::abs(score - scores[(tokens-1)*rows+r]) < 1e-5)) throw std::runtime_error("INT8 index score");
+                }
+            } else {
+                CUDA_CHECK(cudaMemcpy(keys.data(), batch.keys, keys.size() * 4, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(values.data(), batch.values, values.size() * 4, cudaMemcpyDeviceToHost));
+            }
             for (int t = 0; t < tokens; ++t) {
                 std::vector<double> sum(value_dim);
                 double denominator = 0;
@@ -321,7 +364,7 @@ bool check_attention(bool half, int first_count, int tokens, std::mt19937_64& rn
                     for (int d = 0; d < value_dim; ++d) { sum[d] += w * values[row * value_dim + d]; }
                 }
                 for (int d = 0; d < value_dim; ++d) {
-                    if (!(std::abs(sum[d] / denominator - out[1][t * heads * value_dim + d]) < 2e-6)) {
+                    if (!(std::abs(sum[d] / denominator - out[tc8 ? 0 : 1][t * heads * value_dim + d]) < 2e-6)) {
                         throw std::runtime_error("Nano attention FP64 mismatch");
                     }
                 }
@@ -358,7 +401,7 @@ bool check_attention(bool half, int first_count, int tokens, std::mt19937_64& rn
     for (const float* p : {batch.queries, batch.index_queries, batch.index_weights}) { CUDA_CHECK(cudaFree(const_cast<float*>(p))); }
     for (float* p : {batch.index_scores, batch.scores, batch.out}) { CUDA_CHECK(cudaFree(p)); }
     CUDA_CHECK(cudaFree(batch.selected));
-    std::cout << "attention " << (half ? "FP16" : "FP32") << " caches, rows " << first_count << "+" << tokens
+    std::cout << "attention " << (int8 ? "INT8" : half ? "FP16" : "FP32") << " caches, rows " << first_count << "+" << tokens
               << ": selection errors " << wrong << ", tensor picks moved " << moved << " of " << picked
               << ", tensor output " << relative << " relative; FP32 " << micro[0] / tokens << (nano ? " us/token, window " : " us/token, tensor ")
               << micro[1] / tokens << " us/token\n";
@@ -631,6 +674,9 @@ int main(int argc, char** argv) try {
         ok = check_attention(false, 2047, n, rng, true) && ok;
         ok = check_attention(true, 12288, n, rng, true) && ok;
     }
+    auto cache_rng = rng;
+    for (int n : {1, 2, 3, 4}) ok = check_attention(false, 12288, n, cache_rng, true, true) && ok;
+    ok = check_attention(false, 2047, 16, cache_rng, true, true, true) && ok;
     if (argc > 2 && std::string(argv[2]) == "windows") { return ok ? 0 : 1; }
     // Flash: square projections, mixer keys, hidden up/down, latent maps, a slice of the head,
     // and an odd block count (falls back to one warp per row).

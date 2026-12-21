@@ -150,6 +150,8 @@ void gdp_update_reference(const GdpGeometry& geometry, float* state, const float
 
 // The attention caches (keys, values, index keys) hold FP32 rows, or FP16 rows when `half`.
 // out[d] = fp16(x[d])
+// Nano INT8 rows contain dim signed bytes followed by a float scale.
+void store_int8(const float* x, void* out, int dim, int rows, cudaStream_t stream);
 void store_half(const float* x, void* out, int count, cudaStream_t stream);
 // scores[j] = sum_h relu(q[h] . keys[j]) * weights[h] * scale, j < rows.
 // One launch set for `tokens` consecutive tokens: token t attends to rows [0, first_count + t) of
@@ -164,6 +166,7 @@ struct AttentionBatch {
     const void* index_keys = nullptr;     // [rows][index_dim]
     const float* index_weights = nullptr; // [tokens][index_heads]
     bool half = false;
+    bool int8 = false;
     bool nano_window = false; // distribute short Nano attention across heads
     bool tensor = false; // tensor-core products on binary16 operands where the shapes allow
     int heads = 0, key_dim = 0, value_dim = 0, index_heads = 0, index_dim = 0, top_k = 0;

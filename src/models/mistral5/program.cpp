@@ -629,6 +629,10 @@ struct Program::Impl {
 
     Impl(const Model& model_, std::span<DeviceContext* const> devices, ProgramOptions options_)
         : model(model_), c(model_.config()), options(options_), capacity(std::max<std::uint32_t>(1, options_.prefill_tokens)) {
+        if (options.int8_caches && (!model.nano() || options.half_caches || c.attention.key_length != 256 ||
+                                    c.attention.value_length != 256 || c.index.head_dim != 128 ||
+                                    c.index.heads != 4 || c.attention.heads != 16))
+            throw std::invalid_argument("INT8 caches require Nano geometry and no FP16 cache flag");
         if (options.nano_fp4_terms && (!model.nano() || (options.nano_fp4_terms != 2 && options.nano_fp4_terms != 8))) {
             throw std::invalid_argument("Nano MMA requires NVFP4 and 2 or 8 terms");
         }
@@ -760,12 +764,14 @@ struct Program::Impl {
                         b.after_first = DeviceBuffer((max_window() - 1) * (b.state.bytes + b.query_history.bytes + b.key_history.bytes + b.value_history.bytes));
                     }
                 } else if (c.blocks[block].mixer == Mixer::Attention) {
-                    // Rows are FP32, or FP16 (half the bytes) with half_caches.
-                    const std::size_t rows = options.half_caches ? (std::size_t{options.max_context} + 1) / 2
-                                                                 : options.max_context;
-                    b.keys       = zeroed(rows * c.attention.key_length);
-                    b.values     = zeroed(rows * c.attention.value_length);
-                    b.index_keys = zeroed(rows * c.index.head_dim);
+                    const auto cache = [&](size_t dim) {
+                        const size_t rows = options.max_context;
+                        if (options.int8_caches) return zeroed(rows * (dim + sizeof(float)) / sizeof(float));
+                        return zeroed((options.half_caches ? (rows + 1) / 2 : rows) * dim);
+                    };
+                    b.keys = cache(c.attention.key_length);
+                    b.values = cache(c.attention.value_length);
+                    b.index_keys = cache(c.index.head_dim);
                 }
             }
             // The expert cache comes last, so "all free" sees what the context already took.
@@ -1074,12 +1080,15 @@ struct Program::Impl {
             return static_cast<std::byte*>(cache.p) + row * length * (half ? 2 : 4);
         };
         const auto keep = [&](DeviceBuffer& scratch, DeviceBuffer& cache, std::size_t length) {
-            if (half) {
+            if (options.int8_caches) {
+                auto* dst = static_cast<std::byte*>(cache.p) + size_t(row) * (length + sizeof(float));
+                kernels::store_int8(floats(scratch), dst, static_cast<int>(length), P().T, s.stream);
+            } else if (half) {
                 kernels::store_half(floats(scratch), row_of(cache, length), static_cast<int>(length) * P().T, s.stream);
             }
         };
         const auto target = [&](DeviceBuffer& scratch, DeviceBuffer& cache, std::size_t length) {
-            return half ? floats(scratch) : reinterpret_cast<float*>(row_of(cache, length));
+            return (half || options.int8_caches) ? floats(scratch) : reinterpret_cast<float*>(row_of(cache, length));
         };
         project(s, p + "query", floats(s.x), floats(s.attention_query));
         project(s, p + "key", floats(s.x), target(s.row_key, b.keys, a.key_length));
@@ -1099,6 +1108,7 @@ struct Program::Impl {
         // Each token attends to the rows up to its own; a few launches serve a chunk of tokens.
         kernels::AttentionBatch batch;
         batch.keys = b.keys.p, batch.values = b.values.p, batch.index_keys = b.index_keys.p, batch.half = half;
+        batch.int8 = options.int8_caches;
         batch.nano_window = model.nano() && P().T <= 4;
         batch.tensor = !verifying && options.tensor_prefill && P().T >= 4 && (tc_parts & 4);
         batch.heads = static_cast<int>(a.heads), batch.key_dim = static_cast<int>(a.key_length);

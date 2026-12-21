@@ -569,3 +569,30 @@ attributed solely to the context setting.
 Exit 0. All 6144 IDs matched serial with this placement. Decode took
 110.5039 s (55.60 tok/s). This tests allocation of the 1M window and
 decode with about 12k prompt tokens, not a fully populated 1M history.
+
+### INT8 KV cache at 1,048,576 configured rows
+
+The opt-in `--int8-caches` format stores each Nano key, value and index
+key with a separate FP32 scale (maximum absolute value divided by 127)
+and signed bytes. A zero row has scale and codes zero. The eight blocks
+use 5.09375 GiB for these caches. The MTP predictor retains its own
+history. Quantizing the target cache can change greedy IDs relative to FP16.
+Independent host checks cover reconstruction, index scores and attention.
+The AVX2, dense, grouped and mini program regression checks passed.
+
+Start with the 24k fresh-process command. Set context to 1048576,
+use `--int8-caches` instead of `--half-caches`, drop the local slot limit,
+set prefill to 256 and span to 4096. This restores the 5080 dense and
+PRO expert topology, mode 238227. It changes several variables compared
+to the split FP16 run. Resident experts occupied 21.48 GiB on GPU and
+25.77 GiB on host. Model load took 95.24 s.
+
+| Turn | Fresh tokens | Prefill tok/s | Adaptive tok/s | Serial tok/s |
+|---|---:|---:|---:|---:|
+| Ledger | 11866 | 567.48 | 82.29 | 33.92 |
+| Rollback | 533 | 262.21 | 80.09 | 34.40 |
+| Snapshots | 536 | 267.76 | 82.70 | 33.63 |
+
+Exit 0. 6144 IDs matched the serial INT8 target. Aggregate decode was
+81.68 tok/s in 75.2229 s. First prefill was slower than split FP16
+(862.41 tok/s). This is the short replay with a large allocation.
