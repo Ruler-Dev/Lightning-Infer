@@ -823,7 +823,19 @@ struct Program::Impl {
                         std::fprintf(stderr, "Nano local experts: %zu slots on device %d\n", extra, s.device);
                     }
                 }
-                for (std::size_t slot = slots; slot-- > 0;) { s.free_slots.push_back(slot); }
+                if (options.nano_stripe_cache && s.local_pool.p) {
+                    // Distribute the frequency-ranked list in proportion to capacity.
+                    // Identical resident set. Only the GPU serving each slot changes.
+                    const size_t extra = slots - s.local_begin;
+                    size_t remote = 0, local = 0;
+                    for (size_t rank = 0; rank < slots; ++rank) {
+                        const bool on_dense = (rank+1) * extra / slots > local;
+                        s.free_slots.push_back(on_dense ? s.local_begin + local++ : remote++);
+                    }
+                    std::reverse(s.free_slots.begin(), s.free_slots.end());
+                } else {
+                    for (std::size_t slot = slots; slot-- > 0;) { s.free_slots.push_back(slot); }
+                }
                 P().counters.device_cache_bytes += slots * slot_bytes();
             }
         }

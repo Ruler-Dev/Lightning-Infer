@@ -78,6 +78,7 @@ int main(int argc, char** argv) try {
     ReasoningEffort effort = ReasoningEffort::None;
     int max_tokens = 32;
     bool half_caches = false;
+    bool stripe = false;
     bool mx8 = false, offload = false, local_cache = false, compact_head = false;
     int fp4_terms = 0;
     int lookup_min = 0;
@@ -106,6 +107,7 @@ int main(int argc, char** argv) try {
         };
         if (flag == "--user") { users.push_back(value()); }
         else if (flag == "--compact-head") { compact_head = true; }
+        else if (flag == "--stripe-cache") { stripe = local_cache = offload = true; }
         else if (flag == "--nano-dual-cache") { local_cache = offload = true; }
         else if (flag == "--nano-offload") { offload = true; }
         else if (flag == "--nano-mx8") { mx8 = true; }
@@ -251,6 +253,7 @@ int main(int argc, char** argv) try {
     options.paired_verification = mtp_window != 0;
     if (offload) options.nano_expert_device = 0;
     options.nano_local_cache = local_cache;
+    options.nano_stripe_cache = stripe;
     options.nano_fp4_terms = fp4_terms;
     options.overlap_nano_experts = overlap_nano;
     options.four_row_verification = mtp_window == 4;

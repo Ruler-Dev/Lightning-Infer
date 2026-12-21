@@ -312,6 +312,18 @@ struct MtpHead::Impl {
         rms(x, "text/mtp/head_norm", norm, d);
         if (shortlist && !draft_ids.empty()) {
             kernels::nano_dense(draft_matrix.p, static_cast<int>(draft_ids.size()), d, norm, vocab, 1, stream);
+            if (!model.host_head().empty()) {
+                // raw is dead after the input projection. The original shortlist order
+                // breaks ties, exactly as with max_element on the host.
+                auto* pick = reinterpret_cast<int*>(raw);
+                kernels::nano_pick(vocab, static_cast<int>(draft_ids.size()), 1, pick, stream);
+                int id = -1;
+                CUDA_CHECK(cudaMemcpyAsync(&id, pick, sizeof(id), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                if (static_cast<size_t>(id) >= draft_ids.size()) throw std::runtime_error("invalid Nano draft pick");
+                ++position;
+                return draft_ids[id];
+            }
             CUDA_CHECK(cudaMemcpyAsync(logits.data(), vocab, draft_ids.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
             ++position;

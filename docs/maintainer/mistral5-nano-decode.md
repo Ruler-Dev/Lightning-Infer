@@ -372,3 +372,22 @@ Mapped verification reads the pinned router inputs via the SMs and writes
 the final weighted expert sums directly into the pinned result. A stream
 join still fences the reader. These are short diagnostic medians in tok/s,
 not serial equivalence checks. The first baseline trial includes graph setup.
+
+### Proportional placement and draft argmax
+
+Replace --nano-dual-cache with --stripe-cache, retain --compact-head,
+--lookup-min 6 and --decode-mode 8851. The frequency-ordered slots
+are distributed in proportion to each GPU's capacity. On the compact
+path the draft head now returns one ID instead of 32,768 floats.
+The target still covers the full vocabulary.
+
+| Turn | CPU experts/window | Serial tok/s | MTP tok/s | Matched |
+|---|---:|---:|---:|---:|
+| Ledger | 73.41 | 41.50 | 83.74 | 2048 |
+| Rollback | 73.61 | 41.53 | 83.65 | 2048 |
+| Snapshots | 66.85 | 41.68 | 82.97 | 2048 |
+
+Total 6144 in 73.6235 s, 83.45 tok/s, exit 0. First prefill 833.61
+tok/s. The run used 1385 local expert slots and 26.01 GiB total.
+Placement, draft selection implementation and cache capacity changed
+together. The timing does not isolate a gain from striping.
