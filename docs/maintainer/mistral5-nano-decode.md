@@ -215,3 +215,37 @@ and proposals 8.07 s. At the same yield of 2.22 tokens/window the
 100 tok/s target needs 22.2 ms/window including drafts, compared with
 43.3 ms measured here. No loss of greedy parity in this replay. The
 benchmark uses the default SIMT experts without the residual MMA flag.
+
+## Native MXFP8 experiment (SM120, CLI only)
+
+Pass `--nano-mx8` to the Nano runner. The checkpoint, the server and the default
+BF16 path are unchanged. During load the runner packs large BF16 block matrices
+into E4M3 fragments with one UE8M0 scale per 32 weights. For windows of 1?4
+tokens each activation uses a high part and a separately scaled residual.
+One m16n8k32 instruction covers all four token pairs. Long prefill stages the
+quantized weights in a reusable BF16 buffer (72 MiB per device). The original
+BF16 output head remains available for MTP draft vocabulary gathering. A
+separate 792 MiB packed head handles short target windows. The routed experts
+still use NVFP4 weights with the default SIMT path.
+
+The dense test checks packed products against independent FP64 dots on the
+original BF16 data. Relative L2 was 2.33?2.58% on both GPUs, including
+per-row/per-tile range changes, zero rows and zero activation blocks. This
+is lossy. Greedy matches below compare MTP to serial **within the same
+precision**. They do not establish parity to BF16 or assess coding quality.
+
+Four-token dense microbenchmark, 50 iterations per kernel. Effective GB/s
+uses original BF16 weight bytes, not measured physical memory traffic.
+
+| GPU | BF16 mode 1 | MXFP8 | Ratio |
+|---|---:|---:|---:|
+| PRO 4000 | 580.4 | 878.5 | 1.51x |
+| RTX 5080 | 845.5 | 1588.5 | 1.88x |
+
+A discarded pilot kept all BF16 originals too. The extra 4051 MiB forced
+a 12+3 GiB expert budget. It managed only 45.65, 41.24 and 44.57 tok/s
+over three 256-token turns. With packed blocks replacing the originals and
+the usual 14+5 GiB expert budget, three 512-token turns reached 54.36, 53.64
+and 54.71 tok/s (1536 tokens in 28.322 s, 54.23 tok/s). All 1536 IDs
+matched serial. Different lengths and prefill precision prevent attributing
+that difference solely to expert residency.

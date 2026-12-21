@@ -6,6 +6,7 @@
 // --chat-jsonl PATH: replay each messages array independently, preserving expert residency.
 // --reuse-prefix: checkpoint every replay prompt except its last token, reuse only on exact prefix match.
 // --mtp-window 2|4: Nano greedy speculation with fixed placement. --draft-vocab PATH limits proposals.
+// --nano-mx8: experimental lossy MXFP8 for large Nano block projections and decode head.
 // --mtp-check runs a separate serial comparison after every trial. --overlap-nano uses the transfer stream.
 // --bench-span N (repeatable): interleave --repeat trials per span before the ordinary run.
 // --decode-mode M (repeatable, default 27 for --host-experts, 0 otherwise): mask 1 overlap CPU, 2 pinned router and partial sort,
@@ -71,6 +72,7 @@ int main(int argc, char** argv) try {
     ReasoningEffort effort = ReasoningEffort::None;
     int max_tokens = 32;
     bool half_caches = false;
+    bool mx8 = false;
     int fp4_terms = 0;
     int mtp_window = 0;
     bool check_mtp = false;
@@ -96,6 +98,7 @@ int main(int argc, char** argv) try {
             return std::string(argv[++index]);
         };
         if (flag == "--user") { users.push_back(value()); }
+        else if (flag == "--nano-mx8") { mx8 = true; }
         else if (flag == "--nano-fp4") { fp4_terms = std::stoi(value()); }
         else if (flag == "--mtp-window") { mtp_window = std::stoi(value()); }
         else if (flag == "--mtp-check") { check_mtp = true; }
@@ -217,7 +220,7 @@ int main(int argc, char** argv) try {
          !check.empty() || !routes_out.empty() || max_tokens < 1 || !bench_spans.empty() || (check_mtp && decode_repeat != 1))) {
         throw std::invalid_argument("MTP needs --mtp-window 2 or 4, batched prefill and fixed host experts");
     }
-    const Model model(argv[1], devices, ends, mtp_window != 0);
+    const Model model(argv[1], devices, ends, mtp_window != 0, mx8);
     std::unique_ptr<MtpHead> predictor;
     if (mtp_window) {
         if (!model.nano()) { throw std::invalid_argument("MTP replay requires Nano"); }
@@ -459,6 +462,18 @@ int main(int argc, char** argv) try {
                 std::cerr << "MTP windows " << stats.pairs << " accepted " << stats.accepted << "/" << stats.offered
                           << " draft ms " << stats.predict_ms << " verify ms " << stats.verify_ms
                           << " advance ms " << stats.advance_ms << std::endl;
+            }
+            if (predictor && stats.pairs) {
+                // Capture before the serial oracle changes counters. Includes initial/final
+                // single-token steps, normalized over speculative windows. Timers overlap.
+                const auto& now = program.counters();
+                const double ms = 1000.0 / stats.pairs;
+                std::cerr << "MTP per window: CPU experts " << double(now.cpu_experts-before.cpu_experts)/stats.pairs
+                          << ", CPU ms " << ms*(now.cpu_seconds-before.cpu_seconds)
+                          << ", join ms " << ms*(now.cpu_join_seconds-before.cpu_join_seconds)
+                          << ", router wait ms " << ms*(now.route_wait_seconds-before.route_wait_seconds)
+                          << ", first ms " << ms*(stage_time("wall: first segment")-first)
+                          << ", later ms " << ms*(stage_time("wall: later segment")-later) << '\n';
             }
             if (check_mtp) {
                 program.restore_prefix();

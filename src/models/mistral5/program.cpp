@@ -231,6 +231,8 @@ struct Program::Impl {
         DeviceBuffer hidden, latent, accumulated, expert_out, router;
         DeviceBuffer attention_query, attention_mixed, index_query, index_key, index_weights;
         DeviceBuffer mma_scratch;
+        DeviceBuffer mx8_input;
+        DeviceBuffer mx8_head;
         DeviceBuffer hidden_pairs, out_pairs, pair_rows, pair_weights; // token-batched routed experts
         DeviceBuffer slices;                                           // [2][pairs] MatmatSlice
         DeviceBuffer gather;                                           // token starts, then pair lists
@@ -650,6 +652,24 @@ struct Program::Impl {
                                                                         : options.expert_cache_bytes;
             s.stream   = devices[index]->stream;
             s.copy_stream = devices[index]->transfer_stream;
+            if (!model.packed_matrices().empty()) {
+                std::size_t scratch = 0, bytes = 0;
+                for (const auto& [name, w] : model.packed_matrices()) {
+                    if (w.device != s.device) continue;
+                    scratch = std::max({scratch, kernels::mx8_input_size(w.cols), size_t(w.rows)*w.cols*2});
+                    bytes += w.data.bytes;
+                }
+                if (range.end == c.blocks.size()) {
+                    const auto& w = model.weight("text/output_head");
+                    s.mx8_head = DeviceBuffer(kernels::mx8_size(w.n, w.k));
+                    kernels::nano_mx8_pack(w.qdata, w.n, w.k, s.mx8_head.p, s.stream);
+                    scratch = std::max(scratch, kernels::mx8_input_size(w.k));
+                    CUDA_CHECK(cudaStreamSynchronize(s.stream));
+                }
+                if (scratch) s.mx8_input = DeviceBuffer(scratch);
+                std::fprintf(stderr, "Nano MXFP8 device %d: %zu MiB blocks, %zu MiB scratch, %zu MiB head\n",
+                             s.device, bytes >> 20, scratch >> 20, s.mx8_head.bytes >> 20);
+            }
             const std::size_t cap = capacity; // tokens per forward: every per-token buffer holds `cap` rows
             s.residual = zeroed(span_cap * c.streams * c.hidden_size);
             for (DeviceBuffer* buffer : {&s.route, &s.x, &s.x2, &s.update, &s.update2}) {
@@ -830,6 +850,20 @@ struct Program::Impl {
 
 
     void project(Segment& s, const std::string& name, float* input, float* output) {
+        if (!model.packed_matrices().empty()) {
+            const auto it = model.packed_matrices().find(name);
+            if (it != model.packed_matrices().end()) {
+                const auto& w = it->second;
+                if (P().T <= 4) {
+                    kernels::nano_mx8(w.data.p, w.rows, w.cols, input, output, P().T, s.mx8_input.p, s.stream);
+                } else {
+                    kernels::nano_mx8_unpack(w.data.p, w.rows, w.cols, s.mx8_input.p, s.stream);
+                    kernels::nano_dense(s.mx8_input.p, w.rows, w.cols, input, output, P().T, s.stream,
+                                        options.tensor_prefill && (tc_parts & 1));
+                }
+                return;
+            }
+        }
         project(s, model.weight(name), input, output, name.substr(name.rfind('/') + 1).c_str());
     }
 
@@ -840,6 +874,10 @@ struct Program::Impl {
         const auto run = [&] {
             const void* data = weight.qdata ? weight.qdata : weight.payload;
             if (weight.qtype == QType::BF16 && !rows) {
+                if (s.mx8_head.p && tokens <= 4 && data == model.weight("text/output_head").qdata) {
+                    kernels::nano_mx8(s.mx8_head.p, weight.n, weight.k, input, output, tokens, s.mx8_input.p, s.stream);
+                    return;
+                }
                 kernels::nano_dense(data, weight.n, weight.k, input, output, tokens, s.stream, options.tensor_prefill && (tc_parts & 1));
             } else if (verifying && tokens >= 2 && !rows) {
                 if (weight.qtype == QType::GGUF_Q8_0 && tokens == 2) {

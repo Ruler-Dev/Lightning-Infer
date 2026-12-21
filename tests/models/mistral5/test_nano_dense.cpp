@@ -26,6 +26,14 @@ void check(int rows, int cols, int tokens, bool tensor = false) {
     }
     for (auto& value : x) { value = std::generate_canonical<float, 24>(rng) * 2.0F - 1.0F; }
 
+    if (cols == 768 && rows == 256) {
+        for (int r = 0; r < rows; ++r)
+            for (int c = 0; c < cols; ++c)
+                weights[r*cols+c] = r % 23 ? weights[r*cols+c] - ((r + c/32) % 8) * 128 : 0;
+        for (int t = 0; t < tokens; ++t)
+            for (int c = 0; c < cols; ++c)
+                x[t*cols+c] *= c < 32 ? 0.f : std::ldexp(1.f, -t*3);
+    }
     DeviceBuffer w(weights.size() * sizeof(std::uint16_t));
     DeviceBuffer dx(x.size() * sizeof(float)), dy(y.size() * sizeof(float));
     w.copy_from_host(weights.data(), w.bytes);
@@ -45,8 +53,27 @@ void check(int rows, int cols, int tokens, bool tensor = false) {
         }
     }
 
+    namespace k = models::mistral5::kernels;
+    std::vector<float> approximate;
+    if (cols % 32 == 0 && rows % 16 == 0 && tokens <= 4) {
+        DeviceBuffer packed(k::mx8_size(rows, cols)), input(k::mx8_input_size(cols));
+        k::nano_mx8_pack(w.p, rows, cols, packed.p, nullptr);
+        dy.fill(0xff);
+        k::nano_mx8(packed.p, rows, cols, static_cast<float*>(dx.p), static_cast<float*>(dy.p), tokens, input.p, nullptr);
+        k::nano_mx8_unpack(packed.p, rows, cols, w.p, nullptr);
+        std::vector<std::uint16_t> restored(weights.size());
+        w.copy_to_host(restored.data(), w.bytes);
+        for (size_t i = 0; i < restored.size(); ++i) {
+            const float ref = std::bit_cast<float>(unsigned(weights[i]) << 16);
+            const float got = std::bit_cast<float>(unsigned(restored[i]) << 16);
+            if (!(std::abs(got - ref) <= 0.063 * std::abs(ref) + 0.00001))
+                throw std::runtime_error("MXFP8 restoration mismatch");
+        }
+        approximate.resize(y.size());
+        dy.copy_to_host(approximate.data(), dy.bytes);
+    }
     for (int t = 0; t < tokens; ++t) {
-        double error = 0, norm = 0;
+        double error = 0, norm = 0, mx_error = 0;
         for (int r = 0; r < rows; ++r) {
             double expected = 0;
             for (int c = 0; c < cols; ++c) {
@@ -55,7 +82,16 @@ void check(int rows, int cols, int tokens, bool tensor = false) {
             }
             const double delta = expected - y[t * rows + r];
             error += delta * delta;
+            if (!approximate.empty()) {
+                const double difference = expected - approximate[t * rows + r];
+                mx_error += difference * difference;
+            }
             norm += expected * expected;
+        }
+        if (!approximate.empty()) {
+            const double rel = std::sqrt(mx_error / norm);
+            std::cout << "MXFP8 relative L2 " << rel << '\n';
+            if (!(rel < 0.045)) { throw std::runtime_error("MXFP8 mismatch"); }
         }
         const double relative = std::sqrt(error / norm);
         std::cout << rows << " x " << cols << " token " << t << "/" << tokens
@@ -100,6 +136,7 @@ int main(int argc, char** argv) try {
         }
     }
     for (int tokens : {1, 2, 3, 4, 5}) {
+        check(256, 768, tokens);
         check(7, 67, tokens);       // Partial row group, warp and token tile.
         check(24, 3072, tokens);   // GDP decay.
         check(4096, 3072, tokens); // Attention query.
@@ -113,10 +150,17 @@ int main(int argc, char** argv) try {
         cudaEvent_t start, stop;
         CUDA_CHECK(cudaEventCreate(&start));
         CUDA_CHECK(cudaEventCreate(&stop));
+        namespace k = models::mistral5::kernels;
+        DeviceBuffer packed(k::mx8_size(rows, cols)), input(k::mx8_input_size(cols));
+        k::nano_mx8_pack(weights.p, rows, cols, packed.p, nullptr);
         for (int t : {1, 4}) {
-            for (int mode = 0; mode <= 4; ++mode) {
+            for (int mode = 0; mode <= 5; ++mode) {
                 for (int i = -4; i < 50; ++i) {
                     if (!i) { CUDA_CHECK(cudaEventRecord(start)); }
+                    if (mode == 5) {
+                        k::nano_mx8(packed.p, rows, cols, static_cast<float*>(dx.p), static_cast<float*>(dy.p), t, input.p, nullptr);
+                        continue;
+                    }
                     models::mistral5::kernels::nano_dense(weights.p, rows, cols, static_cast<float*>(dx.p),
                                                           static_cast<float*>(dy.p), t, nullptr, false, mode);
                 }
@@ -124,7 +168,7 @@ int main(int argc, char** argv) try {
                 CUDA_CHECK(cudaEventSynchronize(stop));
                 float ms = 0;
                 CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-                std::cout << "BF16 T=" << t << " mode=" << mode << " GB/s=" << weights.bytes * 50. / (ms * 1e6) << '\n';
+                std::cout << "BF16-equivalent T=" << t << " mode=" << mode << " GB/s=" << weights.bytes * 50. / (ms * 1e6) << '\n';
             }
         }
         CUDA_CHECK(cudaEventDestroy(start));

@@ -1,6 +1,8 @@
 #include "models/mistral5/model.h"
 
 #include "core/device_guard.h"
+#include "core/device.h"
+#include "models/mistral5/nano_dense.h"
 #include "ops/linear/gguf/blocks_cpu.h"
 
 #include <cuda_runtime.h>
@@ -31,7 +33,7 @@ const GgufStorage& Model::storage() const {
 }
 
 Model::Model(const std::filesystem::path& path, std::span<DeviceContext* const> devices,
-             std::span<const std::uint32_t> segment_ends, bool load_mtp)
+             std::span<const std::uint32_t> segment_ends, bool load_mtp, bool mx8)
     : reader_(std::make_unique<artifact::Reader>(path)) {
     const artifact::Reader& reader = *reader_;
     const auto& text = reader.directory().component("text").config;
@@ -66,6 +68,7 @@ Model::Model(const std::filesystem::path& path, std::span<DeviceContext* const> 
         throw artifact::ArtifactError("Mistral 5 Model: parameter of a block past the model");
     };
 
+    if (mx8 && !nano_) throw std::invalid_argument("MXFP8 requires Nano");
     artifact::Binder binder(reader);
     binder.set_segment_count(static_cast<std::uint8_t>(devices.size()));
     std::vector<artifact::ParameterReference> parameters;
@@ -109,6 +112,22 @@ Model::Model(const std::filesystem::path& path, std::span<DeviceContext* const> 
                 vectors[segment].push_back(binder.parameter(name, geometry.shape, artifact::Residency::Values));
             } else {
                 if (geometry.shape.size() != 2) { throw artifact::ArtifactError(name + ": expected Nano matrix"); }
+                // Keep the output head available in BF16 for the MTP draft vocabulary.
+                if (mx8 && name.starts_with("text/blocks/") && binding.elements >= 1024*1024 &&
+                    geometry.shape[0] % 16 == 0 && geometry.shape[1] % 32 == 0) {
+                    const int rows = static_cast<int>(geometry.shape[0]), cols = static_cast<int>(geometry.shape[1]);
+                    const auto param = binder.parameter(name, geometry.shape, artifact::Residency::Values, QType::BF16);
+                    const auto source = binder.values(param.binding);
+                    const int device = segments_[segment].device;
+                    const DeviceGuard guard(device);
+                    DeviceBuffer tmp(source.data.size()), packed(kernels::mx8_size(rows, cols));
+                    const auto stream = devices[segment]->stream;
+                    CUDA_CHECK(cudaMemcpyAsync(tmp.p, source.data.data(), tmp.bytes, cudaMemcpyHostToDevice, stream));
+                    kernels::nano_mx8_pack(tmp.p, rows, cols, packed.p, stream);
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    packed_.emplace(name, PackedMatrix{std::move(packed), rows, cols, device});
+                    continue;
+                }
                 parameters.push_back(binder.parameter(name, geometry.shape, artifact::Residency::Device,
                                                       QType::BF16, segment));
             }

@@ -4,6 +4,8 @@
 
 #include <cuda_bf16.h>
 #include <mma.h>
+#include <cuda_fp8.h>
+#include "ops/common/mma.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -205,6 +207,133 @@ void nano_dense(const void* bf16, int rows, int cols, const float* x, float* out
         const dim3 grid(blocks, std::min(65535, (tokens - 1) / 4 + 1));
         dense_kernel<4><<<grid, block, 0, stream>>>(weights, rows, cols, x, out, tokens);
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+struct alignas(16) ActivationTile {
+    uint2 fragment[32];
+    unsigned char scales[8];
+    unsigned char padding[24];
+};
+static_assert(sizeof(ActivationTile) == mx8_input_size(32));
+
+// One power-of-two scale per warp. Keep a bit of headroom below E4M3's 448.
+__device__ unsigned char encode(float& v, unsigned char* scale) {
+    float peak = fabsf(v);
+    for (int d = 16; d; d >>= 1)
+        peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
+    int e = max(1, int(__float_as_uint(peak) >> 23) - 7);
+    if ((threadIdx.x & 31) == 0) *scale = e;
+    float factor = __uint_as_float(unsigned(e) << 23);
+    __nv_fp8_e4m3 q(v / factor);
+    v -= float(q) * factor;
+    return q.__x;
+}
+
+__global__ void pack_matrix(const __nv_bfloat16* w, int cols, uint4* out, unsigned char* scales) {
+    __shared__ unsigned words[16][8];
+    const unsigned r = threadIdx.x / 32, lane = threadIdx.x % 32, k = cols / 32;
+    const unsigned tile = blockIdx.x;
+    float v = float(w[(size_t(tile / k) * 16 + r) * cols + (tile % k) * 32 + lane]);
+    reinterpret_cast<unsigned char*>(words[r])[lane] = encode(v, scales + tile * 16 + r);
+    __syncthreads();
+    if (!r) {
+        const unsigned g = lane / 4, l = lane % 4;
+        out[tile * 32 + lane] = make_uint4(words[g][l], words[g+8][l], words[g][l+4], words[g+8][l+4]);
+    }
+}
+
+// Use both adjacent MMA columns per token to retain the activation residual.
+__global__ void pack_input(const float* x, int cols, int tokens, ActivationTile* out) {
+    __shared__ unsigned words[8][8];
+    const int t = threadIdx.x / 32, lane = threadIdx.x % 32;
+    float v = t < tokens ? x[t * cols + blockIdx.x * 32 + lane] : 0.f;
+    auto& tile = out[blockIdx.x];
+    for (int j = 2*t; j < 2*t+2; ++j)
+        reinterpret_cast<unsigned char*>(words[j])[lane] = encode(v, tile.scales + j);
+    __syncthreads();
+    if (!t) tile.fragment[lane] = make_uint2(words[lane/4][lane%4], words[lane/4][lane%4+4]);
+}
+
+// Restore the quantized weights to a reusable BF16 staging area for long prefill.
+__global__ void unpack_matrix(const uint4* packed, const unsigned char* scales, int cols, __nv_bfloat16* out) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned tile = i / 32, g = (i % 32) / 4, l = i % 4;
+    const uint4 a = packed[i];
+    const unsigned words[] = {a.x, a.y, a.z, a.w};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned r = g + 8*(j & 1);
+        const float scale = __uint_as_float(unsigned(scales[tile*16+r]) << 23);
+        const unsigned row = tile / (cols/32) * 16 + r;
+        const unsigned col = tile % (cols/32) * 32 + 16*(j/2) + 4*l;
+        __nv_bfloat16 values[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            __nv_fp8_e4m3 q;
+            q.__x = words[j] >> (8*k);
+            values[k] = float(q) * scale;
+        }
+        memcpy(out + size_t(row)*cols + col, values, sizeof(values));
+    }
+}
+
+constexpr int splits = 4;
+__global__ void mx8_window(const uint4* w, const unsigned char* scales, const ActivationTile* input,
+                           int rows, int tiles, int tokens, float* out) {
+    __shared__ float2 parts[splits][32];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4;
+    float c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+    for (int k = warp; k < tiles; k += splits) {
+        const unsigned tile = blockIdx.x * tiles + k;
+        uint4 a = w[tile * 32 + lane];
+        uint2 b = input[k].fragment[lane];
+        ops::mma_fp8_e4m3_scaled(c0,c1,c2,c3,a.x,a.y,a.z,a.w,b.x,b.y,
+                                 scales[tile * 16 + g + 8*(lane&1)], input[k].scales[g]);
+    }
+    parts[warp][lane] = make_float2(c0+c1, c2+c3);
+    __syncthreads();
+    if (!warp && lane % 4 < tokens) {
+        float2 sum = parts[0][lane];
+        for (int j = 1; j < splits; ++j) {
+            sum.x += parts[j][lane].x;
+            sum.y += parts[j][lane].y;
+        }
+        int i = lane % 4 * rows + blockIdx.x * 16 + g;
+        out[i] = sum.x;
+        out[i+8] = sum.y;
+    }
+}
+
+void check_mx8(int rows, int cols, int tokens) {
+    if (rows <= 0 || cols <= 0 || rows % 16 || cols % 32 || tokens < 1 || tokens > 4)
+        throw std::invalid_argument("invalid MXFP8 dimensions");
+}
+} // namespace
+
+void nano_mx8_pack(const void* bf16, int rows, int cols, void* packed, cudaStream_t stream) {
+    check_mx8(rows, cols, 1);
+    pack_matrix<<<size_t(rows/16)*(cols/32), 512, 0, stream>>>(static_cast<const __nv_bfloat16*>(bf16),
+        cols, static_cast<uint4*>(packed), static_cast<unsigned char*>(packed) + size_t(rows)*cols);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void nano_mx8_unpack(const void* packed, int rows, int cols, void* bf16, cudaStream_t stream) {
+    check_mx8(rows, cols, 1);
+    unpack_matrix<<<size_t(rows/16)*(cols/32), 32, 0, stream>>>(static_cast<const uint4*>(packed),
+        static_cast<const unsigned char*>(packed) + size_t(rows)*cols, cols, static_cast<__nv_bfloat16*>(bf16));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void nano_mx8(const void* packed, int rows, int cols, const float* x, float* out, int tokens,
+              void* input, cudaStream_t stream) {
+    check_mx8(rows, cols, tokens);
+    auto* tiles = static_cast<ActivationTile*>(input);
+    pack_input<<<cols/32, 128, 0, stream>>>(x, cols, tokens, tiles);
+    CUDA_CHECK(cudaGetLastError());
+    mx8_window<<<rows/16, splits*32, 0, stream>>>(static_cast<const uint4*>(packed),
+        static_cast<const unsigned char*>(packed) + size_t(rows)*cols, tiles, rows, cols/32, tokens, out);
     CUDA_CHECK(cudaGetLastError());
 }
 
