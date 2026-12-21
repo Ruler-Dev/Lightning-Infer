@@ -1,4 +1,6 @@
 #include "models/mistral5/mtp.h"
+#include "models/mistral5/nano_dense.h"
+#include "models/mistral5/nano_storage.h"
 
 #include "core/device.h"
 #include "core/device_guard.h"
@@ -45,8 +47,26 @@ struct MtpHead::Impl {
         return static_cast<float*>(buffers.emplace_back(size * sizeof(float)).p);
     }
 
-    DeviceBuffer load(const StoredMatrix& first, Stack& host) {
+    DeviceBuffer load(const StoredMatrix& first, Stack& host, bool is_down) {
         const auto size = first.bytes * c.moe.experts;
+        if (model.nano()) {
+            NanoExpertTable table(model.reader(), "text/mtp/moe/experts");
+            DeviceBuffer result(resident * first.bytes);
+            std::vector<std::byte> temp(first.bytes);
+            if (resident < c.moe.experts) {
+                void* data = nullptr;
+                CUDA_CHECK(cudaHostAlloc(&data, size, cudaHostAllocPortable));
+                host.ptr = static_cast<std::byte*>(data);
+                host.bytes = size;
+            }
+            for (std::uint32_t id = 0; id < c.moe.experts; ++id) {
+                const auto offset = id * first.bytes;
+                auto* dst = host.ptr ? host.ptr + offset : temp.data();
+                table.read_frame(id, is_down, {dst, first.bytes});
+                if (!host.ptr) { result.copy_from_host(dst, first.bytes, offset); }
+            }
+            return result;
+        }
         ReadOnlyFile file(model.storage().file_path(first.file));
         const auto bytes = file.mapped_bytes();
         if (first.offset > bytes.size() || size > bytes.size() - first.offset) {
@@ -97,7 +117,7 @@ struct MtpHead::Impl {
 
     Impl(const Model& target, DeviceContext& context, std::uint32_t cap, unsigned expert_slots)
         : model(target), c(model.config()), device(context.device), stream(context.stream), capacity(cap) {
-        if (!cap || cap > c.context_length || !model.storage().has_mtp() || device != model.segments().back().device) {
+        if (!cap || cap > c.context_length || (model.nano() ? !c.mtp_layers : !model.storage().has_mtp()) || device != model.segments().back().device) {
             throw std::invalid_argument("invalid MTP device, capacity or model");
         }
         const DeviceGuard guard(device);
@@ -105,11 +125,11 @@ struct MtpHead::Impl {
         const auto& i = c.index;
         const auto& m = c.moe;
         const std::size_t d = c.hidden_size;
-        sample = model.storage().mtp_expert(0);
+        sample = model.nano() ? nano_expert_layout() : model.storage().mtp_expert(0);
         if (m.used > kernels::DecodeExperts::limit ||
-            !((sample.up.format == QType::GGUF_IQ2_XXS && sample.down.format == QType::GGUF_Q2_K) ||
+            !(model.nano() || (sample.up.format == QType::GGUF_IQ2_XXS && sample.down.format == QType::GGUF_Q2_K) ||
               (sample.up.format == QType::FP32 && sample.down.format == QType::FP32))) {
-            throw std::invalid_argument("MTP requires IQ2_XXS/Q2_K or FP32 expert pairs");
+            throw std::invalid_argument("unsupported MTP expert formats");
         }
         resident = expert_slots ? expert_slots : m.experts;
         if (resident<m.used || resident>m.experts) { throw std::invalid_argument("invalid MTP expert slots"); }
@@ -118,8 +138,8 @@ struct MtpHead::Impl {
             ages.assign(resident,0);
             slots.assign(m.experts,-1);
         }
-        up = load(sample.up, host_up);
-        down = load(sample.down, host_down);
+        up = load(sample.up, host_up, false);
+        down = load(sample.down, host_down, true);
         embedding.resize(d);
         scores.resize(m.experts);
         logits.resize(c.vocab_size);
@@ -170,7 +190,9 @@ struct MtpHead::Impl {
         const Weight& w = model.weight(name);
         if (w.n != rows || w.k != cols) { throw std::runtime_error(std::string("MTP matrix shape: ") + name); }
         const void* data = w.qdata ? w.qdata : w.payload;
-        if (w.qtype == QType::GGUF_Q8_0) {
+        if (w.qtype == QType::BF16) {
+            kernels::nano_dense(data, rows, cols, input, output, 1, stream);
+        } else if (w.qtype == QType::GGUF_Q8_0) {
             kernels::matvec_q8_0(data, rows, cols, input, output, stream);
         } else if (w.qtype == QType::FP32) {
             kernels::matvec_fp32(static_cast<const float*>(data), rows, cols, input, output, stream);
@@ -221,6 +243,7 @@ struct MtpHead::Impl {
         rank_experts(ids, selection, scores.data(), bias, m.experts, m.used, m.score_bias, true);
         prepare_experts();
         kernels::DecodeExperts jobs{};
+        jobs.nano = model.nano();
         jobs.count = m.used;
         double den = 0, maximum = -INFINITY;
         double weights[kernels::DecodeExperts::limit]{};
@@ -235,7 +258,7 @@ struct MtpHead::Impl {
         }
         for (int j = 0; j < jobs.count; ++j) { den += (weights[j] = std::exp(weights[j] - maximum)); }
         for (int j = 0; j < jobs.count; ++j) { jobs.scale[j] = static_cast<float>(m.weight_scale * weights[j] / den); }
-        if (sample.up.format == QType::GGUF_IQ2_XXS) {
+        if (model.nano() || sample.up.format == QType::GGUF_IQ2_XXS) {
             kernels::decode_experts(jobs, m.latent, m.width, m.clamp_scale, latent, hidden, out, acc, stream);
         } else {
             CUDA_CHECK(cudaMemsetAsync(acc, 0, m.latent * sizeof(float), stream));
