@@ -249,3 +249,27 @@ the usual 14+5 GiB expert budget, three 512-token turns reached 54.36, 53.64
 and 54.71 tok/s (1536 tokens in 28.322 s, 54.23 tok/s). All 1536 IDs
 matched serial. Different lengths and prefill precision prevent attributing
 that difference solely to expert residency.
+
+### Long replay with adaptive cache allocation
+
+Same frozen prompts, 24,576 context, split 26, mode 659 and MTP window 4.
+Add --nano-mx8 and omit --cache-gib. The allocator reserved 1 GiB and
+2 GiB respectively and placed 23.45 GiB of experts in VRAM. Placement
+remained fixed through the replay. The first prefill reached 915.91 tok/s,
+down from 964.61 on BF16. No speed claim for prefill.
+
+| Turn | Serial tok/s | MTP tok/s | Windows | Accepted / offered | Matched |
+|---|---:|---:|---:|---:|---:|
+| Ledger | 41.89 | 61.17 | 909 | 1138 / 2726 | 2048 |
+| Rollback | 41.93 | 58.27 | 970 | 1077 / 2907 | 2048 |
+| Snapshots | 42.08 | 58.37 | 984 | 1063 / 2950 | 2048 |
+
+6144 tokens in 103.7194 s, 59.24 tok/s (+15.7% vs BF16 with 19 GiB).
+This measures the combined configuration. At 2.146 tokens per window,
+100 tok/s requires 21.46 ms/window instead of 36.23 ms. Target verification
+alone took 94.15 s, about 32.89 ms/window. CPU join times were 10.50?10.99
+ms/window and router waits 15.55?15.80 ms/window. These are host waits
+that can include concurrent GPU work. They are not additive savings.
+Serial checks ran after each timed decode and are excluded from throughput.
+The replay supplies recorded conversation history and does not feed generated
+replies into the next prompt. No claim of end-to-end task completion.
