@@ -76,6 +76,7 @@ struct ProgramOptions {
     bool profile         = false;
     // Model-owned one-token kernels for Q8_0 and FP32 matrices instead of ops::projection_fp32.
     bool fast_matvec     = true;
+    bool nano_local_cache = false;
     int nano_expert_device = -1; // Fixed-placement Nano only, separate from a single dense device
     int nano_fp4_terms = 0; // 0: exact SIMT, 2 or 8: residual NVFP4 MMA for resident expert decode
     bool overlap_nano_experts = false;

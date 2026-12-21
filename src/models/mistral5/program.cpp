@@ -244,7 +244,9 @@ struct Program::Impl {
         std::map<std::uint64_t, std::list<std::pair<std::uint64_t, ResidentExpert>>::iterator> cached;
         std::uint64_t cache_bytes = 0, cache_budget = 0;
         // One allocation cut into equal expert slots: per-expert cudaMalloc wastes VRAM.
-        DeviceBuffer pool;
+        DeviceBuffer pool, local_pool, local_sum;
+        size_t local_begin = SIZE_MAX;
+        bool local_active = false;
         std::vector<std::size_t> free_slots;
         // Static residency: the expert each slot holds ((block << 32) | id) and the slot's weights.
         std::vector<std::uint64_t> slot_owner;
@@ -312,6 +314,8 @@ struct Program::Impl {
         return host_chunks[frame / kFramesPerChunk] + std::uint64_t{frame % kFramesPerChunk} * (frame_up + frame_down);
     }
     std::byte* slot_base(const Segment& s, std::size_t slot) const {
+        if (slot >= s.local_begin)
+            return static_cast<std::byte*>(s.local_pool.p) + (slot - s.local_begin) * slot_bytes();
         return static_cast<std::byte*>(s.pool.p) + slot * slot_bytes();
     }
 
@@ -403,6 +407,8 @@ struct Program::Impl {
                         auto* dst = at < 0 ? host_frame(at) + (down ? frame_up : 0) : temp.data();
                         table.read_frame(id, down != 0, {dst, frame_up});
                         if (at >= 0) {
+                            const DeviceGuard target(size_t(at) >= s.local_begin ? s.device :
+                                                     remote_experts ? remote_experts->device : s.device);
                             CUDA_CHECK(cudaMemcpy(slot_base(s, at) + (down ? up_bytes() : 0), dst,
                                                   frame_up, cudaMemcpyHostToDevice));
                         }
@@ -802,6 +808,20 @@ struct Program::Impl {
                     slots = options.fixed_slots[index];
                 }
                 if (slots) { s.pool = DeviceBuffer(slots * slot_bytes()); }
+                if (remote_experts && options.nano_local_cache) {
+                    const DeviceGuard local(s.device);
+                    s.local_sum = zeroed(max_window() * c.moe.latent);
+                    size_t free_bytes = 0, total = 0;
+                    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
+                    constexpr size_t reserve = size_t(2) << 30;
+                    const size_t extra = free_bytes > reserve ? (free_bytes - reserve) / slot_bytes() : 0;
+                    if (extra) {
+                        s.local_pool = DeviceBuffer(extra * slot_bytes());
+                        s.local_begin = slots;
+                        slots += extra;
+                        std::fprintf(stderr, "Nano local experts: %zu slots on device %d\n", extra, s.device);
+                    }
+                }
                 for (std::size_t slot = slots; slot-- > 0;) { s.free_slots.push_back(slot); }
                 P().counters.device_cache_bytes += slots * slot_bytes();
             }
@@ -1266,6 +1286,22 @@ struct Program::Impl {
         CUDA_CHECK(cudaMemcpyAsync(dst, r.host_result.p, bytes, cudaMemcpyHostToDevice, s.stream));
     }
 
+    void launch_local(Segment& s, const kernels::DecodeExperts* jobs, int n) {
+        const auto& m = c.moe;
+        s.local_active = std::any_of(jobs, jobs+n, [](const auto& job) { return job.count > 0; });
+        if (!s.local_active) return;
+        kernels::decode_nano_window(jobs, n, m.latent, m.width, m.clamp_scale, floats(s.latent),
+                                    floats(s.hidden_pairs), floats(s.out_pairs), floats(s.local_sum), s.copy_stream);
+        CUDA_CHECK(cudaEventRecord(s.copy_done[0], s.copy_stream));
+    }
+
+    void join_local(Segment& s, float* dst, int n) {
+        if (!s.local_active) return;
+        CUDA_CHECK(cudaStreamWaitEvent(s.stream, s.copy_done[0], 0));
+        kernels::axpy(dst, floats(s.local_sum), 1.f, n * c.moe.latent, s.stream);
+        s.local_active = false;
+    }
+
     void launch_resident(Segment& s, const kernels::DecodeExperts& jobs, float* latent, float* accumulated) {
         const auto& m = c.moe;
         if (jobs.count) {
@@ -1288,7 +1324,7 @@ struct Program::Impl {
     }
 
     void route_row(Segment& s, std::uint32_t b, const std::string& p, const float* scores, float* latent,
-                   float* accumulated, kernels::DecodeExperts* pending = nullptr) {
+                   float* accumulated, kernels::DecodeExperts* pending = nullptr, kernels::DecodeExperts* local_pending = nullptr) {
         const auto& m = c.moe;
         const auto block = b;
         const auto& bias = model.host(p + "router_bias");
@@ -1307,7 +1343,8 @@ struct Program::Impl {
         }
         bool initialized = false;
         P().on_cpu.clear();
-        kernels::DecodeExperts jobs{};
+        kernels::DecodeExperts jobs{}, local_jobs{};
+        local_jobs.nano = true;
         jobs.nano = model.nano();
         // Static residency guarantees uniform formats and stable slots until the
         // segment finishes. Reuse prefill scratch only when it holds all pairs.
@@ -1330,9 +1367,10 @@ struct Program::Impl {
                 continue;
             }
             if (model.nano() || (group && e->up.qtype == QType::GGUF_IQ2_XXS && e->down.qtype == QType::GGUF_Q2_K)) {
-                jobs.up[jobs.count] = e->up.qdata ? e->up.qdata : e->up.payload;
-                jobs.down[jobs.count] = e->down.qdata ? e->down.qdata : e->down.payload;
-                jobs.scale[jobs.count++] = weight;
+                auto& dest = e->slot >= s.local_begin ? local_jobs : jobs;
+                dest.up[dest.count] = e->up.qdata ? e->up.qdata : e->up.payload;
+                dest.down[dest.count] = e->down.qdata ? e->down.qdata : e->down.payload;
+                dest.scale[dest.count++] = weight;
                 continue;
             }
             if (!initialized) {
@@ -1351,6 +1389,11 @@ struct Program::Impl {
         stamp(s, "host selection gap");
         if (pending) { *pending = jobs; }
         else { launch_resident(s, jobs, latent, accumulated); }
+        if (local_pending) *local_pending = local_jobs;
+        else if (local_jobs.count) {
+            launch_local(s, &local_jobs, 1);
+            join_local(s, accumulated, 1);
+        }
         P().routed.push_back(std::move(ranked));
         P().routed_blocks.push_back(b);
     }
@@ -1390,11 +1433,11 @@ struct Program::Impl {
             std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_start).count();
         // Previous uploads have completed before reusing the pinned result.
         const auto* scores = reinterpret_cast<const float*>(pair_inputs.p + bytes);
-        kernels::DecodeExperts pending[4]{};
+        kernels::DecodeExperts pending[4]{}, local[4]{};
         P().T = 1;
         for (int i = 0; i < n; ++i) {
             route_row(s, block, p, scores + i * m.experts, floats(s.latent) + i * m.latent,
-                      floats(s.accumulated) + i * m.latent, &pending[i]);
+                      floats(s.accumulated) + i * m.latent, &pending[i], &local[i]);
             pair_cpu[i].swap(P().on_cpu);
         }
         P().T = n;
@@ -1425,6 +1468,7 @@ struct Program::Impl {
             // Reuse the prefill transfer stream and its idle event until the join.
             if (remote_experts) {
                 send_experts(pending, n, pair_inputs.p);
+                if (s.local_pool.p) launch_local(s, local, n);
             } else {
                 kernels::decode_nano_window(pending, n, m.latent, m.width, m.clamp_scale, floats(s.latent),
                                             floats(s.hidden_pairs), floats(s.out_pairs), floats(s.accumulated), s.copy_stream,
@@ -1721,7 +1765,7 @@ struct Program::Impl {
         CUDA_CHECK(cudaMemsetAsync(s.accumulated.p, 0, std::size_t(P().S) * m.latent * 4, s.stream));
         P().pair_rows.clear(), P().pair_weights.clear(), P().uploads.clear();
         P().cpu_views.assign(static_cast<std::size_t>(P().S), {});
-        std::vector<std::pair<const ResidentExpert*, Job>> resident;
+        std::vector<std::pair<const ResidentExpert*, Job>> resident, local;
         for (std::uint32_t id = 0; id < m.experts; ++id) {
             const auto& pairs = P().by_expert[id];
             if (pairs.empty()) { continue; }
@@ -1746,7 +1790,7 @@ struct Program::Impl {
                 P().pair_weights.push_back(weight);
             }
             if (e) {
-                resident.emplace_back(e, job);
+                (e->slot >= s.local_begin ? local : resident).emplace_back(e, job);
             } else {
                 P().uploads.push_back(job);
             }
@@ -1754,7 +1798,11 @@ struct Program::Impl {
         if (remote_experts) {
             auto& r = *remote_experts;
             const size_t bytes = size_t(P().S) * m.latent * sizeof(float);
-            if (resident.empty()) return;
+            if (!local.empty()) {
+                CUDA_CHECK(cudaMemcpyAsync(s.pair_rows.p, P().pair_rows.data(), P().pair_rows.size()*4, cudaMemcpyHostToDevice, s.stream));
+                CUDA_CHECK(cudaMemcpyAsync(s.pair_weights.p, P().pair_weights.data(), P().pair_weights.size()*4, cudaMemcpyHostToDevice, s.stream));
+            }
+            if (resident.empty()) { run_jobs(s, local); return; }
             {
                 const DeviceGuard guard(r.device);
                 CUDA_CHECK(cudaMemcpyAsync(r.latent.p, P().host_latents.data(), bytes, cudaMemcpyHostToDevice, r.stream));
@@ -1766,6 +1814,7 @@ struct Program::Impl {
             }
             receive_experts(s, floats(s.accumulated), bytes);
             r.tables_used = 0;
+            run_jobs(s, local);
             return;
         }
         if (!P().pair_rows.empty()) {
@@ -1919,6 +1968,7 @@ struct Program::Impl {
         }
         if (remote_experts && verifying) {
             receive_experts(s, floats(s.accumulated), size_t(P().S)*m.latent*sizeof(float));
+            join_local(s, floats(s.accumulated), P().S);
         }
         const auto tail = [&] {
             if (host) {

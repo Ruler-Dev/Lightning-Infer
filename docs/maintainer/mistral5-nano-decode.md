@@ -329,3 +329,24 @@ Total 6144 tokens in 87.2713 seconds, 70.40 tok/s. Cold prefill 815.53
 tok/s. Mean CPU experts per window by turn were 144, 144 and 142.
 Serial equality checks only validate speculation relative to this target
 and placement. They do not prove BF16 parity or equivalent task quality.
+
+### Add a second expert cache
+
+Replace --nano-offload with --nano-dual-cache. After the PRO cache fills,
+the next most frequent experts occupy 5080 slots with 2 GiB reserved at
+allocation. This run held 930 additional experts, for 24.51 GiB across
+both devices. Decode dispatches both device groups beside the CPU group
+and adds their results in a fixed order (PRO, 5080, CPU). This changes FP32
+association, so different placements can produce different greedy strings.
+
+| Turn | CPU experts/window | Serial tok/s | MTP tok/s | Matched |
+|---|---:|---:|---:|---:|
+| Ledger | 93.67 | 40.80 | 83.78 | 2048 |
+| Rollback | 97.67 | 40.77 | 80.11 | 2048 |
+| Snapshots | 92.43 | 40.90 | 80.56 | 2048 |
+
+Total 6144 in 75.4315 s, 81.45 tok/s. First prefill 821.88 tok/s.
+The outer PowerShell session reported status 1 after redirected output.
+All three serial checks printed PASS and the runner printed totals. The
+wrapper's explicit child-failure handler did not run. Subsequent runs
+explicitly propagate the numeric child exit code.
