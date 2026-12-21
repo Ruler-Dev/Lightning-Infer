@@ -284,6 +284,7 @@ struct Program::Impl {
         if (remote_experts) {
             const DeviceGuard guard(remote_experts->device);
             (void)cudaStreamSynchronize(remote_experts->stream);
+            for (auto& entry : remote_experts->mixer_graphs) (void)cudaGraphExecDestroy(entry.second);
         }
         for (std::vector<Segment>* list : {&segments, &helpers}) {
             for (Segment& s : *list) {
@@ -815,7 +816,12 @@ struct Program::Impl {
                     size_t free_bytes = 0, total = 0;
                     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
                     constexpr size_t reserve = size_t(2) << 30;
-                    const size_t extra = free_bytes > reserve ? (free_bytes - reserve) / slot_bytes() : 0;
+                    size_t extra = free_bytes > reserve ? (free_bytes - reserve) / slot_bytes() : 0;
+                    if (options.nano_local_limit) {
+                        if (options.nano_local_limit > extra)
+                            throw std::runtime_error("requested Nano local slots exceed available VRAM after reserve");
+                        extra = options.nano_local_limit;
+                    }
                     if (extra) {
                         s.local_pool = DeviceBuffer(extra * slot_bytes());
                         s.local_begin = slots;
@@ -1253,12 +1259,15 @@ struct Program::Impl {
             return elapsed;
         }
     };
-    std::unique_ptr<ActiveLane> active_lane;
+    std::unique_ptr<ActiveLane> active_lane, remote_lane;
+    kernels::DecodeExperts remote_jobs[4]{};
     // Keep host views alive even if a CUDA call throws between dispatch and join.
     struct LaneJob {
         std::future<double> result;
         ActiveLane* active = nullptr;
+        ActiveLane* remote = nullptr;
         ~LaneJob() {
+            if (remote) remote->wait();
             if (active) active->wait();
             if (result.valid()) result.wait();
         }
@@ -1344,6 +1353,27 @@ struct Program::Impl {
         const auto& m = c.moe;
         const size_t bytes = size_t(n) * m.latent * sizeof(float);
         const bool mapped = decode.mapped_experts && verifying;
+        if (mapped && decode.graph_experts) {
+            const size_t table = n * sizeof(kernels::DecodeExperts);
+            if (!r.staged.p) r.staged.allocate(4 * sizeof(kernels::DecodeExperts));
+            if (r.slices.bytes < table || input != pair_inputs.p) throw std::logic_error("invalid expert graph buffers");
+            int most = 0;
+            for (int i = 0; i < n; ++i) {
+                if (!jobs[i].nano || jobs[i].count < 0 || jobs[i].count > kernels::DecodeExperts::limit)
+                    throw std::logic_error("invalid Nano graph job");
+                most = std::max(most, jobs[i].count);
+            }
+            // The previous remote stream was joined before this table can be reused.
+            std::memcpy(r.staged.p, jobs, table);
+            run_graph(r, most, n, [&] {
+                upload_pinned(r.latent.p, input, bytes, r.stream);
+                upload_pinned(r.slices.p, r.staged.p, table, r.stream);
+                kernels::nano_device_jobs(static_cast<const kernels::DecodeExperts*>(r.slices.p), n, most, m.clamp_scale,
+                                           floats(r.latent), floats(r.hidden_pairs), floats(r.out_pairs),
+                                           reinterpret_cast<float*>(r.host_result.p), r.stream);
+            });
+            return;
+        }
         if (mapped) upload_pinned(r.latent.p, input, bytes, r.stream);
         else CUDA_CHECK(cudaMemcpyAsync(r.latent.p, input, bytes, cudaMemcpyHostToDevice, r.stream));
         kernels::decode_nano_window(jobs, n, m.latent, m.width, m.clamp_scale, floats(r.latent),
@@ -1559,7 +1589,19 @@ struct Program::Impl {
             // The router event above has already synchronized the input.
             // Reuse the prefill transfer stream and its idle event until the join.
             if (remote_experts) {
-                send_experts(pending, n, pair_inputs.p);
+                if (decode.threaded_experts && decode.merge_experts && verifying) {
+                    if (!remote_lane) remote_lane = std::make_unique<ActiveLane>();
+                    std::copy_n(pending, n, remote_jobs);
+                    remote_lane->submit([this, n] {
+                        const DeviceGuard guard(remote_experts->device);
+                        send_experts(remote_jobs, n, pair_inputs.p);
+                        CUDA_CHECK(cudaStreamSynchronize(remote_experts->stream));
+                        return 0.0;
+                    });
+                    job.remote = remote_lane.get();
+                } else {
+                    send_experts(pending, n, pair_inputs.p);
+                }
                 if (s.local_pool.p) launch_local(s, local, n);
             } else {
                 kernels::decode_nano_window(pending, n, m.latent, m.width, m.clamp_scale, floats(s.latent),
@@ -2061,7 +2103,8 @@ struct Program::Impl {
         const bool merge = remote_experts && verifying && decode.merge_experts;
         const bool local = s.local_active;
         if (merge) {
-            {
+            if (lane_job.remote) lane_job.remote->get();
+            else {
                 const DeviceGuard guard(remote_experts->device);
                 CUDA_CHECK(cudaStreamSynchronize(remote_experts->stream));
             }

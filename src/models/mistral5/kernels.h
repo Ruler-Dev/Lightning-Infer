@@ -62,6 +62,9 @@ constexpr std::size_t nano_mma_scratch(int tokens) {
     return static_cast<std::size_t>(tokens) * DecodeExperts::limit * 4096 * 9 / 2;
 }
 void nano_router_rows(const float* latent, int n, const float* scores, int m, float* host, cudaStream_t stream);
+// Caller validates every job before uploading the device array.
+void nano_device_jobs(const DecodeExperts* jobs, int count, int most, float clamp,
+                      const float* x, float* hidden, float* rows, float* sum, cudaStream_t stream);
 void nano_merge_rows(const float* remote, const float* local, const float* cpu,
                      float* result, int count, cudaStream_t stream);
 void decode_nano_window(const DecodeExperts* jobs, int tokens, int latent, int width, float clamp,

@@ -33,6 +33,8 @@ struct DecodeOptions {
     bool flush_experts = false;
     bool merge_experts = false;
     bool active_lane = false;
+    bool graph_experts = false;
+    bool threaded_experts = false;
 };
 
 struct ProgramOptions {
@@ -82,6 +84,7 @@ struct ProgramOptions {
     bool fast_matvec     = true;
     bool nano_local_cache = false;
     bool nano_stripe_cache = false;
+    std::uint32_t nano_local_limit = 0;
     int nano_expert_device = -1; // Fixed-placement Nano only, separate from a single dense device
     int nano_fp4_terms = 0; // 0: exact SIMT, 2 or 8: residual NVFP4 MMA for resident expert decode
     bool overlap_nano_experts = false;

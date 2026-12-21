@@ -9,7 +9,7 @@
 // --lookup-min N: use a verified history continuation after an exact N-token suffix match.
 // --nano-offload: dense on PCI device 1, resident experts on device 0, fixed placement.
 // --nano-mx8: experimental lossy MXFP8 for large Nano block projections and decode head.
-// --mtp-check runs a separate serial comparison after every trial. --overlap-nano uses the transfer stream.
+// --mtp-check verifies the first trial per prompt against serial and compares later trials by ID. --overlap-nano uses the transfer stream.
 // --bench-span N (repeatable): interleave --repeat trials per span before the ordinary run.
 // --decode-mode M (repeatable, default 27 for --host-experts, 0 otherwise): mask 1 overlap CPU, 2 pinned router and partial sort,
 // 4 four-row Q8 tiles, 8 overlap first-segment promotions, 16 grouped device experts. Multiple modes alternate order with fixed expert placement.
@@ -86,7 +86,7 @@ int main(int argc, char** argv) try {
     bool check_mtp = false;
     bool overlap_nano = false;
     std::string draft_vocab;
-    int draft_limit = 0;
+    int draft_limit = 0, local_limit = 0;
     bool reuse_prefix = false;
     bool raw = false, cpu_experts = false, profile = false, generic = false, prefetch = false, host = false, serial_segments = false;
     double pin_gib = 0;
@@ -117,6 +117,7 @@ int main(int argc, char** argv) try {
         else if (flag == "--mtp-window") { mtp_window = std::stoi(value()); }
         else if (flag == "--mtp-check") { check_mtp = true; }
         else if (flag == "--overlap-nano") { overlap_nano = true; }
+        else if (flag == "--local-slots") { local_limit = std::stoi(value()); }
         else if (flag == "--draft-limit") { draft_limit = std::stoi(value()); }
         else if (flag == "--draft-vocab") { draft_vocab = value(); }
         else if (flag == "--reuse-prefix") { reuse_prefix = true; }
@@ -190,9 +191,10 @@ int main(int argc, char** argv) try {
     }
     // Explicit mode 0 keeps the serial CPU/router path for comparisons.
     if (modes.empty()) { modes.push_back(host ? 27 : 0); }
-    if (std::any_of(modes.begin(), modes.end(), [](int mode) { return mode < 0 || mode > 131071 || ((mode >> 10) & 7) == 7; }) ||
-        (modes.size() > 1 && (warm || decode_repeat < 2))) {
-        throw std::invalid_argument("decode modes must be 0..131071 with fence 0..6, comparisons require --decode-repeat >= 2 and --warm 0");
+    const bool compare_mtp = check_mtp && reuse_prefix && modes.size() > 1;
+    if (std::any_of(modes.begin(), modes.end(), [](int mode) { return mode < 0 || mode > 524287 || ((mode >> 10) & 7) == 7; }) ||
+        (modes.size() > 1 && (warm || (!compare_mtp && decode_repeat < 2)))) {
+        throw std::invalid_argument("decode modes must be 0..524287 with fence 0..6, comparisons require --warm 0 and either --decode-repeat >= 2 or --reuse-prefix --mtp-check");
     }
     if (decode_repeat < 1 || (decode_repeat > 1 && (repeat != 1 || max_tokens < 1 || !check.empty() || !routes_out.empty()))) {
         throw std::invalid_argument("decode repetitions require positive token counts and no --repeat, --check or --routes-out");
@@ -242,6 +244,7 @@ int main(int argc, char** argv) try {
          !check.empty() || !routes_out.empty() || max_tokens < 1 || !bench_spans.empty() || (check_mtp && decode_repeat != 1))) {
         throw std::invalid_argument("MTP needs --mtp-window 2 or 4, batched prefill and fixed host experts");
     }
+    if (local_limit < 0 || (local_limit && !local_cache)) throw std::invalid_argument("invalid local slots or missing dual cache");
     if (draft_limit < 0 || (draft_limit && draft_vocab.empty())) throw std::invalid_argument("--draft-limit requires a nonnegative limit and a vocabulary");
     if (compact_head && !mx8) throw std::invalid_argument("--compact-head requires --nano-mx8");
     const Model model(argv[1], devices, ends, mtp_window != 0, mx8, compact_head);
@@ -261,6 +264,7 @@ int main(int argc, char** argv) try {
     if (offload) options.nano_expert_device = 0;
     options.nano_local_cache = local_cache;
     options.nano_stripe_cache = stripe;
+    options.nano_local_limit = local_limit;
     options.nano_fp4_terms = fp4_terms;
     options.overlap_nano_experts = overlap_nano;
     options.four_row_verification = mtp_window == 4;
@@ -440,7 +444,7 @@ int main(int argc, char** argv) try {
             const int mode = modes[index];
             const DecodeOptions decode_options{bool(mode & 1), bool(mode & 2), bool(mode & 4), bool(mode & 8), bool(mode & 16),
                                       bool(mode & 32), bool(mode & 64), bool(mode & 128), bool(mode & 256), bool(mode & 512), unsigned((mode >> 10) & 7),
-                                      bool(mode & 8192), bool(mode & 16384), bool(mode & 32768), bool(mode & 65536)};
+                                      bool(mode & 8192), bool(mode & 16384), bool(mode & 32768), bool(mode & 65536), bool(mode & 131072), bool(mode & 262144)};
             auto& rates = trials[index];
             const auto prefix = std::span(prompt).first(prompt.size() - 1);
             const auto cached = reuse_prefix && saved.size() <= prefix.size() &&
@@ -524,7 +528,12 @@ int main(int argc, char** argv) try {
                           << ", first ms " << ms*(stage_time("wall: first segment")-first)
                           << ", later ms " << ms*(stage_time("wall: later segment")-later) << '\n';
             }
-            if (check_mtp) {
+            const auto timed_counters = program.counters();
+            const auto timed_first = stage_time("wall: first segment") - first;
+            const auto timed_later = stage_time("wall: later segment") - later;
+            // The first trial is checked against serial. Each later mode
+            // must reproduce that exact vector from the same prefix.
+            if (check_mtp && !trial) {
                 program.restore_prefix();
                 token = prompt.back();
                 const auto serial_start = Clock::now();
@@ -546,11 +555,11 @@ int main(int argc, char** argv) try {
                       << program.counters().cpu_experts << ", exchanges " << program.counters().expert_swaps << "\n";
             prefill_seconds += prefill, decode_seconds += decode;
             prefill_tokens += fresh, decode_tokens += generated.size();
-            if (decode_repeat > 1) {
-                const auto& after = program.counters();
+            if (decode_repeat > 1 || compare_mtp) {
+                const auto& after = timed_counters;
                 const auto steps = after.tokens - before.tokens;
                 if (!steps || decode <= 0) { throw std::runtime_error("empty decode measurement"); }
-                rates.push_back(static_cast<double>(steps) / decode);
+                rates.push_back(static_cast<double>(generated.size()) / decode);
                 std::cerr << "decode mode " << mode << " run " << run + 1 << ": " << steps << " steps including EOS if emitted, "
                           << rates.back() << " tok/s, swaps " << after.expert_swaps - before.expert_swaps
                           << ", CPU experts/step " << double(after.cpu_experts - before.cpu_experts) / steps
@@ -560,8 +569,8 @@ int main(int argc, char** argv) try {
                           << ", background warming ms/step " << 1e3 * (after.warm_async_seconds - before.warm_async_seconds) / steps
                           << ", warming wait ms/step " << 1e3 * (after.warm_wait_seconds - before.warm_wait_seconds) / steps
                           << ", CPU join ms/step " << 1e3 * (after.cpu_join_seconds - before.cpu_join_seconds) / steps
-                          << ", first ms/step " << 1e3 * (stage_time("wall: first segment") - first) / steps
-                          << ", later ms/step " << 1e3 * (stage_time("wall: later segment") - later) / steps
+                          << ", first ms/step " << 1e3 * timed_first / steps
+                          << ", later ms/step " << 1e3 * timed_later / steps
                           << ", router readback ms/step " << 1e3 * (after.route_wait_seconds - before.route_wait_seconds) / steps << '\n';
             }
             if (decode_options.events) {
@@ -577,7 +586,7 @@ int main(int argc, char** argv) try {
             else if (generated != first_generation) { identical = false; }
         }
         std::cout << tekken.decode(first_generation, false) << '\n';
-        for (std::size_t i = 0; decode_repeat > 1 && i < modes.size(); ++i) {
+        for (std::size_t i = 0; (decode_repeat > 1 || compare_mtp) && i < modes.size(); ++i) {
             auto& rates = trials[i];
             std::sort(rates.begin(), rates.end());
             const double median = (rates[(rates.size() - 1) / 2] + rates[rates.size() / 2]) * 0.5;

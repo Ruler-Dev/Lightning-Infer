@@ -440,3 +440,27 @@ for 6144 tokens (90.49 tok/s, turns 91.70, 91.85, 88.01). All three
 serial greedy checks passed. Draft time fell to 6.50 s but verification
 required 2941 windows vs 2841. Local capacity also changed to 1421 slots,
 so this comparison includes a placement change. Keep the full draft list.
+
+### Remote GPU scheduling with fixed residency
+
+Use the previous dual-cache command with `--local-slots 1385`, the full
+draft vocabulary and the five `--decode-mode` flags in table order.
+Bit 17 replays a CUDA graph on the PRO, reading a small job table from
+a stable buffer. Bit 18 offloads submission and synchronization to a
+dedicated host thread. Neither is enabled by default. The fixed slot
+count must fit after the normal desktop reserve.
+
+| Mode | Ledger | Rollback | Snapshots | Total tok/s |
+|---|---:|---:|---:|---:|
+| 107155 active worker | 95.44 | 89.91 | 90.94 | 92.04 |
+| 41619 pool | 97.79 | 90.91 | 91.48 | 93.29 |
+| 238227 active + graph | 99.42 | 92.62 | 92.83 | 94.85 |
+| 369299 active + thread | 97.86 | 90.59 | 91.51 | 93.22 |
+| 500371 active + graph + thread | 98.43 | 91.71 | 92.38 | 94.08 |
+
+Each row counts 6144 output tokens over summed decode seconds. One
+process, fixed order, first mode pays for a colder cache. All 15 ID
+sequences match, with a separate serial check per turn. Both GPUs
+passed the device-table FP64 test and the attention and dense tests.
+Mini Nano and Flash and the AVX2 regression passed. The thread did
+not beat direct graph submission. Use 238227 for the next experiment.

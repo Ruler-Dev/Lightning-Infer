@@ -661,8 +661,9 @@ __global__ void mma_window(const __grid_constant__ NanoWindow window, const unsi
     }
 }
 
-template<bool Up>
-__global__ void window_project(const __grid_constant__ NanoWindow window, int latent, int width,
+struct JobView { const DecodeExperts* jobs; };
+template<bool Up, class Window>
+__global__ void window_project(const __grid_constant__ Window window, int latent, int width,
                                float clamp, const float* x, float* out) {
     const int t = blockIdx.z, e = blockIdx.y;
     const auto& job = window.jobs[t];
@@ -694,7 +695,8 @@ __global__ void merge_rows(const float* remote, const float* local, const float*
     result[i] = value;
 }
 
-__global__ void window_sum(const __grid_constant__ NanoWindow window, int latent, const float* rows, float* sum) {
+template<class Window>
+__global__ void window_sum(const __grid_constant__ Window window, int latent, const float* rows, float* sum) {
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= latent) { return; }
     const int t = blockIdx.y;
@@ -1039,6 +1041,21 @@ void matvec_q8_0_rows(const void* weight, int rows, int cols, const float* x, fl
 
 void matvec_fp32(const float* weight, int rows, int cols, const float* x, float* out, cudaStream_t stream) {
     matvec_fp32_kernel<<<(rows + 7) / 8, kThreads, 0, stream>>>(weight, rows, cols, x, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void nano_device_jobs(const DecodeExperts* jobs, int count, int most, float clamp,
+                      const float* x, float* hidden, float* rows, float* sum, cudaStream_t stream) {
+    if (!jobs || count < 1 || count > 4 || most < 0 || most > DecodeExperts::limit)
+        throw std::invalid_argument("invalid device jobs");
+    const JobView view{jobs};
+    if (most) {
+        window_project<true><<<dim3(4096 / 8, most, count), kThreads, 0, stream>>>(view, 768, 4096, clamp, x, hidden);
+        CUDA_CHECK(cudaGetLastError());
+        window_project<false><<<dim3(768 / 8, most, count), kThreads, 0, stream>>>(view, 768, 4096, clamp, hidden, rows);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    window_sum<<<dim3(blocks_for(768), count), kThreads, 0, stream>>>(view, 768, rows, sum);
     CUDA_CHECK(cudaGetLastError());
 }
 

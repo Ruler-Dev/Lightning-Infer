@@ -146,6 +146,11 @@ int main(int argc, char** argv) try {
     for (int i : {0, 2, 3}) { std::copy(result.begin(), result.end(), expected_window.begin() + i * latent); }
     k::decode_nano_window(jobs, 4, latent, width, 2, all, hidden, rows, sum, nullptr);
     check(sum, expected_window, 3e-6);
+    auto* device_jobs = upload(std::vector<k::DecodeExperts>(jobs, jobs+4));
+    CUDA_CHECK(cudaMemset(sum, 0xff, 4*latent*sizeof(float)));
+    k::nano_device_jobs(device_jobs, 4, batch.count, 2, all, hidden, rows, sum, nullptr);
+    check(sum, expected_window, 3e-6);
+    CUDA_CHECK(cudaFree(device_jobs));
     // Two pinned partial sums, optional device subtotal. Check the original
     // reduction order and all combinations of empty contributor groups.
     float* pinned = nullptr;
