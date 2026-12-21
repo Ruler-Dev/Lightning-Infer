@@ -432,3 +432,11 @@ Total 6144 in 66.3982 seconds, 92.53 tok/s, exit 0. First prefill 821.55
 tok/s. The same 1385 local slots, proposal counts and accepted counts
 as the preceding replay. The combined improvement does not isolate the
 worker's contribution. No production preset was changed.
+
+### Shorter MTP vocabulary
+
+With mode 107155 and `--draft-limit 12288` the same replay took 67.9007 s
+for 6144 tokens (90.49 tok/s, turns 91.70, 91.85, 88.01). All three
+serial greedy checks passed. Draft time fell to 6.50 s but verification
+required 2941 windows vs 2841. Local capacity also changed to 1421 slots,
+so this comparison includes a placement change. Keep the full draft list.

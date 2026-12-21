@@ -86,6 +86,7 @@ int main(int argc, char** argv) try {
     bool check_mtp = false;
     bool overlap_nano = false;
     std::string draft_vocab;
+    int draft_limit = 0;
     bool reuse_prefix = false;
     bool raw = false, cpu_experts = false, profile = false, generic = false, prefetch = false, host = false, serial_segments = false;
     double pin_gib = 0;
@@ -116,6 +117,7 @@ int main(int argc, char** argv) try {
         else if (flag == "--mtp-window") { mtp_window = std::stoi(value()); }
         else if (flag == "--mtp-check") { check_mtp = true; }
         else if (flag == "--overlap-nano") { overlap_nano = true; }
+        else if (flag == "--draft-limit") { draft_limit = std::stoi(value()); }
         else if (flag == "--draft-vocab") { draft_vocab = value(); }
         else if (flag == "--reuse-prefix") { reuse_prefix = true; }
         else if (flag == "--chat-jsonl") {
@@ -240,6 +242,7 @@ int main(int argc, char** argv) try {
          !check.empty() || !routes_out.empty() || max_tokens < 1 || !bench_spans.empty() || (check_mtp && decode_repeat != 1))) {
         throw std::invalid_argument("MTP needs --mtp-window 2 or 4, batched prefill and fixed host experts");
     }
+    if (draft_limit < 0 || (draft_limit && draft_vocab.empty())) throw std::invalid_argument("--draft-limit requires a nonnegative limit and a vocabulary");
     if (compact_head && !mx8) throw std::invalid_argument("--compact-head requires --nano-mx8");
     const Model model(argv[1], devices, ends, mtp_window != 0, mx8, compact_head);
     std::unique_ptr<MtpHead> predictor;
@@ -247,7 +250,11 @@ int main(int argc, char** argv) try {
         if (!model.nano()) { throw std::invalid_argument("MTP replay requires Nano"); }
         predictor = std::make_unique<MtpHead>(model, *devices.back(), std::min<unsigned>(context, max_tokens));
         if (fp4_terms) { predictor->set_nano_fp4(fp4_terms); }
-        if (!draft_vocab.empty()) { predictor->set_draft_vocab(read_draft_ids(draft_vocab)); }
+        if (!draft_vocab.empty()) {
+            auto ids = read_draft_ids(draft_vocab);
+            if (draft_limit && size_t(draft_limit) < ids.size()) ids.resize(draft_limit);
+            predictor->set_draft_vocab(ids);
+        }
     }
     ProgramOptions options;
     options.paired_verification = mtp_window != 0;
