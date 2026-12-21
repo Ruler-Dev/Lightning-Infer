@@ -13,7 +13,9 @@
 // 4 four-row Q8 tiles, 8 overlap first-segment promotions, 16 grouped device experts. Multiple modes alternate order with fixed expert placement.
 // 32 enqueue mixer/shared before waiting for pinned router, 64 flush + pinned host result,
 // 128 alternate Q8 matvec, 256 diagnostic stream intervals (time separately), 512 GDP graphs.
-// --decode-repeat N: replay each prompt from reset, time decode alone and compare greedy IDs.
+// Bits 10..12 select submission before the CPU join: 0 none, 1 stream query, 2 stream sync,
+// 3 event record, 4 record + query, 5 record + sync, 6 record + poll.
+// --decode-repeat N: replay each prompt from reset (or --reuse-prefix snapshot) and compare greedy IDs.
 // Expert residency persists across repetitions, including any --warm promotions.
 // --warm N: with --host-experts, up to N experts per device and token move from RAM to the device
 // in place of colder ones.
@@ -175,9 +177,9 @@ int main(int argc, char** argv) try {
     }
     // Explicit mode 0 keeps the serial CPU/router path for comparisons.
     if (modes.empty()) { modes.push_back(host ? 27 : 0); }
-    if (std::any_of(modes.begin(), modes.end(), [](int mode) { return mode < 0 || mode > 1023; }) ||
+    if (std::any_of(modes.begin(), modes.end(), [](int mode) { return mode < 0 || mode > 7167; }) ||
         (modes.size() > 1 && (warm || decode_repeat < 2))) {
-        throw std::invalid_argument("decode modes must be 0..1023, comparisons require --decode-repeat >= 2 and --warm 0");
+        throw std::invalid_argument("decode modes must be 0..7167, comparisons require --decode-repeat >= 2 and --warm 0");
     }
     if (decode_repeat < 1 || (decode_repeat > 1 && (repeat != 1 || max_tokens < 1 || !check.empty() || !routes_out.empty()))) {
         throw std::invalid_argument("decode repetitions require positive token counts and no --repeat, --check or --routes-out");
@@ -197,10 +199,10 @@ int main(int argc, char** argv) try {
     if (!histories.empty() && (users.size() != histories.size() || raw || !system.empty())) {
         throw std::invalid_argument("pass --chat-jsonl without other prompt options");
     }
-    if (reuse_prefix && (histories.empty() || !host || warm || batch < 2 || repeat != 1 || decode_repeat != 1 ||
-                         modes.size() > 1 || !check.empty() || !routes_out.empty())) {
+    if (reuse_prefix && (histories.empty() || !host || warm || batch < 2 || repeat != 1 ||
+                         !check.empty() || !routes_out.empty())) {
         throw std::invalid_argument("--reuse-prefix requires --chat-jsonl, batched prefill, fixed host experts "
-                                    "and a single trial without dumps or route export");
+                                    "and no --repeat, dumps or route export");
     }
     std::vector<std::unique_ptr<DeviceContext>> contexts;
     contexts.push_back(std::make_unique<DeviceContext>(0));
@@ -408,7 +410,7 @@ int main(int argc, char** argv) try {
             const auto index = (trial + run) % modes.size();
             const int mode = modes[index];
             const DecodeOptions decode_options{bool(mode & 1), bool(mode & 2), bool(mode & 4), bool(mode & 8), bool(mode & 16),
-                                      bool(mode & 32), bool(mode & 64), bool(mode & 128), bool(mode & 256), bool(mode & 512)};
+                                      bool(mode & 32), bool(mode & 64), bool(mode & 128), bool(mode & 256), bool(mode & 512), unsigned(mode >> 10)};
             auto& rates = trials[index];
             const auto prefix = std::span(prompt).first(prompt.size() - 1);
             const auto cached = reuse_prefix && saved.size() <= prefix.size() &&
@@ -419,7 +421,7 @@ int main(int argc, char** argv) try {
             if (cached) { program.restore_prefix(); }
             if (batch > 1 && !dump.is_open()) {
                 if (fresh) { program.prefill(prefix.subspan(cached)); }
-                if (reuse_prefix) {
+                if (reuse_prefix && (!cached || fresh)) {
                     program.save_prefix();
                     saved.assign(prefix.begin(), prefix.end());
                 }

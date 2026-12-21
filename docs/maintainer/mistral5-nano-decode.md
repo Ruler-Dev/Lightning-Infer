@@ -273,3 +273,24 @@ that can include concurrent GPU work. They are not additive savings.
 Serial checks ran after each timed decode and are excluded from throughput.
 The replay supplies recorded conversation history and does not feed generated
 replies into the next prompt. No claim of end-to-end task completion.
+
+### Submission before CPU join
+
+Repeat --decode-mode with each mask below, --decode-repeat 2, --reuse-prefix
+and --max-tokens 192, omitting --mtp-check. Each trial restores the same
+prefix and resets the predictor. Two passes rotate the starting mode by
+one. All 42 generations matched the first generation for their prompt.
+
+| Mask | Before joining CPU | Ledger | Rollback | Snapshots |
+|---|---|---:|---:|---:|
+| 659 | none | 58.33 | 57.77 | 56.67 |
+| 1683 | stream query | 59.88 | 59.23 | 57.24 |
+| 2707 | stream sync | 58.67 | 57.40 | 55.25 |
+| 3731 | record event | 60.37 | 59.01 | 57.11 |
+| 4755 | record and query | 60.37 | 58.92 | 57.27 |
+| 5779 | record and sync | 58.27 | 56.95 | 55.37 |
+| 6803 | record and poll | 58.08 | 57.06 | 55.05 |
+
+Medians in tok/s. The first baseline trial includes graph setup. Nonblocking
+variants were close, and blocking did not help consistently. These short
+diagnostics do not justify changing defaults or claiming a Windows penalty.
