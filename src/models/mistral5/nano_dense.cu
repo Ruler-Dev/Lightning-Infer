@@ -97,6 +97,49 @@ __global__ void dense_kernel(const __nv_bfloat16* weights, int rows, unsigned co
 
 } // namespace
 
+__global__ void pick_rows(const float* logits, int vocab, int* picks) {
+    __shared__ float scores[512];
+    __shared__ int ids[512];
+    const int lane = threadIdx.x;
+    const auto* row = logits + blockIdx.x * vocab;
+    float best = -INFINITY;
+    int id = vocab;
+    for (int i = lane; i < vocab; i += blockDim.x) {
+        if (row[i] > best || (row[i] == best && i < id)) { best = row[i]; id = i; }
+    }
+    scores[lane] = best;
+    ids[lane] = id;
+    for (int step = blockDim.x / 2; step; step /= 2) {
+        __syncthreads();
+        if (lane < step) {
+            const int j = lane + step;
+            if (scores[j] > scores[lane] || (scores[j] == scores[lane] && ids[j] < ids[lane])) {
+                scores[lane] = scores[j];
+                ids[lane] = ids[j];
+            }
+        }
+    }
+    if (!lane) { picks[blockIdx.x] = isnan(row[0]) ? 0 : ids[0]; }
+}
+
+void nano_pick(const float* logits, int vocab, int tokens, int* picks, cudaStream_t stream) {
+    pick_rows<<<tokens, 512, 0, stream>>>(logits, vocab, picks);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void gather_rows(const unsigned short* weights, const int* ids, int cols, unsigned short* out) {
+    const auto row = blockIdx.x;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+        out[row * cols + i] = weights[ids[row] * cols + i];
+    }
+}
+
+void nano_gather(const void* weights, const int* ids, int count, int cols, void* out, cudaStream_t stream) {
+    gather_rows<<<count, 256, 0, stream>>>(static_cast<const unsigned short*>(weights), ids, cols,
+                                          static_cast<unsigned short*>(out));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void nano_dense(const void* bf16, int rows, int cols, const float* x, float* out,
                 int tokens, cudaStream_t stream, bool tensor) {
     if (!bf16 || !x || !out || rows <= 0 || cols <= 0 || tokens <= 0) {

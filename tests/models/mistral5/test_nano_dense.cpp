@@ -58,6 +58,37 @@ void check(int rows, int cols, int tokens, bool tensor = false) {
 
 int main(int argc, char** argv) try {
     CUDA_CHECK(cudaSetDevice(argc > 1 ? std::stoi(argv[1]) : 0));
+    {
+        constexpr int cols = 262144;
+        std::vector<float> logits(cols * 4, -10.f);
+        logits[cols - 1] = 4;
+        logits[cols + 999] = logits[cols + 1024] = -1;
+        logits[cols * 3 + 4097] = 0;
+        DeviceBuffer scores(logits.size() * sizeof(float)), ids(4 * sizeof(int));
+        scores.copy_from_host(logits.data(), scores.bytes);
+        models::mistral5::kernels::nano_pick(static_cast<const float*>(scores.p), cols, 4,
+                                            static_cast<int*>(ids.p), nullptr);
+        std::vector<int> result(4);
+        ids.copy_to_host(result.data(), ids.bytes);
+        if (result != std::vector<int>{cols - 1, 999, 0, 4097}) { throw std::runtime_error("greedy tie break"); }
+    }
+    {
+        constexpr int width = 3072;
+        std::vector<std::uint16_t> matrix(width * 5), packed(width * 3);
+        for (std::size_t i = 0; i < matrix.size(); ++i) { matrix[i] = static_cast<std::uint16_t>(i); }
+        const int order[] = {4, 0, 3};
+        DeviceBuffer weights(matrix.size() * sizeof(std::uint16_t)), map(sizeof(order));
+        DeviceBuffer output(packed.size() * sizeof(std::uint16_t));
+        weights.copy_from_host(matrix.data(), weights.bytes);
+        map.copy_from_host(order, sizeof(order));
+        models::mistral5::kernels::nano_gather(weights.p, static_cast<const int*>(map.p), 3, width, output.p, nullptr);
+        output.copy_to_host(packed.data(), output.bytes);
+        for (int i = 0; i < 3 * width; ++i) {
+            if (packed[i] != matrix[order[i / width] * width + i % width]) {
+                throw std::runtime_error("draft head row changed");
+            }
+        }
+    }
     for (int tokens : {1, 2, 5}) {
         check(7, 67, tokens);       // Partial row group, warp and token tile.
         check(24, 3072, tokens);   // GDP decay.

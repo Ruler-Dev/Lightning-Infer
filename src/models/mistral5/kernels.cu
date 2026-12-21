@@ -7,6 +7,7 @@
 #include <cuda_fp16.h>
 #include <cstdlib>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -141,7 +142,7 @@ __global__ void silu_gate_kernel(float* x, const float* gate, int count) {
 // Token-batched causal conv: out[t][c] over inputs x[0..tokens) preceded by `history`, then the
 // history is advanced to the last kernel-1 inputs. One thread per channel.
 __global__ void conv_silu_tokens_kernel(float* history, const float* x, const float* taps, int channels,
-                                        int kernel, float* out, int tokens, float* after_first) {
+                                        int kernel, float* out, int tokens, float* after_first, int snapshot_stride) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) { return; }
     const float* tap = taps + static_cast<long long>(c) * kernel;
@@ -163,7 +164,12 @@ __global__ void conv_silu_tokens_kernel(float* history, const float* x, const fl
     if (blockIdx.y == 0 && (after_first || gridDim.y == 1)) {
         for (int j = 0; j < kernel - 1; ++j) {
             const auto idx = static_cast<long long>(j) * channels + c;
-            if (after_first) { after_first[idx] = input(j + 2 - kernel); }
+            if (after_first) {
+                const int snapshots = snapshot_stride ? tokens - 1 : 1;
+                for (int t = 0; t < snapshots; ++t) {
+                    after_first[t * snapshot_stride + idx] = input(t + j + 2 - kernel);
+                }
+            }
             if (gridDim.y == 1) { history[idx] = input(tokens + j + 1 - kernel); }
         }
     }
@@ -181,7 +187,7 @@ __global__ void l2_normalize_rows_kernel(float* data, int dim, float scale) {
 // One block per head, one thread per value column j (it owns state[:, j]).
 __global__ void gdp_update_kernel(GdpGeometry g, float* state, const float* q, const float* k,
                                   const float* v, const float* decay, const float* beta,
-                                  const float* a_log, const float* dt_bias, float* out, int tokens, float* after_first) {
+                                  const float* a_log, const float* dt_bias, float* out, int tokens, float* after_first, int snapshot_stride) {
     const int head = blockIdx.x;
     float* s       = state + static_cast<long long>(head) * g.key_dim * g.value_dim;
     // Tokens in order; per token the inputs are [heads][...] rows, contiguous token after token.
@@ -210,9 +216,9 @@ __global__ void gdp_update_kernel(GdpGeometry g, float* state, const float* q, c
                 }
             }
             const float* qq = qt + static_cast<long long>(head) * g.key_dim;
-            if (after_first && t == 0) {
+            if (after_first && (snapshot_stride ? t + 1 < tokens : t == 0)) {
                 for (int i = 0; i < g.key_dim; ++i) {
-                    after_first[(static_cast<long long>(head) * g.key_dim + i) * g.value_dim + j] = s[i * g.value_dim + j];
+                    after_first[t * snapshot_stride + (static_cast<long long>(head) * g.key_dim + i) * g.value_dim + j] = s[i * g.value_dim + j];
                 }
             }
             double sum = 0;
@@ -579,6 +585,43 @@ __global__ void experts_sum(DecodeExperts jobs, int latent, const float* rows, f
     sum[row] = v;
 }
 
+// Keep the arithmetic order of experts_up/down and experts_sum while
+// submitting all token rows in three launches. CPU-only rows emit zero.
+struct NanoWindow {
+    DecodeExperts jobs[4];
+};
+
+template<bool Up>
+__global__ void window_project(const __grid_constant__ NanoWindow window, int latent, int width,
+                               float clamp, const float* x, float* out) {
+    const int t = blockIdx.z, e = blockIdx.y;
+    const auto& job = window.jobs[t];
+    if (e >= job.count) { return; }
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int index = t * DecodeExperts::limit + e;
+    float value = Up ? DecodeNano::gemv(job.up[e], row, latent, x + t * latent)
+                     : DecodeNano::gemv(job.down[e], row, width, x + index * width);
+    if ((threadIdx.x & 31) != 0) { return; }
+    if constexpr (Up) {
+        if (clamp > 0) { value = clamp * tanhf(value / clamp); }
+        out[index * width + row] = value > 0 ? value * value : 0.f;
+    } else {
+        out[index * latent + row] = value;
+    }
+}
+
+__global__ void window_sum(const __grid_constant__ NanoWindow window, int latent, const float* rows, float* sum) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= latent) { return; }
+    const int t = blockIdx.y;
+    const auto& job = window.jobs[t];
+    float v = 0;
+    for (int e = 0; e < job.count; ++e) {
+        v = __fmaf_rn(job.scale[e], rows[(t * DecodeExperts::limit + e) * latent + row], v);
+    }
+    sum[t * latent + row] = v;
+}
+
 // ---- Token-batched products (prefill): out[t][r] = sum_c W[r][c] x[t][c].
 // A lane is a token: it keeps 32 inputs of one column block in registers and walks kTokenRows
 // rows, whose 32 weights every lane of the warp decodes alike. The warps of a CUDA block share
@@ -912,6 +955,30 @@ void matvec_q8_0_rows(const void* weight, int rows, int cols, const float* x, fl
 
 void matvec_fp32(const float* weight, int rows, int cols, const float* x, float* out, cudaStream_t stream) {
     matvec_fp32_kernel<<<(rows + 7) / 8, kThreads, 0, stream>>>(weight, rows, cols, x, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void decode_nano_window(const DecodeExperts* jobs, int tokens, int latent, int width, float clamp,
+                        const float* x, float* hidden, float* rows, float* sum, cudaStream_t stream) {
+    if (!jobs || tokens < 1 || tokens > 4 || latent != 768 || width != 4096) {
+        throw std::invalid_argument("invalid Nano expert window");
+    }
+    NanoWindow window{};
+    int most = 0;
+    for (int i = 0; i < tokens; ++i) {
+        if (jobs[i].count < 0 || jobs[i].count > DecodeExperts::limit || (jobs[i].count && !jobs[i].nano)) {
+            throw std::invalid_argument("invalid Nano expert job");
+        }
+        window.jobs[i] = jobs[i];
+        most = std::max(most, jobs[i].count);
+    }
+    if (most) {
+        window_project<true><<<dim3(width / 8, most, tokens), kThreads, 0, stream>>>(window, latent, width, clamp, x, hidden);
+        CUDA_CHECK(cudaGetLastError());
+        window_project<false><<<dim3(latent / 8, most, tokens), kThreads, 0, stream>>>(window, latent, width, clamp, hidden, rows);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    window_sum<<<dim3(blocks_for(latent), tokens), kThreads, 0, stream>>>(window, latent, rows, sum);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1327,9 +1394,9 @@ __global__ void conv_history_kernel(float* history, const float* x, int channels
 }
 
 void conv_silu(float* history, const float* x, const float* taps, int channels, int kernel,
-               float* out, int tokens, cudaStream_t stream, float* after_first) {
+               float* out, int tokens, cudaStream_t stream, float* after_first, int snapshot_stride) {
     const dim3 grid(blocks_for(channels), (tokens + 15) / 16);
-    conv_silu_tokens_kernel<<<grid, kThreads, 0, stream>>>(history, x, taps, channels, kernel, out, tokens, after_first);
+    conv_silu_tokens_kernel<<<grid, kThreads, 0, stream>>>(history, x, taps, channels, kernel, out, tokens, after_first, snapshot_stride);
     CUDA_CHECK(cudaGetLastError());
     if (grid.y == 1) { return; }
     conv_history_kernel<<<blocks_for(channels), kThreads, 0, stream>>>(history, x, channels, kernel, tokens);
@@ -1373,7 +1440,7 @@ __global__ void gdp_prepare_kernel(GdpGeometry g, float* decay, float* beta, con
 
 template <int R>
 __global__ void gdp_scan_kernel(GdpGeometry g, float* state, const float* q, const float* k, const float* v,
-                                const float* decay, const float* beta, float* out, int tokens, float* after_first) {
+                                const float* decay, const float* beta, float* out, int tokens, float* after_first, int snapshot_stride) {
     const int j = blockIdx.x, head = blockIdx.y, lane = threadIdx.x;
     float* base = state + static_cast<long long>(head) * g.key_dim * g.value_dim + j;
     float s[R];
@@ -1399,10 +1466,10 @@ __global__ void gdp_scan_kernel(GdpGeometry g, float* state, const float* q, con
         for (int r = 0; r < R; ++r) { partial += s[r] * qt[32 * r]; }
         const float sum = warp_sum(partial);
         if (lane == 0) { out[(static_cast<long long>(t) * g.heads + head) * g.value_dim + j] = sum; }
-        if (after_first && t == 0) {
+        if (after_first && (snapshot_stride ? t + 1 < tokens : t == 0)) {
             for (int r = 0; r < R; ++r) {
                 const auto row = static_cast<long long>(head) * g.key_dim + lane + 32 * r;
-                after_first[row * g.value_dim + j] = s[r];
+                after_first[t * snapshot_stride + row * g.value_dim + j] = s[r];
             }
         }
     }
@@ -1415,28 +1482,28 @@ void gdp_update_reference(const GdpGeometry& geometry, float* state, const float
                           const float* v, const float* decay, const float* beta, const float* a_log,
                           const float* dt_bias, float* out, int tokens, cudaStream_t stream) {
     gdp_update_kernel<<<geometry.heads, geometry.value_dim < 1024 ? geometry.value_dim : 1024, 0, stream>>>(
-        geometry, state, q, k, v, decay, beta, a_log, dt_bias, out, tokens, nullptr);
+        geometry, state, q, k, v, decay, beta, a_log, dt_bias, out, tokens, nullptr, 0);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void gdp_update(const GdpGeometry& geometry, float* state, const float* q, const float* k,
                 const float* v, float* decay, float* beta, const float* a_log,
-                const float* dt_bias, float* out, int tokens, cudaStream_t stream, float* after_first) {
+                const float* dt_bias, float* out, int tokens, cudaStream_t stream, float* after_first, int snapshot_stride) {
     const dim3 grid(geometry.value_dim, geometry.heads);
     if ((geometry.key_dim == 128 || geometry.key_dim == 64) && geometry.value_dim <= 65535) {
         const long long count = static_cast<long long>(tokens) * geometry.heads;
         gdp_prepare_kernel<<<static_cast<unsigned>((count + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
             geometry, decay, beta, a_log, dt_bias, tokens);
         if (geometry.key_dim == 128) {
-            gdp_scan_kernel<4><<<grid, 32, 0, stream>>>(geometry, state, q, k, v, decay, beta, out, tokens, after_first);
+            gdp_scan_kernel<4><<<grid, 32, 0, stream>>>(geometry, state, q, k, v, decay, beta, out, tokens, after_first, snapshot_stride);
         } else {
-            gdp_scan_kernel<2><<<grid, 32, 0, stream>>>(geometry, state, q, k, v, decay, beta, out, tokens, after_first);
+            gdp_scan_kernel<2><<<grid, 32, 0, stream>>>(geometry, state, q, k, v, decay, beta, out, tokens, after_first, snapshot_stride);
         }
         CUDA_CHECK(cudaGetLastError());
         return;
     }
     gdp_update_kernel<<<geometry.heads, geometry.value_dim < 1024 ? geometry.value_dim : 1024, 0, stream>>>(
-        geometry, state, q, k, v, decay, beta, a_log, dt_bias, out, tokens, after_first);
+        geometry, state, q, k, v, decay, beta, a_log, dt_bias, out, tokens, after_first, snapshot_stride);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "core/device.h"
 #include "models/mistral5/kernels.h"
 
@@ -79,8 +80,8 @@ int main(int argc, char** argv) try {
     for (float& v : x) { v = std::generate_canonical<float, 24>(rng) * 2 - 1; }
     auto* dx = upload(x);
     auto* hidden = upload(std::vector<float>(65 * width));
-    auto* rows = upload(std::vector<float>(2 * latent));
-    auto* sum = upload(std::vector<float>(latent));
+    auto* rows = upload(std::vector<float>(40 * latent));
+    auto* sum = upload(std::vector<float>(4 * latent));
     std::vector<double> expected(65 * width);
     for (int r = 0; r < width; ++r) {
         expected[r] = up[0].dot(r, latent, x.data() + latent);
@@ -137,6 +138,15 @@ int main(int argc, char** argv) try {
     }
     k::decode_experts(batch, latent, width, 2, dx, hidden, rows, sum, nullptr);
     check(sum, result, 3e-6);
+    k::DecodeExperts jobs[4]{batch, {}, batch, batch};
+    std::vector<float> repeated(4 * latent);
+    for (int i = 0; i < 4; ++i) { std::copy_n(x.begin(), latent, repeated.begin() + i * latent); }
+    auto* all = upload(repeated);
+    std::vector<double> expected_window(4 * latent);
+    for (int i : {0, 2, 3}) { std::copy(result.begin(), result.end(), expected_window.begin() + i * latent); }
+    k::decode_nano_window(jobs, 4, latent, width, 2, all, hidden, rows, sum, nullptr);
+    check(sum, expected_window, 3e-6);
+    CUDA_CHECK(cudaFree(all));
     CUDA_CHECK(cudaFree(dx));
     CUDA_CHECK(cudaFree(hidden));
     CUDA_CHECK(cudaFree(rows));

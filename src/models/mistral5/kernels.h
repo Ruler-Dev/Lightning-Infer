@@ -53,6 +53,10 @@ struct DecodeExperts {
 void decode_experts(DecodeExperts jobs, int latent, int width, float clamp, const float* x, float* hidden,
                     float* rows, float* sum, cudaStream_t stream);
 
+// One job list per token. Scratch needs tokens * DecodeExperts::limit rows.
+void decode_nano_window(const DecodeExperts* jobs, int tokens, int latent, int width, float clamp,
+                        const float* x, float* hidden, float* rows, float* sum, cudaStream_t stream);
+
 // ---- Token-batched kernels. Activations are token-major: value d of token t at a[t * pitch + d]
 // (pitch = the vector length where none is given); `tokens` = 1 is the one-token case.
 
@@ -107,7 +111,7 @@ void silu_gate(float* x, const float* gate, int count, cudaStream_t stream);
 // in place. taps: [channels][kernel], oldest tap first. Optional after_first is
 // a distinct history-sized buffer for the history after consuming x[0].
 void conv_silu(float* history, const float* x, const float* taps, int channels, int kernel,
-               float* out, int tokens, cudaStream_t stream, float* after_first = nullptr);
+               float* out, int tokens, cudaStream_t stream, float* after_first = nullptr, int snapshot_stride = 0);
 // Each of `rows` rows of `dim` values: row *= scale / sqrt(sum(row^2) + 1e-6).
 void l2_normalize_rows(float* data, int rows, int dim, float scale, cudaStream_t stream);
 
@@ -120,10 +124,11 @@ struct GdpGeometry {
 // (normalised); v [heads][steps][value_dim]; decay [heads]; beta [heads][steps];
 // out [heads][value_dim].
 // decay and beta are overwritten (decay factors and gates) when the register scan runs.
+// For convolution and GDP, a positive snapshot_stride (floats) saves every nonfinal prefix.
 // Optional after_first receives the state after token zero, separately from the final state.
 void gdp_update(const GdpGeometry& geometry, float* state, const float* q, const float* k,
                 const float* v, float* decay, float* beta, const float* a_log,
-                const float* dt_bias, float* out, int tokens, cudaStream_t stream, float* after_first = nullptr);
+                const float* dt_bias, float* out, int tokens, cudaStream_t stream, float* after_first = nullptr, int snapshot_stride = 0);
 // The plain form (FP64 sums, state in device memory), kept as the check for the scan above.
 void gdp_update_reference(const GdpGeometry& geometry, float* state, const float* q, const float* k,
                 const float* v, const float* decay, const float* beta, const float* a_log,
