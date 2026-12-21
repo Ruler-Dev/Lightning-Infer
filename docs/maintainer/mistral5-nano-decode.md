@@ -411,3 +411,24 @@ Total 6144 in 68.2583 seconds, 90.01 tok/s, exit 0. Cold prefill 824.26
 tok/s. The run did not retain proportional placement. It is not a
 controlled attribution to the two kernels alone. At 2841 windows the
 100 tok/s budget is 21.63 ms/window including drafts.
+
+### Fixed-width expert dot products and active CPU worker
+
+Use mode 107155, adding bit 16. The CPU window runs on one dedicated
+dispatcher which spins briefly between layers, then parks. The receiver
+also spins briefly before parking. The GPU specializes windows to K=768
+and K=4096, unrolling four stripes with the same per-lane FMA order.
+The isolated SIMT group test went from 66.46 to 55.10 us/window on
+the PRO and from 45.37 to 36.24 on the 5080, with both oracle checks
+passing. These microbenchmarks reuse matrices.
+
+| Turn | Serial tok/s | MTP tok/s | Windows | Matched |
+|---|---:|---:|---:|---:|
+| Ledger | 41.41 | 96.98 | 901 | 2048 |
+| Rollback | 41.53 | 90.23 | 968 | 2048 |
+| Snapshots | 41.40 | 90.69 | 972 | 2048 |
+
+Total 6144 in 66.3982 seconds, 92.53 tok/s, exit 0. First prefill 821.55
+tok/s. The same 1385 local slots, proposal counts and accepted counts
+as the preceding replay. The combined improvement does not isolate the
+worker's contribution. No production preset was changed.

@@ -32,6 +32,7 @@ struct DecodeOptions {
     bool mapped_experts = false;
     bool flush_experts = false;
     bool merge_experts = false;
+    bool active_lane = false;
 };
 
 struct ProgramOptions {

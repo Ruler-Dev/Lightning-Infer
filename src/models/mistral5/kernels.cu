@@ -503,6 +503,25 @@ struct DecodeNano {
         for (int delta = 16; delta; delta /= 2) { sum += __shfl_down_sync(0xffffffffU, sum, delta); }
         return factor(w) * sum;
     }
+    // Specialize the two Nano widths so four lane-stripes can be in flight
+    // while preserving the original accumulator order in every warp.
+    template<int K>
+    __device__ static float window_dot(const void* weight, int row, const float* x) {
+        const auto* w = static_cast<const unsigned char*>(weight);
+        const int lane = threadIdx.x & 31;
+        float sum = 0;
+        #pragma unroll 4
+        for (int slice = 0; slice < K/64; ++slice) {
+            const int col = 2*lane + 64*slice;
+            const int index = row*K + col;
+            const float2 pair = ops::detail::decode_nvfp4_e2m1x2(w[index/2]);
+            const float2 v = reinterpret_cast<const float2*>(x)[col/2];
+            sum = fmaf(scale(w, index/16), fmaf(pair.x, v.x, pair.y*v.y), sum);
+        }
+        for (int delta = 16; delta; delta /= 2) sum += __shfl_down_sync(0xffffffffU, sum, delta);
+        return factor(w) * sum;
+    }
+
 };
 
 // The grid's second dimension selects a resident expert. Keep each dot's warp
@@ -650,8 +669,8 @@ __global__ void window_project(const __grid_constant__ NanoWindow window, int la
     if (e >= job.count) { return; }
     const int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int index = t * DecodeExperts::limit + e;
-    float value = Up ? DecodeNano::gemv(job.up[e], row, latent, x + t * latent)
-                     : DecodeNano::gemv(job.down[e], row, width, x + index * width);
+    float value = Up ? DecodeNano::window_dot<768>(job.up[e], row, x + t * latent)
+                     : DecodeNano::window_dot<4096>(job.down[e], row, x + index * width);
     if ((threadIdx.x & 31) != 0) { return; }
     if constexpr (Up) {
         if (clamp > 0) { value = clamp * tanhf(value / clamp); }

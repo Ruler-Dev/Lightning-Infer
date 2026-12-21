@@ -1200,10 +1200,68 @@ struct Program::Impl {
     std::array<std::vector<cpu::ExpertView>, 4> pair_cpu;
     PinnedBuffer pair_inputs, pair_outputs;
     PinnedBuffer router_readback;
+    // A single outstanding window. Stay awake between adjacent layers, then
+    // park during prefill, long serial checks or idle time.
+    class ActiveLane {
+        enum State : unsigned { idle, running, done, stop };
+        alignas(64) std::atomic<unsigned> state{idle};
+        std::function<double()> body;
+        std::exception_ptr failure;
+        double elapsed = 0;
+        std::thread thread;
+        void loop() {
+            for (;;) {
+                if (state.load(std::memory_order_acquire) == stop) return;
+                if (state.load(std::memory_order_acquire) == running) {
+                    try { elapsed = body(); }
+                    catch (...) { failure = std::current_exception(); }
+                    state.store(done, std::memory_order_release);
+                    state.notify_one();
+                }
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+                for (;;) {
+                    const unsigned seen = state.load(std::memory_order_acquire);
+                    if (seen == running || seen == stop) break;
+                    if (std::chrono::steady_clock::now() >= until) state.wait(seen, std::memory_order_acquire);
+                    else _mm_pause();
+                }
+            }
+        }
+    public:
+        ActiveLane() : thread([this] { loop(); }) {}
+        ~ActiveLane() {
+            state.store(stop, std::memory_order_release);
+            state.notify_one();
+            thread.join();
+        }
+        void submit(std::function<double()> work) {
+            body = std::move(work);
+            failure = {};
+            state.store(running, std::memory_order_release);
+            state.notify_one();
+        }
+        void wait() const {
+            for (int i = 0; i < 8192; ++i) {
+                if (state.load(std::memory_order_acquire) == done) return;
+                _mm_pause();
+            }
+            state.wait(running, std::memory_order_acquire);
+        }
+        double get() const {
+            wait();
+            if (failure) std::rethrow_exception(failure);
+            return elapsed;
+        }
+    };
+    std::unique_ptr<ActiveLane> active_lane;
     // Keep host views alive even if a CUDA call throws between dispatch and join.
     struct LaneJob {
         std::future<double> result;
-        ~LaneJob() { if (result.valid()) { result.wait(); } }
+        ActiveLane* active = nullptr;
+        ~LaneJob() {
+            if (active) active->wait();
+            if (result.valid()) result.wait();
+        }
     };
     double run_lane() {
         const auto start = std::chrono::steady_clock::now();
@@ -1469,7 +1527,7 @@ struct Program::Impl {
         }
         P().T = n;
         if (std::any_of(pair_cpu.begin(), pair_cpu.begin() + n, [](const auto& v) { return !v.empty(); })) {
-            job.result = pool.submit([this, n] {
+            auto compute = [this, n] {
                 const auto start = std::chrono::steady_clock::now();
                 const auto* x = reinterpret_cast<const float*>(pair_inputs.p);
                 auto* y = reinterpret_cast<float*>(pair_outputs.p);
@@ -1488,7 +1546,14 @@ struct Program::Impl {
                     }
                 }
                 return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-            });
+            };
+            if (decode.active_lane && remote_experts) {
+                if (!active_lane) active_lane = std::make_unique<ActiveLane>();
+                active_lane->submit(std::move(compute));
+                job.active = active_lane.get();
+            } else {
+                job.result = pool.submit(std::move(compute));
+            }
         }
         if (model.nano() && options.overlap_nano_experts) {
             // The router event above has already synchronized the input.
@@ -1985,11 +2050,11 @@ struct Program::Impl {
         } else {
             shared_expert(s, base);
         }
-        const bool host = lane_job.result.valid();
+        const bool host = lane_job.active || lane_job.result.valid();
         if (host) {
             submit_before_join(s);
             const auto before_join = std::chrono::steady_clock::now();
-            P().counters.cpu_seconds += lane_job.result.get();
+            P().counters.cpu_seconds += lane_job.active ? lane_job.active->get() : lane_job.result.get();
             P().counters.cpu_join_seconds +=
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - before_join).count();
         }
