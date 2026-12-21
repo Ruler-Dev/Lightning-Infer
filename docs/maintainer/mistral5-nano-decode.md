@@ -160,3 +160,58 @@ The MMA path requires two additional packing launches. Keep it opt-in.
 All ID checks compare against serial at the same precision and placement.
 The two-term path can change the text and expert routing. The oracle
 error is a projection error, not a model quality score.
+
+### Short windows on Blackwell
+
+The fixed-placement three-turn replay exercises saved conversation prefixes
+with frozen assistant answers. The benchmark does not feed its generated
+answer into the next request. The decoder verifies every token against
+serial greedy decoding from the same recurrent checkpoint.
+
+The original BF16 kernel and four variants were compared at 32768 by
+3072, reusing rows across four tokens. Four 32-column stripes and four
+warps per block reached 580/845 GB/s on PRO 4000/5080, versus 522/756
+for the original. Eight stripes dropped to 469/606. No meaningful gain
+at one token. The single-row path remains unchanged. Run
+`infernix_mistral5_nano_dense_test DEVICE bench` to repeat the isolated
+measurement. Each tested variant is checked against the reference
+accumulation and the latter against an independent double dot product.
+
+The short-window attention dispatch exposes 16 independent heads and
+separate output dimension tiles. Only the Nano geometry is eligible.
+Softmax, index order and FP32 accumulation order stay the same. GDP scan
+state and rollback snapshots use consecutive keys within each value.
+Verification batches normalization launches but chooses the reduction
+tree using the same row count as a single step. Run
+`infernix_mistral5_kernels_test DEVICE windows` to check windows of one
+through four rows including selection, FP64 attention and GDP state.
+
+The first combined run returned 45.58, 46.68 and 43.82 tok/s. The weighted
+rate was 45.33 tok/s over 6144 tokens. Serial replay matched every token.
+Initial prefill measured 964.94 tok/s. These are single runs. Load and
+the extra serial correctness check are excluded from the decode time.
+
+The next run includes a single AVX2 worker round for three or four
+tokens, matching common experts in pairs without changing the order of
+the weighted sum. The CPU test compares one and eleven workers against
+serial calls including empty routes, reversed lists and distinct inputs.
+The GPU now caches route and feed-forward tail graphs by block, window
+size and presence of host results. Rollback graphs depend on the accepted
+depth. Dynamic expert pointers stay outside these graphs. The short
+attention mapping also runs on the draft head. The four-head index
+specialization is limited to Nano FP16 caches.
+
+| Turn | Serial tok/s | MTP tok/s | Windows | Accepted / offered | Matched |
+|---|---:|---:|---:|---:|---:|
+| Ledger | 37.12 | 52.04 | 896 | 1150 / 2686 | 2048 |
+| Rollback | 37.23 | 52.56 | 897 | 1150 / 2688 | 2048 |
+| Snapshots | 37.51 | 49.17 | 977 | 1070 / 2929 | 2048 |
+
+Total 6144 in 119.966 s, 51.21 tok/s. Cold prefill 964.61 tok/s.
+This includes first-use graph capture. The first turn took 39.35 s
+and the second 38.97 s. These workloads differ, so the difference
+does not measure graph setup in isolation. Verification used 111.25 s
+and proposals 8.07 s. At the same yield of 2.22 tokens/window the
+100 tok/s target needs 22.2 ms/window including drafts, compared with
+43.3 ms measured here. No loss of greedy parity in this replay. The
+benchmark uses the default SIMT experts without the residual MMA flag.

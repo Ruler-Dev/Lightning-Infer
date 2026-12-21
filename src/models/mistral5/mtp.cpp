@@ -159,6 +159,7 @@ struct MtpHead::Impl {
         iq = buffer(std::size_t{i.heads} * i.head_dim);
         ik = buffer(i.head_dim);
         iw = buffer(i.heads);
+        batch.nano_window = model.nano();
         batch.heads = a.heads;
         batch.key_dim = a.key_length;
         batch.value_dim = a.value_length;

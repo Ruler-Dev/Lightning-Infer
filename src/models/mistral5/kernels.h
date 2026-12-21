@@ -102,7 +102,7 @@ void wide_write(float* residual, int streams, int width, const float* update,
                 cudaStream_t stream);
 // Per token: x = x / sqrt(mean(x^2) + eps) * gain over `groups` equal groups of `width / groups`.
 void group_rms(const float* x, const float* gain, int width, int groups, float eps, float* out, int tokens,
-               cudaStream_t stream);
+               cudaStream_t stream, bool serial_order = false);
 // Per token: out = ((x - mean) / sqrt(var + eps)) * gain + bias
 void layer_norm(const float* x, const float* gain, const float* bias, int width, float eps,
                 float* out, int tokens, cudaStream_t stream);
@@ -120,11 +120,12 @@ void silu_gate(float* x, const float* gate, int count, cudaStream_t stream);
 void conv_silu(float* history, const float* x, const float* taps, int channels, int kernel,
                float* out, int tokens, cudaStream_t stream, float* after_first = nullptr, int snapshot_stride = 0);
 // Each of `rows` rows of `dim` values: row *= scale / sqrt(sum(row^2) + 1e-6).
-void l2_normalize_rows(float* data, int rows, int dim, float scale, cudaStream_t stream);
+void l2_normalize_rows(float* data, int rows, int dim, float scale, cudaStream_t stream, int dispatch_rows = 0);
 
 struct GdpGeometry {
     int heads = 0, key_dim = 0, value_dim = 0, steps = 0;
     float decay_lower_bound = 0;
+    bool key_contiguous = false; // [head][value][key] for scan and snapshots (key_dim 128 only)
 };
 // `tokens` steps of the gated-delta mixer, in order. state: [heads][key_dim][value_dim], updated
 // in place. Per token: q [heads][key_dim] (normalised, scaled); k [heads][steps][key_dim]
@@ -157,6 +158,7 @@ struct AttentionBatch {
     const void* index_keys = nullptr;     // [rows][index_dim]
     const float* index_weights = nullptr; // [tokens][index_heads]
     bool half = false;
+    bool nano_window = false; // distribute short Nano attention across heads
     bool tensor = false; // tensor-core products on binary16 operands where the shapes allow
     int heads = 0, key_dim = 0, value_dim = 0, index_heads = 0, index_dim = 0, top_k = 0;
     int first_count = 0, tokens = 0;

@@ -95,6 +95,36 @@ __global__ void dense_kernel(const __nv_bfloat16* weights, int rows, unsigned co
     }
 }
 
+// Keep each lane's original FP32 accumulator order. Independent loads
+// across successive 32-column stripes hide latency on short MTP windows.
+template<int T, int Stripes, int Warps>
+__global__ void window_dense(const __nv_bfloat16* __restrict__ weights, int rows, int cols,
+                             const float* __restrict__ x, float* out) {
+    const int row = blockIdx.x * Warps + threadIdx.y;
+    if (row >= rows) { return; }
+    const int lane = threadIdx.x;
+    const auto* w = weights + std::size_t(row) * cols;
+    float sum[T]{};
+    for (int base = 0; base < cols; base += 32 * Stripes) {
+#pragma unroll
+        for (int j = 0; j < Stripes; ++j) {
+            const int c = base + j * 32 + lane;
+            const float weight = __bfloat162float(w[c]);
+#pragma unroll
+            for (int t = 0; t < T; ++t) { sum[t] = fmaf(weight, x[t * cols + c], sum[t]); }
+        }
+    }
+#pragma unroll
+    for (int d = 16; d; d >>= 1) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) { sum[t] += __shfl_down_sync(0xffffffffU, sum[t], d); }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        if (!lane) { out[t * rows + row] = sum[t]; }
+    }
+}
+
 } // namespace
 
 __global__ void pick_rows(const float* logits, int vocab, int* picks) {
@@ -141,14 +171,33 @@ void nano_gather(const void* weights, const int* ids, int count, int cols, void*
 }
 
 void nano_dense(const void* bf16, int rows, int cols, const float* x, float* out,
-                int tokens, cudaStream_t stream, bool tensor) {
+                int tokens, cudaStream_t stream, bool tensor, int mode) {
     if (!bf16 || !x || !out || rows <= 0 || cols <= 0 || tokens <= 0) {
         throw std::invalid_argument("invalid Nano BF16 projection");
     }
     const auto* weights = static_cast<const __nv_bfloat16*>(bf16);
     const dim3 block(32, 4);
     const unsigned blocks = (rows - 1) / 4 + 1;
-    if (tensor && tokens >= 16 && cols % 32 == 0) {
+    if (mode && tokens > 1 && tokens <= 4 && cols % 256 == 0) {
+        const auto dispatch = [&]<int N, int W>() {
+            const auto launch = [&]<int T>() {
+                window_dense<T, N, W><<<(rows - 1) / W + 1, dim3(32, W), 0, stream>>>(weights, rows, cols, x, out);
+            };
+            switch (tokens) {
+            case 1: launch.operator()<1>(); break;
+            case 2: launch.operator()<2>(); break;
+            case 3: launch.operator()<3>(); break;
+            case 4: launch.operator()<4>(); break;
+            }
+        };
+        switch (mode) {
+        case 1: dispatch.operator()<4, 4>(); break;
+        case 2: dispatch.operator()<8, 4>(); break;
+        case 3: dispatch.operator()<4, 8>(); break;
+        case 4: dispatch.operator()<8, 2>(); break;
+        default: throw std::invalid_argument("invalid dense mode");
+        }
+    } else if (tensor && tokens >= 16 && cols % 32 == 0) {
         dense_tc<<<dim3((rows + 63) / 64, (tokens + 63) / 64), 128, 0, stream>>>(weights, rows, cols, x, out, tokens);
     } else if (tokens == 1) {
         dense_kernel<1><<<blocks, block, 0, stream>>>(weights, rows, cols, x, out, tokens);

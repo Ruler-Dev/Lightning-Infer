@@ -32,8 +32,18 @@ void check(int rows, int cols, int tokens, bool tensor = false) {
     dx.copy_from_host(x.data(), dx.bytes);
     dy.fill(0xff); // Untouched outputs must fail the finite error check.
     models::mistral5::kernels::nano_dense(w.p, rows, cols, static_cast<const float*>(dx.p),
-                                         static_cast<float*>(dy.p), tokens, nullptr, tensor);
+                                         static_cast<float*>(dy.p), tokens, nullptr, tensor, 0);
     dy.copy_to_host(y.data(), dy.bytes);
+    if (cols % 256 == 0 && tokens <= 4) {
+        for (int mode = 1; mode <= 4; ++mode) {
+            dy.fill(0xff);
+            models::mistral5::kernels::nano_dense(w.p, rows, cols, static_cast<const float*>(dx.p),
+                                                 static_cast<float*>(dy.p), tokens, nullptr, tensor, mode);
+            std::vector<float> other(y.size());
+            dy.copy_to_host(other.data(), dy.bytes);
+            if (other != y) { throw std::runtime_error("dense variant changed FP32 results"); }
+        }
+    }
 
     for (int t = 0; t < tokens; ++t) {
         double error = 0, norm = 0;
@@ -89,12 +99,37 @@ int main(int argc, char** argv) try {
             }
         }
     }
-    for (int tokens : {1, 2, 5}) {
+    for (int tokens : {1, 2, 3, 4, 5}) {
         check(7, 67, tokens);       // Partial row group, warp and token tile.
         check(24, 3072, tokens);   // GDP decay.
         check(4096, 3072, tokens); // Attention query.
     }
     check(123, 768, 71, true);
+    if (argc > 2 && std::string(argv[2]) == "bench") {
+        constexpr int cols = 3072, rows = 32768;
+        DeviceBuffer weights(std::size_t(rows) * cols * 2), dx(4 * cols * 4), dy(4 * rows * 4);
+        weights.fill(0x3c);
+        dx.fill(0x3d);
+        cudaEvent_t start, stop;
+        CUDA_CHECK(cudaEventCreate(&start));
+        CUDA_CHECK(cudaEventCreate(&stop));
+        for (int t : {1, 4}) {
+            for (int mode = 0; mode <= 4; ++mode) {
+                for (int i = -4; i < 50; ++i) {
+                    if (!i) { CUDA_CHECK(cudaEventRecord(start)); }
+                    models::mistral5::kernels::nano_dense(weights.p, rows, cols, static_cast<float*>(dx.p),
+                                                          static_cast<float*>(dy.p), t, nullptr, false, mode);
+                }
+                CUDA_CHECK(cudaEventRecord(stop));
+                CUDA_CHECK(cudaEventSynchronize(stop));
+                float ms = 0;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+                std::cout << "BF16 T=" << t << " mode=" << mode << " GB/s=" << weights.bytes * 50. / (ms * 1e6) << '\n';
+            }
+        }
+        CUDA_CHECK(cudaEventDestroy(start));
+        CUDA_CHECK(cudaEventDestroy(stop));
+    }
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

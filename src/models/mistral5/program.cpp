@@ -936,26 +936,21 @@ struct Program::Impl {
         conv(b.query_history, s.q, "query_conv", qk, s.qc);
         conv(b.key_history, s.k, "key_conv", steps * qk, s.kc);
         conv(b.value_history, s.v, "value_conv", steps * vv, s.vc);
-        // A 40-head query crosses the 64-row dispatch threshold at T=2.
-        // Match the exact single-row reductions for every verified token.
-        const int passes = verifying ? P().T : 1, rows = verifying ? 1 : P().T;
-        for (int row = 0; row < passes; ++row) {
-            kernels::l2_normalize_rows(floats(s.qc) + row * qk, static_cast<int>(g.qk_heads) * rows,
-                                       static_cast<int>(g.qk_head_dim),
-                                       static_cast<float>(1.0 / std::sqrt(static_cast<double>(g.qk_head_dim))), s.stream);
-            kernels::l2_normalize_rows(floats(s.kc) + row * steps * qk, static_cast<int>(g.qk_heads) * steps * rows,
-                                       static_cast<int>(g.qk_head_dim), 1.0F, s.stream);
-        }
+        // A verified row must use the same reduction tree as serial decode.
+        const int heads = static_cast<int>(g.qk_heads);
+        kernels::l2_normalize_rows(floats(s.qc), heads * P().T, static_cast<int>(g.qk_head_dim),
+                                   static_cast<float>(1.0 / std::sqrt(static_cast<double>(g.qk_head_dim))), s.stream,
+                                   verifying ? heads : 0);
+        kernels::l2_normalize_rows(floats(s.kc), heads * steps * P().T, static_cast<int>(g.qk_head_dim),
+                                   1.0F, s.stream, verifying ? heads * steps : 0);
         const kernels::GdpGeometry geometry{static_cast<int>(g.v_heads), static_cast<int>(g.qk_head_dim),
-                                            static_cast<int>(g.v_head_dim), steps, g.decay_lower_bound};
+                                            static_cast<int>(g.v_head_dim), steps, g.decay_lower_bound, model.nano() && g.qk_head_dim == 128};
         kernels::gdp_update(geometry, floats(b.state), floats(s.qc), floats(s.kc), floats(s.vc), floats(s.decay),
                             floats(s.beta), model.values(p + "a_log"), model.values(p + "dt_bias"), floats(s.mixed),
                             P().T, s.stream, verifying ? floats(b.after_first) : nullptr, stride);
         kernels::silu_gate(floats(s.mixed), floats(s.gate), vv * P().T, s.stream);
-        for (int row = 0; row < passes; ++row) {
-            kernels::group_rms(floats(s.mixed) + row * vv, model.values(p + "output_norm"), vv,
-                               static_cast<int>(g.qk_heads), c.rms_norm_eps, floats(s.normed) + row * vv, rows, s.stream);
-        }
+        kernels::group_rms(floats(s.mixed), model.values(p + "output_norm"), vv, heads, c.rms_norm_eps,
+                           floats(s.normed), P().T, s.stream, verifying);
         project(s, p + "output", floats(s.normed), floats(s.update));
     }
 
@@ -996,6 +991,7 @@ struct Program::Impl {
         // Each token attends to the rows up to its own; a few launches serve a chunk of tokens.
         kernels::AttentionBatch batch;
         batch.keys = b.keys.p, batch.values = b.values.p, batch.index_keys = b.index_keys.p, batch.half = half;
+        batch.nano_window = model.nano() && P().T <= 4;
         batch.tensor = !verifying && options.tensor_prefill && P().T >= 4 && (tc_parts & 4);
         batch.heads = static_cast<int>(a.heads), batch.key_dim = static_cast<int>(a.key_length);
         batch.value_dim = static_cast<int>(a.value_length), batch.index_heads = static_cast<int>(x.heads);
@@ -1270,14 +1266,19 @@ struct Program::Impl {
     void route_window(Segment& s, std::uint32_t block, const std::string& base, LaneJob& job, Independent&& independent) {
         const auto& m = c.moe;
         const auto p = base + "moe/";
-        project(s, p + "router", floats(s.route), floats(s.router));
-        project(s, p + "latent_down", floats(s.route), floats(s.latent));
         const auto wait_start = std::chrono::steady_clock::now();
         const int n = P().T;
         const auto bytes = n * m.latent * sizeof(float);
-        CUDA_CHECK(cudaMemcpyAsync(pair_inputs.p, s.latent.p, bytes, cudaMemcpyDeviceToHost, s.stream));
-        CUDA_CHECK(cudaMemcpyAsync(pair_inputs.p + bytes, s.router.p, n * m.experts * sizeof(float),
-                                   cudaMemcpyDeviceToHost, s.stream));
+        const auto enqueue = [&] {
+            read(s, s.residual, p + "shortcut_read", p + "shortcut_norm", floats(s.route));
+            project(s, p + "router", floats(s.route), floats(s.router));
+            project(s, p + "latent_down", floats(s.route), floats(s.latent));
+            CUDA_CHECK(cudaMemcpyAsync(pair_inputs.p, s.latent.p, bytes, cudaMemcpyDeviceToHost, s.stream));
+            CUDA_CHECK(cudaMemcpyAsync(pair_inputs.p + bytes, s.router.p, n * m.experts * sizeof(float),
+                                       cudaMemcpyDeviceToHost, s.stream));
+        };
+        if (window_graphs()) { run_graph(s, block, 10 + n, enqueue); }
+        else { enqueue(); }
         if (model.nano() && options.overlap_nano_experts) {
             // Queue the independent mixer before waiting for host routing.
             // Neither it nor the shared expert touches the latent or pair scratch.
@@ -1307,6 +1308,10 @@ struct Program::Impl {
                 const auto start = std::chrono::steady_clock::now();
                 const auto* x = reinterpret_cast<const float*>(pair_inputs.p);
                 auto* y = reinterpret_cast<float*>(pair_outputs.p);
+                if (n > 2 && model.nano() && c.moe.latent == 768 && c.moe.width == 4096) {
+                    scratch0.lane->run_nano_window(std::span(pair_cpu).first(n), x, y, options.cpu_workers);
+                    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                }
                 for (int i = 0; i < n; i += 2) {
                     const auto off = i * c.moe.latent;
                     if (i + 1 < n) {
@@ -1780,7 +1785,7 @@ struct Program::Impl {
         }
     }
     // The chunk's rows of the block's update: shared FFN plus the experts' sums, read from s.x2.
-    void moe_finish_tokens(Segment& s, const std::string& base, LaneJob& lane_job) {
+    void moe_finish_tokens(Segment& s, std::size_t block, const std::string& base, LaneJob& lane_job) {
         const auto& m       = c.moe;
         const std::string p = base + "moe/";
         if (verifying && model.nano() && options.overlap_nano_experts) {
@@ -1788,21 +1793,29 @@ struct Program::Impl {
         } else {
             shared_expert(s, base);
         }
-        if (lane_job.result.valid()) {
+        const bool host = lane_job.result.valid();
+        if (host) {
             submit_before_join(s);
             const auto before_join = std::chrono::steady_clock::now();
             P().counters.cpu_seconds += lane_job.result.get();
             P().counters.cpu_join_seconds +=
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - before_join).count();
-            CUDA_CHECK(cudaMemcpyAsync(s.expert_out.p, pair_outputs.p, P().S * c.moe.latent * sizeof(float),
-                                       cudaMemcpyHostToDevice, s.stream));
-            kernels::axpy(floats(s.accumulated), floats(s.expert_out), 1.0F, P().S * c.moe.latent, s.stream);
         }
-        float* latent = floats(s.latent) + P().chunk_off * m.latent; // its inputs were consumed
-        kernels::group_rms(floats(s.accumulated) + P().chunk_off * m.latent, model.values(p + "latent_norm"),
-                           static_cast<int>(m.latent), 1, c.rms_norm_eps, latent, P().T, s.stream);
-        project(s, p + "latent_up", latent, floats(s.update));
-        kernels::axpy(floats(s.update), floats(s.update2), 1.0F, static_cast<int>(c.hidden_size) * P().T, s.stream);
+        const auto tail = [&] {
+            if (host) {
+                CUDA_CHECK(cudaMemcpyAsync(s.expert_out.p, pair_outputs.p, P().S * m.latent * sizeof(float),
+                                           cudaMemcpyHostToDevice, s.stream));
+                kernels::axpy(floats(s.accumulated), floats(s.expert_out), 1.0F, P().S * m.latent, s.stream);
+            }
+            float* latent = floats(s.latent) + P().chunk_off * m.latent;
+            kernels::group_rms(floats(s.accumulated) + P().chunk_off * m.latent, model.values(p + "latent_norm"),
+                               static_cast<int>(m.latent), 1, c.rms_norm_eps, latent, P().T, s.stream);
+            project(s, p + "latent_up", latent, floats(s.update));
+            kernels::axpy(floats(s.update), floats(s.update2), 1.0F, static_cast<int>(c.hidden_size) * P().T, s.stream);
+            write(s, floats(s.update), base + "ffn");
+        };
+        if (window_graphs()) { run_graph(s, block, (host ? 30 : 20) + P().S, tail); }
+        else { tail(); }
     }
 
     // Profile: the time since the previous mark goes to `name` (the stream is waited for).
@@ -1862,6 +1875,17 @@ struct Program::Impl {
     template<class Work>
     void run_mixer_graph(Segment& s, std::size_t block, Work&& work) {
         const int variant = verifying ? 1 + P().S : decode.candidate_q8 ? 2 : decode.short_tiles ? 1 : 0;
+        run_graph(s, block, variant, work);
+    }
+
+    bool window_graphs() const {
+        return verifying && model.nano() && options.overlap_nano_experts && decode.graph_mixer && !decode.events;
+    }
+
+    // Keys 0..5 are mixers, 12..14 route windows, 22..24 and 32..34
+    // are tails without/with host experts and 41..43 are rollback depths.
+    template<class Work>
+    void run_graph(Segment& s, std::size_t block, int variant, Work&& work) {
         auto& exec = s.mixer_graphs[{block, variant}];
         if (!exec) {
             cudaGraph_t graph = nullptr;
@@ -1958,7 +1982,6 @@ struct Program::Impl {
                 }
             } else if (kind.ffn == Ffn::Moe && verifying) {
                 P().chunk_off = 0, P().T = P().S;
-                read(s, s.residual, base + "moe/shortcut_read", base + "moe/shortcut_norm", floats(s.route));
                 route_window(s, block, base, lane_job, [&] {
                     const auto work = [&] {
                         mixer();
@@ -2003,8 +2026,7 @@ struct Program::Impl {
                     if (!window_overlap) {
                         read(s, s.residual, base + "ffn_read", base + "ffn_norm", floats(s.x2));
                     }
-                    moe_finish_tokens(s, base, lane_job);
-                    write(s, floats(s.update), base + "ffn");
+                    moe_finish_tokens(s, block, base, lane_job);
                 });
             }
             stamp(s, "ffn tail");
@@ -2294,15 +2316,19 @@ std::size_t Program::verify_window(std::span<const std::int32_t> tokens, std::ve
         for (auto& s : p.segments) {
             const DeviceGuard guard(s.device);
             const auto& range = p.model.segments()[s.index];
-            for (auto i = range.begin; i < range.end; ++i) {
-                auto& b = p.blocks[i];
-                if (!b.after_first.p) { continue; }
-                std::size_t offset = (keep - 1) * (b.after_first.bytes / (p.max_window() - 1));
-                for (auto* buf : {&b.state, &b.query_history, &b.key_history, &b.value_history}) {
-                    p.restore_checkpoint(b, *buf, offset, s.stream);
-                    offset += buf->bytes;
+            const auto rollback = [&] {
+                for (auto i = range.begin; i < range.end; ++i) {
+                    auto& b = p.blocks[i];
+                    if (!b.after_first.p) { continue; }
+                    std::size_t offset = (keep - 1) * (b.after_first.bytes / (p.max_window() - 1));
+                    for (auto* buf : {&b.state, &b.query_history, &b.key_history, &b.value_history}) {
+                        p.restore_checkpoint(b, *buf, offset, s.stream);
+                        offset += buf->bytes;
+                    }
                 }
-            }
+            };
+            if (p.window_graphs()) { p.run_graph(s, range.begin, 40 + static_cast<int>(keep), rollback); }
+            else { rollback(); }
             CUDA_CHECK(cudaStreamSynchronize(s.stream));
         }
     }

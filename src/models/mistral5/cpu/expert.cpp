@@ -173,6 +173,87 @@ void ExpertLane::run(std::span<const ExpertView> experts, const float* latent, f
     run_batch(experts, {}, latent, accumulated, workers, 1);
 }
 
+namespace {
+struct NanoGroup {
+    const std::byte *up, *down;
+    const float* x[2];
+    float* hidden[2];
+    float* result[2];
+};
+struct NanoWork {
+    std::array<NanoGroup, 40> groups{};
+    float clamp;
+};
+
+template<bool Up>
+void nano_tile(const void* context, std::size_t item) noexcept {
+    const auto& work = *static_cast<const NanoWork*>(context);
+    constexpr int cols = Up ? 768 : 4096, rows = Up ? 4096 : 768;
+    constexpr int tile = Up ? kUpRows : kDownRows;
+    const auto& group = work.groups[item / (rows / tile)];
+    const auto first = (item % (rows / tile)) * tile;
+    const float* x[] = {Up ? group.x[0] : group.hidden[0], Up ? group.x[1] : group.hidden[1]};
+    const auto& y = Up ? group.hidden : group.result;
+    detail::nano_rows(Up ? group.up : group.down, cols, first, first + tile, x[0], y[0] + first,
+                      x[1], y[1] ? y[1] + first : nullptr);
+    if constexpr (Up) {
+        detail::sqrelu(y[0] + first, tile, work.clamp);
+        if (y[1]) { detail::sqrelu(y[1] + first, tile, work.clamp); }
+    }
+}
+} // namespace
+
+void ExpertLane::run_nano_window(std::span<const std::vector<ExpertView>> routes, const float* latent,
+                                 float* accumulated, unsigned workers) {
+    if (latent_ != 768 || width_ != 4096 || routes.empty() || routes.size() > 4 || !workers) {
+        throw std::invalid_argument("invalid Nano CPU window");
+    }
+    std::size_t count = 0;
+    for (const auto& list : routes) {
+        if (list.size() > std::min<std::size_t>(10, max_experts_)) { throw std::invalid_argument("too many Nano experts"); }
+        count += list.size();
+    }
+    hidden_.resize(count * width_);
+    out_.resize(count * latent_);
+    NanoWork work{};
+    work.clamp = clamp_;
+    std::size_t groups = 0, index = 0;
+    for (const auto& list : routes) {
+        for (const auto& e : list) {
+            if (!e.up || !e.down || e.up_format != QType::NVFP4_MUL || e.down_format != QType::NVFP4_MUL) {
+                throw std::invalid_argument("expected NVFP4 expert");
+            }
+            std::size_t i = 0;
+            while (i < groups && (work.groups[i].x[1] || work.groups[i].up != e.up || work.groups[i].down != e.down)) { ++i; }
+            auto& g = work.groups[i];
+            const int slot = i < groups;
+            if (!slot) { ++groups; g.up = e.up; g.down = e.down; }
+            g.x[slot] = latent;
+            g.hidden[slot] = hidden_.data() + index * width_;
+            g.result[slot] = out_.data() + index * latent_;
+            ++index;
+        }
+        latent += latent_;
+    }
+    if (groups) {
+        const team::TeamPhase phases[] = {{groups * (width_ / kUpRows), nano_tile<true>, &work},
+                                           {groups * (latent_ / kDownRows), nano_tile<false>, &work}};
+        team::team_run(workers, phases);
+    }
+    index = 0;
+    for (const auto& list : routes) {
+        for (std::size_t d = 0; d < latent_; ++d) {
+            double sum = 0;
+            for (std::size_t e = 0; e < list.size(); ++e) {
+                sum += double(list[e].weight) * out_[(index + e) * latent_ + d];
+            }
+            accumulated[d] = static_cast<float>(sum);
+        }
+        index += list.size();
+        accumulated += latent_;
+    }
+}
+
 void ExpertLane::run_pair(std::span<const ExpertView> first, std::span<const ExpertView> second,
                           const float* latent, float* accumulated, unsigned workers) {
     run_batch(first, second, latent, accumulated, workers, 2);

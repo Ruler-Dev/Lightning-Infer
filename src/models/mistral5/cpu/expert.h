@@ -45,6 +45,10 @@ public:
     void run_pair(std::span<const ExpertView> first, std::span<const ExpertView> second,
                   const float* latent, float* accumulated, unsigned workers);
 
+    // Up to four NVFP4 rows share one pair of worker phases.
+    void run_nano_window(std::span<const std::vector<ExpertView>> routes, const float* latent,
+                         float* accumulated, unsigned workers);
+
     std::size_t latent() const noexcept { return latent_; }
     std::size_t width() const noexcept { return width_; }
 

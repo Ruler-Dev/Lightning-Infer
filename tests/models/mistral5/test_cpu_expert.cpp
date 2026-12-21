@@ -168,6 +168,23 @@ bool check(QType up_format, QType down_format, double tolerance) {
         std::cerr << "FAIL: two-token CPU lane differs from serial runs\n";
         return false;
     }
+    if (nano) {
+        const std::vector<std::vector<cpu::ExpertView>> routes{experts, {}, reversed, {a.begin(), a.end()}};
+        std::vector<float> x4 = inputs;
+        x4.insert(x4.end(), inputs.begin(), inputs.end());
+        for (std::size_t i = 2 * latent; i < x4.size(); ++i) { x4[i] *= -0.75f; }
+        std::vector<float> reference(4 * latent), actual(4 * latent);
+        for (std::size_t t = 0; t < routes.size(); ++t) {
+            if (!routes[t].empty()) { lane.run(routes[t], x4.data() + t * latent, reference.data() + t * latent, 1); }
+            for (unsigned workers : {1U, 11U}) {
+                std::fill(actual.begin(), actual.end(), -1.f);
+                lane.run_nano_window(std::span(routes).first(t + 1), x4.data(), actual.data(), workers);
+                if (std::memcmp(reference.data(), actual.data(), (t + 1) * latent * sizeof(float))) {
+                    throw std::runtime_error("Nano CPU window differs from serial runs");
+                }
+            }
+        }
+    }
     if (up_format != QType::FP32) {
         for (int trial = 0; trial < 3; ++trial) {
             for (float& value : inputs) { value = normal(rng); }

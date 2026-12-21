@@ -1416,9 +1416,9 @@ __global__ void l2_rows_kernel(float* data, int dim, float scale, long long rows
 } // namespace
 
 void group_rms(const float* x, const float* gain, int width, int groups, float eps, float* out, int tokens,
-               cudaStream_t stream) {
+               cudaStream_t stream, bool serial_order) {
     const long long rows = static_cast<long long>(groups) * tokens;
-    if (rows >= 64 && width / groups <= 2048) {
+    if ((serial_order ? groups : rows) >= 64 && width / groups <= 2048) {
         group_rms_rows_kernel<<<static_cast<unsigned>((rows + 7) / 8), 256, 0, stream>>>(x, gain, width / groups, eps,
                                                                                        out, groups, rows);
     } else {
@@ -1469,8 +1469,8 @@ void conv_silu(float* history, const float* x, const float* taps, int channels, 
     CUDA_CHECK(cudaGetLastError());
 }
 
-void l2_normalize_rows(float* data, int rows, int dim, float scale, cudaStream_t stream) {
-    if (rows >= 64 && dim <= 2048) {
+void l2_normalize_rows(float* data, int rows, int dim, float scale, cudaStream_t stream, int dispatch_rows) {
+    if ((dispatch_rows ? dispatch_rows : rows) >= 64 && dim <= 2048) {
         l2_rows_kernel<<<(rows + 7) / 8, 256, 0, stream>>>(data, dim, scale, rows);
     } else {
         l2_normalize_rows_kernel<<<rows, kThreads, 0, stream>>>(data, dim, scale);
@@ -1504,13 +1504,15 @@ __global__ void gdp_prepare_kernel(GdpGeometry g, float* decay, float* beta, con
     }
 }
 
-template <int R>
+template <int R, bool Contiguous = false>
 __global__ void gdp_scan_kernel(GdpGeometry g, float* state, const float* q, const float* k, const float* v,
                                 const float* decay, const float* beta, float* out, int tokens, float* after_first, int snapshot_stride) {
     const int j = blockIdx.x, head = blockIdx.y, lane = threadIdx.x;
     float* base = state + static_cast<long long>(head) * g.key_dim * g.value_dim + j;
+    if constexpr (Contiguous) { base = state + (head * g.value_dim + j) * g.key_dim; }
+    const int stride = Contiguous ? 1 : g.value_dim;
     float s[R];
-    for (int r = 0; r < R; ++r) { s[r] = base[static_cast<long long>(lane + 32 * r) * g.value_dim]; }
+    for (int r = 0; r < R; ++r) { s[r] = base[(lane + 32 * r) * stride]; }
     for (int t = 0; t < tokens; ++t) {
         const float* kt = k + (static_cast<long long>(t) * g.heads + head) * g.steps * g.key_dim + lane;
         const float* vt = v + (static_cast<long long>(t) * g.heads + head) * g.steps * g.value_dim + j;
@@ -1535,11 +1537,12 @@ __global__ void gdp_scan_kernel(GdpGeometry g, float* state, const float* q, con
         if (after_first && (snapshot_stride ? t + 1 < tokens : t == 0)) {
             for (int r = 0; r < R; ++r) {
                 const auto row = static_cast<long long>(head) * g.key_dim + lane + 32 * r;
-                after_first[t * snapshot_stride + row * g.value_dim + j] = s[r];
+                const auto at = Contiguous ? (head * g.value_dim + j) * g.key_dim + lane + 32 * r : row * g.value_dim + j;
+                after_first[t * snapshot_stride + at] = s[r];
             }
         }
     }
-    for (int r = 0; r < R; ++r) { base[static_cast<long long>(lane + 32 * r) * g.value_dim] = s[r]; }
+    for (int r = 0; r < R; ++r) { base[(lane + 32 * r) * stride] = s[r]; }
 }
 
 } // namespace
@@ -1560,7 +1563,9 @@ void gdp_update(const GdpGeometry& geometry, float* state, const float* q, const
         const long long count = static_cast<long long>(tokens) * geometry.heads;
         gdp_prepare_kernel<<<static_cast<unsigned>((count + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
             geometry, decay, beta, a_log, dt_bias, tokens);
-        if (geometry.key_dim == 128) {
+        if (geometry.key_contiguous && geometry.key_dim == 128) {
+            gdp_scan_kernel<4, true><<<grid, 32, 0, stream>>>(geometry, state, q, k, v, decay, beta, out, tokens, after_first, snapshot_stride);
+        } else if (geometry.key_dim == 128) {
             gdp_scan_kernel<4><<<grid, 32, 0, stream>>>(geometry, state, q, k, v, decay, beta, out, tokens, after_first, snapshot_stride);
         } else {
             gdp_scan_kernel<2><<<grid, 32, 0, stream>>>(geometry, state, q, k, v, decay, beta, out, tokens, after_first, snapshot_stride);
@@ -1587,9 +1592,10 @@ constexpr int kMaxBatchHeads = 32;
 
 // scores[token][row] = sum over index heads of weight * scale * relu(query_head . key_row).
 // grid (row tiles, tokens).
-template <typename T>
-__global__ void index_scores_batch_kernel(const float* queries, const T* keys, const float* weights, int heads,
+template <typename T, int FixedHeads = 0>
+__global__ void index_scores_batch_kernel(const float* queries, const T* keys, const float* weights, int dynamic_heads,
                                           int dim, int first_count, float scale, float* scores, long long pitch) {
+    const int heads = FixedHeads ? FixedHeads : dynamic_heads;
     extern __shared__ float q[]; // [heads][dim] then [heads]
     const int token = blockIdx.y, count = first_count + token;
     if (static_cast<int>(blockIdx.x * blockDim.x) >= count) { return; }
@@ -1603,7 +1609,7 @@ __global__ void index_scores_batch_kernel(const float* queries, const T* keys, c
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= count) { return; }
     const T* key = keys + static_cast<long long>(row) * dim;
-    float dot[kMaxBatchHeads];
+    float dot[FixedHeads ? FixedHeads : kMaxBatchHeads];
     for (int head = 0; head < heads; ++head) { dot[head] = 0.0F; }
     for (int d = 0; d < dim; ++d) {
         const float value = as_float(key[d]);
@@ -1690,6 +1696,36 @@ __global__ void index_select_kernel(const float* scores, long long pitch, int fi
             ++before;
         }
     }
+}
+
+// A decode window has too few tokens to fill the GPU with the prefill
+// mapping. Expose independent heads without splitting any FP32 reduction.
+template<class T>
+__global__ void nano_scores(AttentionBatch a) {
+    const int t = blockIdx.z, head = t * 16 + blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= min(a.top_k, a.first_count + t)) { return; }
+    const int row = a.selected[t * a.top_k + i];
+    const auto* key = static_cast<const T*>(a.keys) + row * 256;
+    const float* query = a.queries + head * 256;
+    float sum = 0;
+#pragma unroll 16
+    for (int d = 0; d < 256; ++d) { sum += query[d] * as_float(key[d]); }
+    a.scores[head * a.top_k + i] = sum * a.scale;
+}
+
+template<class T>
+__global__ void nano_mix(AttentionBatch a) {
+    const int t = blockIdx.z, head = t * 16 + blockIdx.y;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    const int used = min(a.top_k, a.first_count + t);
+    const auto* values = static_cast<const T*>(a.values);
+    const auto* selected = a.selected + t * a.top_k;
+    const float* scores = a.scores + head * a.top_k;
+    float sum = 0;
+#pragma unroll 16
+    for (int i = 0; i < used; ++i) { sum += scores[i] * as_float(values[selected[i] * 256 + d]); }
+    a.out[head * 256 + d] = sum;
 }
 
 // scores[token][head][index] = scale * query_head . key(selected[token][index]). The key heads are
@@ -2064,7 +2100,11 @@ void attention_tokens(const AttentionBatch& a, cudaStream_t stream) {
     } else if (last > a.top_k) {
         const dim3 grid(blocks_for(last), a.tokens);
         const std::size_t shared = static_cast<std::size_t>(a.index_heads) * (a.index_dim + 1) * sizeof(float);
-        if (a.half) {
+        if (a.nano_window && a.index_heads == 4 && a.half) {
+            index_scores_batch_kernel<__half, 4><<<grid, kThreads, shared, stream>>>(
+                a.index_queries, static_cast<const __half*>(a.index_keys), a.index_weights, a.index_heads, a.index_dim,
+                a.first_count, a.index_scale, a.index_scores, a.index_pitch);
+        } else if (a.half) {
             index_scores_batch_kernel<__half><<<grid, kThreads, shared, stream>>>(
                 a.index_queries, static_cast<const __half*>(a.index_keys), a.index_weights, a.index_heads, a.index_dim,
                 a.first_count, a.index_scale, a.index_scores, a.index_pitch);
@@ -2103,6 +2143,20 @@ void attention_tokens(const AttentionBatch& a, cudaStream_t stream) {
                 a.out);
         }
         CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    if (a.nano_window && a.heads == 16 && a.key_dim == 256 && a.value_dim == 256 && a.tokens <= 4) {
+        const auto launch = [&]<class T>() {
+            nano_scores<T><<<dim3((used + 63) / 64, 16, a.tokens), 64, 0, stream>>>(a);
+            CUDA_CHECK(cudaGetLastError());
+            attention_normalize_kernel<<<dim3(a.heads, a.tokens), kThreads, 0, stream>>>(
+                a.scores, a.top_k, a.first_count, a.heads);
+            CUDA_CHECK(cudaGetLastError());
+            nano_mix<T><<<dim3(4, 16, a.tokens), 64, 0, stream>>>(a);
+            CUDA_CHECK(cudaGetLastError());
+        };
+        if (a.half) { launch.operator()<__half>(); }
+        else { launch.operator()<float>(); }
         return;
     }
     const dim3 score_grid(blocks_for(used), a.tokens);

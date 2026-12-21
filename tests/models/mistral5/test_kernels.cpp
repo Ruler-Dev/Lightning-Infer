@@ -238,8 +238,8 @@ bool check_decode_experts(int count, int latent, int width, float clamp) {
 
 // The batched attention at Flash's geometry: tensor-core forms against the FP32 ones, and the
 // FP32 selection against a host top-k.
-bool check_attention(bool half, int first_count, int tokens, std::mt19937_64& rng) {
-    const int heads = 32, key_dim = 256, value_dim = 256, index_heads = 8, index_dim = 128, top_k = 2048;
+bool check_attention(bool half, int first_count, int tokens, std::mt19937_64& rng, bool nano = false) {
+    const int heads = nano ? 16 : 32, key_dim = 256, value_dim = 256, index_heads = nano ? 4 : 8, index_dim = 128, top_k = 2048;
     const int rows = first_count + tokens - 1;
     std::normal_distribution<float> normal(0.0F, 1.0F);
     const auto filled = [&](std::size_t count, float scale) {
@@ -285,7 +285,9 @@ bool check_attention(bool half, int first_count, int tokens, std::mt19937_64& rn
     std::vector<std::int32_t> selected[2];
     double micro[2] = {};
     for (int which = 0; which < 2; ++which) {
-        batch.tensor = which == 1;
+        batch.tensor = !nano && which == 1;
+        batch.nano_window = nano && which == 1;
+        CUDA_CHECK(cudaMemset(batch.out, 0xff, std::size_t(tokens) * heads * value_dim * 4));
         kernels::attention_tokens(batch, nullptr);
         CUDA_CHECK(cudaDeviceSynchronize());
         const auto start = std::chrono::steady_clock::now();
@@ -296,6 +298,35 @@ bool check_attention(bool half, int first_count, int tokens, std::mt19937_64& rn
         CUDA_CHECK(cudaMemcpy(out[which].data(), batch.out, out[which].size() * 4, cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(selected[which].data(), batch.selected, selected[which].size() * 4, cudaMemcpyDeviceToHost));
         if (which == 0) { CUDA_CHECK(cudaMemcpy(scores.data(), batch.index_scores, scores.size() * 4, cudaMemcpyDeviceToHost)); }
+    }
+    if (nano) {
+        if (out[0] != out[1]) { throw std::runtime_error("Nano attention changed FP32 results"); }
+        // Independent double precision attention for the chosen rows of the first head.
+        if (!half) {
+            std::vector<float> keys(rows * key_dim), values(rows * value_dim);
+            CUDA_CHECK(cudaMemcpy(keys.data(), batch.keys, keys.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(values.data(), batch.values, values.size() * 4, cudaMemcpyDeviceToHost));
+            for (int t = 0; t < tokens; ++t) {
+                std::vector<double> sum(value_dim);
+                double denominator = 0;
+                for (int i = 0; i < std::min(first_count + t, top_k); ++i) {
+                    const int row = selected[0][t * top_k + i];
+                    if (row < 0 || row >= first_count + t) { throw std::runtime_error("invalid attention row"); }
+                    double dot = 0;
+                    for (int d = 0; d < key_dim; ++d) {
+                        dot += double(queries[t * heads * key_dim + d]) * keys[row * key_dim + d];
+                    }
+                    const double w = std::exp(dot * batch.scale);
+                    denominator += w;
+                    for (int d = 0; d < value_dim; ++d) { sum[d] += w * values[row * value_dim + d]; }
+                }
+                for (int d = 0; d < value_dim; ++d) {
+                    if (!(std::abs(sum[d] / denominator - out[1][t * heads * value_dim + d]) < 2e-6)) {
+                        throw std::runtime_error("Nano attention FP64 mismatch");
+                    }
+                }
+            }
+        }
     }
     // The FP32 selection is the host top-k of the FP32 scores (ties to the earlier row).
     std::size_t wrong = 0, moved = 0, picked = 0;
@@ -329,7 +360,7 @@ bool check_attention(bool half, int first_count, int tokens, std::mt19937_64& rn
     CUDA_CHECK(cudaFree(batch.selected));
     std::cout << "attention " << (half ? "FP16" : "FP32") << " caches, rows " << first_count << "+" << tokens
               << ": selection errors " << wrong << ", tensor picks moved " << moved << " of " << picked
-              << ", tensor output " << relative << " relative; FP32 " << micro[0] / tokens << " us/token, tensor "
+              << ", tensor output " << relative << " relative; FP32 " << micro[0] / tokens << (nano ? " us/token, window " : " us/token, tensor ")
               << micro[1] / tokens << " us/token\n";
     return wrong == 0 && relative < 5e-3 && moved * 10000 <= picked;
 }
@@ -410,6 +441,33 @@ bool check_gdp(int tokens, std::mt19937_64& rng, int key_dim = 128) {
         CUDA_CHECK(cudaMemcpy(state[which].data(), ds, state0.size() * 4, cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaFree(ds));
         CUDA_CHECK(cudaFree(dout));
+    }
+    if (g.key_dim == 128 && tokens <= 4) {
+        auto layout = g;
+        layout.key_contiguous = true;
+        std::vector<float> packed(state0.size()), actual(out[1].size());
+        const auto transpose = [&](const std::vector<float>& src) {
+            for (int h = 0; h < g.heads; ++h) {
+                for (int k = 0; k < g.key_dim; ++k) {
+                    for (int j = 0; j < g.value_dim; ++j) {
+                        packed[(h * g.value_dim + j) * g.key_dim + k] = src[(h * g.key_dim + k) * g.value_dim + j];
+                    }
+                }
+            }
+        };
+        transpose(state0);
+        auto* ds = device(packed);
+        auto* dy = device(actual);
+        auto* decay_copy = device(decay);
+        auto* beta_copy = device(beta);
+        kernels::gdp_update(layout, ds, dq, dk, dv, decay_copy, beta_copy, da, dt_, dy, tokens, nullptr);
+        CUDA_CHECK(cudaMemcpy(actual.data(), dy, actual.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        if (actual != out[1]) { throw std::runtime_error("GDP layout changed output"); }
+        transpose(state[1]);
+        actual.resize(packed.size());
+        CUDA_CHECK(cudaMemcpy(actual.data(), ds, actual.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        if (actual != packed) { throw std::runtime_error("GDP layout changed state"); }
+        for (auto* ptr : {ds, dy, decay_copy, beta_copy}) { CUDA_CHECK(cudaFree(ptr)); }
     }
     bool exact = true;
     if (snapshot) {
@@ -568,6 +626,12 @@ int main(int argc, char** argv) try {
     const Format q2k{"Q2_K", QType::GGUF_Q2_K, 256, 84, {80, 82}, kernels::matvec_q2_k};
     std::mt19937_64 rng(20261219);
     bool ok = true;
+    for (int n : {1, 2, 3, 4}) {
+        ok = check_gdp(n, rng) && ok;
+        ok = check_attention(false, 2047, n, rng, true) && ok;
+        ok = check_attention(true, 12288, n, rng, true) && ok;
+    }
+    if (argc > 2 && std::string(argv[2]) == "windows") { return ok ? 0 : 1; }
     // Flash: square projections, mixer keys, hidden up/down, latent maps, a slice of the head,
     // and an odd block count (falls back to one warp per row).
     const int shapes[][2] = {{5632, 5632}, {768, 5632}, {7168, 5632}, {5632, 7168}, {1536, 5632},
