@@ -114,6 +114,27 @@ void rows(QType format, const std::byte* matrix, std::size_t columns, const floa
     }
 }
 
+// Keep the serial expert order. FP32 products fit exactly in FP64.
+void nano_reduce(std::span<const ExpertView> list, const float* rows, float* output) noexcept {
+    constexpr int width = 768;
+    for (int d = 0; d < width; d += 16) {
+        __m256d a = _mm256_setzero_pd(), b = a, c = a, e = a;
+        const float* row = rows;
+        for (const auto& entry : list) {
+            const auto weight = _mm256_set1_pd(entry.weight);
+            a = _mm256_fmadd_pd(weight, _mm256_cvtps_pd(_mm_loadu_ps(row + d)), a);
+            b = _mm256_fmadd_pd(weight, _mm256_cvtps_pd(_mm_loadu_ps(row + d + 4)), b);
+            c = _mm256_fmadd_pd(weight, _mm256_cvtps_pd(_mm_loadu_ps(row + d + 8)), c);
+            e = _mm256_fmadd_pd(weight, _mm256_cvtps_pd(_mm_loadu_ps(row + d + 12)), e);
+            row += width;
+        }
+        _mm_storeu_ps(output + d, _mm256_cvtpd_ps(a));
+        _mm_storeu_ps(output + d + 4, _mm256_cvtpd_ps(b));
+        _mm_storeu_ps(output + d + 8, _mm256_cvtpd_ps(c));
+        _mm_storeu_ps(output + d + 12, _mm256_cvtpd_ps(e));
+    }
+}
+
 void sqrelu(float* x, std::size_t count, float clamp) noexcept {
     for (std::size_t i = 0; i < count; ++i) {
         float v = x[i];

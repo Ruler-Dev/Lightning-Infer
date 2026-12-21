@@ -70,6 +70,7 @@ void nano_rows(const std::byte* matrix, std::size_t columns, std::size_t first, 
 // out[r - first] = dot(row r, x) for r in [first, last); q is the Q8_K activation (unused for FP32).
 void rows(QType format, const std::byte* matrix, std::size_t columns, const float* x,
           const std::byte* q, std::size_t first, std::size_t last, float* out) noexcept;
+void nano_reduce(std::span<const ExpertView> list, const float* rows, float* output) noexcept;
 void sqrelu(float* x, std::size_t count, float clamp) noexcept;
 [[nodiscard]] std::size_t row_bytes(QType format, std::size_t columns) noexcept;
 } // namespace detail

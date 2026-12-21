@@ -242,13 +242,7 @@ void ExpertLane::run_nano_window(std::span<const std::vector<ExpertView>> routes
     }
     index = 0;
     for (const auto& list : routes) {
-        for (std::size_t d = 0; d < latent_; ++d) {
-            double sum = 0;
-            for (std::size_t e = 0; e < list.size(); ++e) {
-                sum += double(list[e].weight) * out_[(index + e) * latent_ + d];
-            }
-            accumulated[d] = static_cast<float>(sum);
-        }
+        detail::nano_reduce(list, list.empty() ? nullptr : out_.data() + index * latent_, accumulated);
         index += list.size();
         accumulated += latent_;
     }
