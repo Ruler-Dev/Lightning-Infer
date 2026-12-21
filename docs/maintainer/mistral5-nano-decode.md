@@ -350,3 +350,25 @@ The outer PowerShell session reported status 1 after redirected output.
 All three serial checks printed PASS and the runner printed totals. The
 wrapper's explicit child-failure handler did not run. Subsequent runs
 explicitly propagate the numeric child exit code.
+
+### Compact head and mapped transfers
+
+--compact-head keeps the original 1.5 GiB BF16 output head in host RAM
+for MTP shortlist gathering. The target uses the same full MXFP8 matrix
+in VRAM as before. On this run the 5080 held 1386 experts instead of 930.
+Total expert residency was 26.01 GiB. Keep --nano-dual-cache and --lookup-min 6.
+Use --decode-repeat 2 without --mtp-check and pass all four modes. Each
+turn used 320 generated tokens. All 24 sequences matched the corresponding
+first trial. The runner explicitly exited 0.
+
+| Mode | Transfer and submission | Ledger | Rollback | Snapshots |
+|---|---|---:|---:|---:|
+| 659 | pinned DMA | 85.07 | 74.16 | 84.22 |
+| 8851 | mapped | 88.99 | 76.92 | 84.88 |
+| 17043 | pinned DMA with query | 86.50 | 75.00 | 83.70 |
+| 25235 | mapped with query | 88.30 | 75.98 | 86.06 |
+
+Mapped verification reads the pinned router inputs via the SMs and writes
+the final weighted expert sums directly into the pinned result. A stream
+join still fences the reader. These are short diagnostic medians in tok/s,
+not serial equivalence checks. The first baseline trial includes graph setup.

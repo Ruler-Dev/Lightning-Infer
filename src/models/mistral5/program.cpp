@@ -691,10 +691,11 @@ struct Program::Impl {
                 std::size_t scratch = 0, bytes = 0;
                 for (const auto& [name, w] : model.packed_matrices()) {
                     if (w.device != s.device) continue;
-                    scratch = std::max({scratch, kernels::mx8_input_size(w.cols), size_t(w.rows)*w.cols*2});
+                    scratch = std::max(scratch, kernels::mx8_input_size(w.cols));
+                    if (name != "text/output_head") scratch = std::max(scratch, size_t(w.rows)*w.cols*2);
                     bytes += w.data.bytes;
                 }
-                if (range.end == c.blocks.size()) {
+                if (range.end == c.blocks.size() && model.host_head().empty()) {
                     const auto& w = model.weight("text/output_head");
                     s.mx8_head = DeviceBuffer(kernels::mx8_size(w.n, w.k));
                     kernels::nano_mx8_pack(w.qdata, w.n, w.k, s.mx8_head.p, s.stream);
@@ -907,6 +908,7 @@ struct Program::Impl {
                 if (P().T <= 4) {
                     kernels::nano_mx8(w.data.p, w.rows, w.cols, input, output, P().T, s.mx8_input.p, s.stream);
                 } else {
+                    if (name == "text/output_head") throw std::logic_error("oversize output window");
                     kernels::nano_mx8_unpack(w.data.p, w.rows, w.cols, s.mx8_input.p, s.stream);
                     kernels::nano_dense(s.mx8_input.p, w.rows, w.cols, input, output, P().T, s.stream,
                                         options.tensor_prefill && (tc_parts & 1));
@@ -1271,10 +1273,17 @@ struct Program::Impl {
         const DeviceGuard guard(r.device);
         const auto& m = c.moe;
         const size_t bytes = size_t(n) * m.latent * sizeof(float);
-        CUDA_CHECK(cudaMemcpyAsync(r.latent.p, input, bytes, cudaMemcpyHostToDevice, r.stream));
+        const bool mapped = decode.mapped_experts && verifying;
+        if (mapped) upload_pinned(r.latent.p, input, bytes, r.stream);
+        else CUDA_CHECK(cudaMemcpyAsync(r.latent.p, input, bytes, cudaMemcpyHostToDevice, r.stream));
         kernels::decode_nano_window(jobs, n, m.latent, m.width, m.clamp_scale, floats(r.latent),
-                                    floats(r.hidden_pairs), floats(r.out_pairs), floats(r.accumulated), r.stream, nullptr, 0);
-        CUDA_CHECK(cudaMemcpyAsync(r.host_result.p, r.accumulated.p, bytes, cudaMemcpyDeviceToHost, r.stream));
+                                    floats(r.hidden_pairs), floats(r.out_pairs),
+                                    mapped ? reinterpret_cast<float*>(r.host_result.p) : floats(r.accumulated), r.stream, nullptr, 0);
+        if (!mapped) CUDA_CHECK(cudaMemcpyAsync(r.host_result.p, r.accumulated.p, bytes, cudaMemcpyDeviceToHost, r.stream));
+        if (decode.flush_experts && verifying) {
+            const auto status = cudaStreamQuery(r.stream);
+            if (status != cudaErrorNotReady) CUDA_CHECK(status);
+        }
     }
 
     void receive_experts(Segment& s, float* dst, size_t bytes) {
@@ -1283,7 +1292,8 @@ struct Program::Impl {
             const DeviceGuard guard(r.device);
             CUDA_CHECK(cudaStreamSynchronize(r.stream));
         }
-        CUDA_CHECK(cudaMemcpyAsync(dst, r.host_result.p, bytes, cudaMemcpyHostToDevice, s.stream));
+        if (decode.mapped_experts && verifying) upload_pinned(dst, r.host_result.p, bytes, s.stream);
+        else CUDA_CHECK(cudaMemcpyAsync(dst, r.host_result.p, bytes, cudaMemcpyHostToDevice, s.stream));
     }
 
     void launch_local(Segment& s, const kernels::DecodeExperts* jobs, int n) {
@@ -2229,7 +2239,9 @@ struct Program::Impl {
         if (verifying) {
             P().chunk_off = 0, P().T = P().S;
             read(s, s.residual, "text/final_read", "text/final_norm", floats(s.x));
-            project(s, model.weight("text/output_head"), floats(s.x), floats(pair_logits), "output_head", nullptr, P().S);
+            if (model.host_head().empty())
+                project(s, model.weight("text/output_head"), floats(s.x), floats(pair_logits), "output_head", nullptr, P().S);
+            else project(s, "text/output_head", floats(s.x), floats(pair_logits));
             pair_hidden_host.resize(P().S * width);
 
             CUDA_CHECK(cudaMemcpyAsync(pair_hidden_host.data(), s.x.p, P().S * width * sizeof(float), cudaMemcpyDeviceToHost, s.stream));
@@ -2250,7 +2262,7 @@ struct Program::Impl {
                 *hidden_out = P().host;
             }
             if (logits_out) {
-                project(s, model.weight("text/output_head"), last, floats(s.logits), "output_head", nullptr, 1);
+                project(s, "text/output_head", last, floats(s.logits));
                 stamp(s, "output head");
                 to_host(s, floats(s.logits), c.vocab_size);
                 *logits_out = P().host;

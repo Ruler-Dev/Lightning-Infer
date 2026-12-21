@@ -25,7 +25,7 @@ class Model {
 public:
     // One device per segment; segment_ends are block indices, the last equal to the block count.
     Model(const std::filesystem::path& path, std::span<DeviceContext* const> devices,
-          std::span<const std::uint32_t> segment_ends, bool load_mtp = false, bool mx8 = false);
+          std::span<const std::uint32_t> segment_ends, bool load_mtp = false, bool mx8 = false, bool compact_head = false);
     Model(const Model&)            = delete;
     Model& operator=(const Model&) = delete;
 
@@ -38,6 +38,7 @@ public:
         DeviceBuffer data;
         int rows, cols, device;
     };
+    std::span<const std::byte> host_head() const noexcept { return host_head_; }
     const auto& packed_matrices() const noexcept { return packed_; }
     const Weight& weight(const std::string& name) const { return weights_.at(name); }
     const float* values(const std::string& name) const {
@@ -52,6 +53,7 @@ public:
 private:
     TextConfig config_;
     bool nano_ = false;
+    std::vector<std::byte> host_head_;
     std::map<std::string, PackedMatrix, std::less<>> packed_;
     std::vector<DeviceBuffer> nano_vectors_;
     std::unique_ptr<artifact::Reader> reader_;

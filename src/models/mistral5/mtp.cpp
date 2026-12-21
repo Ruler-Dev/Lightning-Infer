@@ -21,7 +21,7 @@ struct MtpHead::Impl {
     int device;
     cudaStream_t stream;
     std::size_t capacity, position = 0;
-    DeviceBuffer up, down, draft_matrix, mma_scratch;
+    DeviceBuffer up, down, draft_matrix, mma_scratch, head_input;
     int terms = 0;
     std::vector<int> draft_ids;
     struct Stack {
@@ -317,7 +317,13 @@ struct MtpHead::Impl {
             ++position;
             return draft_ids[std::max_element(logits.begin(), logits.begin() + draft_ids.size()) - logits.begin()];
         }
-        project("text/output_head", norm, vocab, c.vocab_size, d);
+        if (model.host_head().empty()) {
+            project("text/output_head", norm, vocab, c.vocab_size, d);
+        } else {
+            const auto& head = model.packed_matrices().at("text/output_head");
+            if (!head_input.p) head_input = DeviceBuffer(kernels::mx8_input_size(d));
+            kernels::nano_mx8(head.data.p, head.rows, d, norm, vocab, 1, head_input.p, stream);
+        }
         CUDA_CHECK(cudaMemcpyAsync(logits.data(), vocab, logits.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         ++position;
@@ -340,8 +346,7 @@ void MtpHead::set_nano_fp4(int terms) {
 
 void MtpHead::set_draft_vocab(std::span<const int> ids) {
     auto& p = *impl_;
-    const auto& w = p.model.weight("text/output_head");
-    if (!p.model.nano() || w.qtype != QType::BF16 || ids.empty() || ids.size() > p.c.vocab_size) {
+    if (!p.model.nano() || ids.empty() || ids.size() > p.c.vocab_size) {
         throw std::invalid_argument("expected nonempty Nano draft vocabulary");
     }
     std::vector<bool> seen(p.c.vocab_size);
@@ -350,11 +355,24 @@ void MtpHead::set_draft_vocab(std::span<const int> ids) {
         seen[id] = true;
     }
     const DeviceGuard guard(p.device);
-    DeviceBuffer map(ids.size_bytes()), packed(ids.size() * p.c.hidden_size * 2);
-    CUDA_CHECK(cudaMemcpyAsync(map.p, ids.data(), ids.size_bytes(), cudaMemcpyHostToDevice, p.stream));
-    kernels::nano_gather(w.qdata ? w.qdata : w.payload, static_cast<const int*>(map.p),
-                         static_cast<int>(ids.size()), p.c.hidden_size, packed.p, p.stream);
-    CUDA_CHECK(cudaStreamSynchronize(p.stream));
+    const size_t stride = size_t(p.c.hidden_size) * 2;
+    DeviceBuffer packed(ids.size() * stride);
+    const auto host = p.model.host_head();
+    if (!host.empty()) {
+        std::vector<std::byte> rows(packed.bytes);
+        for (size_t i = 0; i < ids.size(); ++i)
+            std::memcpy(rows.data() + i*stride, host.data() + ids[i]*stride, stride);
+        CUDA_CHECK(cudaMemcpyAsync(packed.p, rows.data(), rows.size(), cudaMemcpyHostToDevice, p.stream));
+        CUDA_CHECK(cudaStreamSynchronize(p.stream));
+    } else {
+        const auto& w = p.model.weight("text/output_head");
+        if (w.qtype != QType::BF16) throw std::invalid_argument("expected BF16 draft source");
+        DeviceBuffer map(ids.size_bytes());
+        CUDA_CHECK(cudaMemcpyAsync(map.p, ids.data(), ids.size_bytes(), cudaMemcpyHostToDevice, p.stream));
+        kernels::nano_gather(w.qdata ? w.qdata : w.payload, static_cast<const int*>(map.p),
+                             static_cast<int>(ids.size()), p.c.hidden_size, packed.p, p.stream);
+        CUDA_CHECK(cudaStreamSynchronize(p.stream));
+    }
     p.draft_ids.assign(ids.begin(), ids.end());
     p.draft_matrix = std::move(packed);
 }

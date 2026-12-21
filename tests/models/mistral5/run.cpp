@@ -15,6 +15,7 @@
 // 4 four-row Q8 tiles, 8 overlap first-segment promotions, 16 grouped device experts. Multiple modes alternate order with fixed expert placement.
 // 32 enqueue mixer/shared before waiting for pinned router, 64 flush + pinned host result,
 // 128 alternate Q8 matvec, 256 diagnostic stream intervals (time separately), 512 GDP graphs.
+// Bit 13 uses mapped expert transfers, bit 14 queries the expert stream after dispatch (offload only).
 // Bits 10..12 select submission before the CPU join: 0 none, 1 stream query, 2 stream sync,
 // 3 event record, 4 record + query, 5 record + sync, 6 record + poll.
 // --decode-repeat N: replay each prompt from reset (or --reuse-prefix snapshot) and compare greedy IDs.
@@ -77,7 +78,7 @@ int main(int argc, char** argv) try {
     ReasoningEffort effort = ReasoningEffort::None;
     int max_tokens = 32;
     bool half_caches = false;
-    bool mx8 = false, offload = false, local_cache = false;
+    bool mx8 = false, offload = false, local_cache = false, compact_head = false;
     int fp4_terms = 0;
     int lookup_min = 0;
     int mtp_window = 0;
@@ -104,6 +105,7 @@ int main(int argc, char** argv) try {
             return std::string(argv[++index]);
         };
         if (flag == "--user") { users.push_back(value()); }
+        else if (flag == "--compact-head") { compact_head = true; }
         else if (flag == "--nano-dual-cache") { local_cache = offload = true; }
         else if (flag == "--nano-offload") { offload = true; }
         else if (flag == "--nano-mx8") { mx8 = true; }
@@ -184,9 +186,9 @@ int main(int argc, char** argv) try {
     }
     // Explicit mode 0 keeps the serial CPU/router path for comparisons.
     if (modes.empty()) { modes.push_back(host ? 27 : 0); }
-    if (std::any_of(modes.begin(), modes.end(), [](int mode) { return mode < 0 || mode > 7167; }) ||
+    if (std::any_of(modes.begin(), modes.end(), [](int mode) { return mode < 0 || mode > 32767 || ((mode >> 10) & 7) == 7; }) ||
         (modes.size() > 1 && (warm || decode_repeat < 2))) {
-        throw std::invalid_argument("decode modes must be 0..7167, comparisons require --decode-repeat >= 2 and --warm 0");
+        throw std::invalid_argument("decode modes must be 0..32767 with fence 0..6, comparisons require --decode-repeat >= 2 and --warm 0");
     }
     if (decode_repeat < 1 || (decode_repeat > 1 && (repeat != 1 || max_tokens < 1 || !check.empty() || !routes_out.empty()))) {
         throw std::invalid_argument("decode repetitions require positive token counts and no --repeat, --check or --routes-out");
@@ -212,6 +214,8 @@ int main(int argc, char** argv) try {
                                     "and no --repeat, dumps or route export");
     }
     std::vector<std::unique_ptr<DeviceContext>> contexts;
+    if (!offload && std::any_of(modes.begin(), modes.end(), [](int mode) { return mode >= 8192; }))
+        throw std::invalid_argument("mapped or flushed expert streams require offload");
     if (lookup_min && (lookup_min < 2 || lookup_min > 64 || !mtp_window))
         throw std::invalid_argument("--lookup-min requires MTP and 2..64 matching tokens");
     if (offload && (split || !host || warm || !overlap_nano || mtp_window != 4 || !mx8 || fp4_terms)) {
@@ -234,7 +238,8 @@ int main(int argc, char** argv) try {
          !check.empty() || !routes_out.empty() || max_tokens < 1 || !bench_spans.empty() || (check_mtp && decode_repeat != 1))) {
         throw std::invalid_argument("MTP needs --mtp-window 2 or 4, batched prefill and fixed host experts");
     }
-    const Model model(argv[1], devices, ends, mtp_window != 0, mx8);
+    if (compact_head && !mx8) throw std::invalid_argument("--compact-head requires --nano-mx8");
+    const Model model(argv[1], devices, ends, mtp_window != 0, mx8, compact_head);
     std::unique_ptr<MtpHead> predictor;
     if (mtp_window) {
         if (!model.nano()) { throw std::invalid_argument("MTP replay requires Nano"); }
@@ -424,7 +429,8 @@ int main(int argc, char** argv) try {
             const auto index = (trial + run) % modes.size();
             const int mode = modes[index];
             const DecodeOptions decode_options{bool(mode & 1), bool(mode & 2), bool(mode & 4), bool(mode & 8), bool(mode & 16),
-                                      bool(mode & 32), bool(mode & 64), bool(mode & 128), bool(mode & 256), bool(mode & 512), unsigned(mode >> 10)};
+                                      bool(mode & 32), bool(mode & 64), bool(mode & 128), bool(mode & 256), bool(mode & 512), unsigned((mode >> 10) & 7),
+                                      bool(mode & 8192), bool(mode & 16384)};
             auto& rates = trials[index];
             const auto prefix = std::span(prompt).first(prompt.size() - 1);
             const auto cached = reuse_prefix && saved.size() <= prefix.size() &&

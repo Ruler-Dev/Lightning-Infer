@@ -29,6 +29,8 @@ struct DecodeOptions {
     bool graph_mixer = false;
     // Test stream submission while the independent AVX2 lane is running.
     unsigned lane_fence = 0;
+    bool mapped_experts = false;
+    bool flush_experts = false;
 };
 
 struct ProgramOptions {
