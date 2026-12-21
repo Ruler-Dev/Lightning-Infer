@@ -372,6 +372,9 @@ struct AttentionOpTiming {
 struct ProgramStats {
     std::vector<AttentionOpTiming> attention_ops;
     ExpertCacheStats experts;
+    // Experts lent the unwritten tails of the compressed KV banks (per segment; all zero when
+    // ExpertCacheOptions::kv_tail_experts is off).
+    KvTailStats kv_tails{};
     std::uint64_t engram_hot_bytes = 0, engram_hits = 0, engram_misses = 0, engram_mapped_bytes = 0;
     // Direct Engram reads (ProgramToggles::engram_direct): rows read unbuffered, distinct 4 KiB
     // pages and device reads issued (after coalescing), largest / summed queue depth at issue,

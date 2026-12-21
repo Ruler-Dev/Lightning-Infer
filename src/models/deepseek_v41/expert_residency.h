@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "models/deepseek_v41/expert_class_cache.h"
+#include "models/deepseek_v41/expert_tail_tier.h"
 #include "models/deepseek_v41/gguf_storage.h"
 
 #include <array>
@@ -75,6 +76,12 @@ struct ExpertCacheOptions {
     // With miss_prefetch, Program also predicts layer L+1's routes after layer L's attention and
     // stages their misses (INFERNIX_DEEPSEEK_MISS_LOOKAHEAD, default 1).
     bool miss_lookahead = true;
+    // Replicas of RAM-resident experts in the unwritten tails of the compressed KV banks
+    // (ExpertTailTier): extra VRAM hits that end as the context grows. Placement only, so it
+    // needs a CPU kernel whose results equal the GPU's (not ggml). Not with
+    // background_promotions. INFERNIX_DEEPSEEK_KV_TAIL_EXPERTS[_n].
+    bool kv_tail_experts            = false;
+    std::uint32_t kv_tail_max_slots = 0; // _KV_TAIL_MAX_SLOTS[_n]; 0: no limit
 };
 
 struct ExpertCacheStats {
@@ -241,6 +248,7 @@ public:
         const std::byte* bytes = nullptr; // the expert's packed gate | up | down bytes
         std::uint64_t size     = 0;       // expert_bytes()
         bool device            = false;
+        bool tail              = false; // the frame is a KV-tail replica (only lease.key is set)
         ExpertClassCache::Lease lease{};
     };
     std::optional<PrefillLease> acquire_prefill(std::uint32_t layer, std::uint32_t expert,
@@ -255,6 +263,25 @@ public:
     // `destination` (expert_bytes() bytes). No tier change.
     void read_prefill_source(std::uint32_t layer, std::uint32_t expert,
                              std::span<std::byte> destination);
+
+    // ---- experts in the KV tails (ExpertCacheOptions::kv_tail_experts; no-ops when off) ------
+    // A replica counts as device resident everywhere above (load, device_resident,
+    // copy_device_resident, acquire_prefill), while its RAM copy stays host resident.
+    // tier_usage, saved_state and device_capacity_bytes describe the two owning tiers only.
+    bool kv_tails_enabled() const noexcept;
+    // Once, before any reservation, with this device's append-only compressed banks (they must
+    // outlive the lending). The banks must already be cleared: a clear destroys replicas.
+    void attach_kv_tails(std::span<const CompressedKvBank> banks, std::uint32_t capacity);
+    // Before any work of a pass that writes rows of positions below `end` is enqueued, drafts
+    // included. Waits for this residency's stream when a replica has to go.
+    void reserve_kv_positions(std::uint32_t end);
+    // Before a bank is cleared or written as a whole. The slots are not lent again.
+    void retire_kv_tails();
+    // Copies the highest-ranked experts of the local RAM tier that are not in VRAM into the empty
+    // slots; returns how many. An explicit placement like warm_start, so the prompt phase does
+    // not block it; call it between passes. max_seconds is checked before each upload.
+    std::uint32_t fill_kv_tails(std::uint32_t max_uploads, double max_seconds);
+    KvTailStats kv_tail_stats() const;
 
 private:
     struct Impl;

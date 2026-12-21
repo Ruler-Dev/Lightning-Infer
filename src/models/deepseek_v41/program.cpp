@@ -4,6 +4,7 @@
 #include "models/deepseek_v41/expert_initial_state.h"
 #include "models/deepseek_v41/expert_reuse_policy.h"
 #include "models/deepseek_v41/finite_guard.h"
+#include "models/deepseek_v41/kv_expert_layout.h"
 
 #include "core/read_only_file.h"
 #include "core/handoff.h"
@@ -428,6 +429,14 @@ struct SegmentExecution {
     std::function<void(std::uint32_t, std::span<const VerifyLeanPlan::Expert>, std::uint32_t,
                        const void*, float*)> remote_verify_run;
     std::vector<LayerState> layers;
+    // Experts lent the unwritten tails of `latents` and `keys` (ExpertCacheOptions::
+    // kv_tail_experts). compressed_written: a pass may have written those banks since they were
+    // last cleared. kv_high_water: the largest token end reserved since the slots were attached,
+    // failed and rolled back passes included; never lowered. No KV row at or above
+    // kv_high_water / ratio has been written, and once that end is reserved no slot below it
+    // is lent.
+    bool kv_tails_attached = false, compressed_written = true;
+    std::uint32_t kv_high_water = 0;
     DeviceArena workspace;
     DeviceBuffer metadata{64}, frequency_window, frequency_compressed, expert_device, engram_device;
     // engram_prompt_tile: a tile's packed rows and the row ids 0..n-1 (grown on demand).
@@ -855,6 +864,13 @@ struct SegmentExecution {
         join_deferred_lane_noexcept();
         device.bind_to_current_thread_noexcept();
         cudaStreamSynchronize(device.stream);
+        if (kv_tails_attached) {
+            // `layers` is destroyed before `residency`, which must not keep frames inside it.
+            try {
+                log_kv_tails("final");
+                residency->retire_kv_tails();
+            } catch (...) {}
+        }
         drop_layer_graphs();
         for (auto* event : {route_event, cpu_out_event, finite_event, lookahead_event,
                             engram_stage_event, engram_direct_event, engram_spec_event,
@@ -1365,6 +1381,76 @@ struct SegmentExecution {
 
     void scalar(Tensor target, std::int32_t value) { ops::set_i32_scalar(target, value, stream()); }
 
+    // ---- experts in the compressed KV tails (ExpertCacheOptions::kv_tail_experts) -------------
+    // Lends every compressed bank of this device, mirrored sources included. The sliding window,
+    // the compressor tails and the undo buffers are rewritten in place and are never lent.
+    void attach_kv_tails() {
+        if (kv_tails_attached || !options.experts.kv_tail_experts) { return; }
+        if (!residency) {
+            throw std::logic_error("DeepSeek KV tail experts require the expert residency");
+        }
+        if (next || poisoned || compressed_written) {
+            throw std::logic_error("DeepSeek KV tail experts must be attached to cleared KV banks");
+        }
+        std::vector<CompressedKvBank> banks;
+        for (std::size_t layer = 0; layer < layers.size(); ++layer) {
+            const auto add = [&](const DeviceBuffer& buffer, std::size_t width) {
+                if (!buffer.bytes) { return; }
+                banks.push_back({static_cast<std::byte*>(buffer.p), buffer.bytes, width * 2,
+                                 c.compress_ratios[layer]});
+            };
+            add(layers[layer].latents, c.head_dim);
+            add(layers[layer].keys, c.index_head_dim);
+        }
+        if (banks.empty()) { return; }
+        device.bind_to_current_thread();
+        residency->attach_kv_tails(banks, capacity);
+        // Both banks are zero here: rows of earlier passes need neither a reserve nor a clear.
+        kv_high_water     = 0;
+        kv_tails_attached = true;
+    }
+
+    // Before any work of a pass that feeds positions below `end` is enqueued. The mark rises
+    // first and is reserved whole: a reserve that threw may have left a slot below it lent, and
+    // the next call (reset and restore included) must finish that retirement or throw as well.
+    void reserve_kv_positions(std::uint32_t end) {
+        compressed_written = true;
+        if (!kv_tails_attached) { return; }
+        if (end > capacity) { // would leave a mark no later call can reserve
+            throw std::invalid_argument("DeepSeek KV tail experts: reservation beyond the context");
+        }
+        kv_high_water = std::max(kv_high_water, end);
+        const DeviceGuard guard(device.device);
+        device.bind_to_current_thread();
+        residency->reserve_kv_positions(kv_high_water);
+    }
+
+    // Bytes of a compressed bank that reset and restore clear: all of it, or while experts are
+    // lent only the rows below the high-water mark, which must have been reserved. Above it are
+    // zeros, lent experts and the bytes of retired ones, which no kernel reads: a row is visible
+    // only after it has been written.
+    std::size_t compressed_clear_bytes(const DeviceBuffer& bank, std::size_t row_bytes,
+                                       std::uint32_t ratio) const {
+        if (!kv_tails_attached || !bank.bytes) { return bank.bytes; }
+        return std::min(bank.bytes, std::size_t(kv_high_water / ratio) * row_bytes);
+    }
+
+    void log_kv_tails(const char* phase) const {
+        if (!kv_tails_attached) { return; }
+        const auto tails = residency->kv_tail_stats();
+        std::fprintf(stderr,
+                     "deepseek_kv_tails cumulative=1 phase=%s segment=%u device=%d position=%u "
+                     "slots=%u lendable=%u resident=%u hits=%llu uploads=%llu upload_bytes=%llu "
+                     "upload_s=%.6f retired=%llu fence_s=%.6f\n",
+                     phase, ordinal, device.device, next, tails.slots, tails.lendable,
+                     tails.resident, static_cast<unsigned long long>(tails.hits),
+                     static_cast<unsigned long long>(tails.uploads),
+                     static_cast<unsigned long long>(tails.upload_bytes), tails.upload_seconds,
+                     static_cast<unsigned long long>(tails.retired), tails.fence_seconds);
+        std::fflush(stderr);
+    }
+    // ---- end experts in the compressed KV tails -----------------------------------------------
+
     void reset() {
         if (graph_capture) { // an error inside an ATTENTION_GRAPH capture: discard it
             cudaGraph_t graph = nullptr;
@@ -1382,15 +1468,28 @@ struct SegmentExecution {
         scope_events.discard();
         finite_armed = finite_readback = cpu_out_pending = false;
         if (residency) { residency->cancel_prefetch(); }
-        for (auto& state : layers) {
-            for (auto* buffer : {&state.window, &state.latents, &state.keys, &state.tail_values,
-                                 &state.tail_logits}) {
-                if (buffer->bytes) {
-                    CUDA_CHECK(cudaMemsetAsync(buffer->p, 0, buffer->bytes, stream()));
-                }
-            }
+        // Finishes a retirement an earlier failed pass left open; if it throws, nothing has been
+        // cleared. Slots above the high-water mark keep their experts.
+        if (kv_tails_attached) {
+            reserve_kv_positions(0);
+            log_kv_tails("reset");
+        }
+        for (std::size_t layer = 0; layer < layers.size(); ++layer) {
+            auto& state      = layers[layer];
+            const auto ratio = c.compress_ratios[layer];
+            const auto clear = [&](DeviceBuffer& buffer, std::size_t bytes) {
+                if (bytes) { CUDA_CHECK(cudaMemsetAsync(buffer.p, 0, bytes, stream())); }
+            };
+            clear(state.window, state.window.bytes);
+            clear(state.latents,
+                  compressed_clear_bytes(state.latents, std::size_t(c.head_dim) * 2, ratio));
+            clear(state.keys,
+                  compressed_clear_bytes(state.keys, std::size_t(c.index_head_dim) * 2, ratio));
+            clear(state.tail_values, state.tail_values.bytes);
+            clear(state.tail_logits, state.tail_logits.bytes);
         }
         device.synchronize();
+        compressed_written = false;
         next     = 0;
         poisoned = false;
         history  = {};
@@ -6330,6 +6429,79 @@ struct Program::Impl {
     double verify_wall_seconds  = 0; // verify_lean passes (host wall)
     bool local_prefill_chunk    = false; // WP3: this prefill chunk uses prompt_moe_local
 
+    // Experts in the compressed KV tails (ExpertCacheOptions::kv_tail_experts). A lent expert
+    // moves from the GPU to the RAM tier as the context grows, so the option is accepted only
+    // when no expert kernel makes the output depend on where the expert is computed.
+    static bool kv_tails_enabled(const ProgramOptions& options) {
+        return options.segment_experts.empty()
+                   ? options.experts.kv_tail_experts
+                   : std::any_of(options.segment_experts.begin(), options.segment_experts.end(),
+                                 [](const auto& experts) { return experts.kv_tail_experts; });
+    }
+
+    static void validate_kv_tail_toggles(const ProgramToggles& toggles) {
+        if (toggles.prefill_expert_major && toggles.prefill_em.cpu) {
+            throw std::invalid_argument(
+                "DeepSeek KV_TAIL_EXPERTS requires PREFILL_EM_CPU=0 with PREFILL_EXPERT_MAJOR=1");
+        }
+    }
+
+    static void validate_kv_tail_cpu(const ProgramOptions& options) {
+        if (options.cpu_miss.ggml_kernel ||
+            std::any_of(options.segment_cpu_miss.begin(), options.segment_cpu_miss.end(),
+                        [](const auto& cpu) { return cpu.ggml_kernel; })) {
+            throw std::invalid_argument(
+                "DeepSeek KV_TAIL_EXPERTS requires CPU_GGML=0 (not bitwise equal to the GPU)");
+        }
+    }
+
+    static void validate_kv_tails(const ProgramOptions& options) {
+        validate_kv_tail_toggles(options.toggles);
+        validate_kv_tail_cpu(options);
+        // The CPU library also reads CPU_GGML itself when no option set its default.
+        if (cpu::canonical_cpu_default_kernel() == cpu::CanonicalCpuKernel::ggml) {
+            throw std::invalid_argument(
+                "DeepSeek KV_TAIL_EXPERTS requires CPU_GGML=0 (not bitwise equal to the GPU)");
+        }
+        if (ds4_experts_enabled()) {
+            throw std::invalid_argument(
+                "DeepSeek KV_TAIL_EXPERTS requires DS4_EXPERTS=0 (not bitwise equal to the CPU)");
+        }
+        if (!options.layer_walk_prefill) {
+            throw std::invalid_argument(
+                "DeepSeek KV_TAIL_EXPERTS requires LAYER_WALK_PREFILL=1 (no CPU experts in "
+                "prefill)");
+        }
+    }
+
+    // Before the first enqueue of a pass that feeds positions [next, end): retires on every
+    // segment the lent experts those rows reach. All segments go first: a later one also
+    // receives the sources' new rows (import_sources) and serves experts of an earlier one.
+    void reserve_kv_positions(std::uint32_t end) {
+        for (auto& segment : segments) { segment->reserve_kv_positions(end); }
+    }
+
+    // Before an expert tier is first filled, and after it: the lent slots take experts the RAM
+    // tier already holds, longest-lived slot first.
+    void attach_kv_tails() {
+        for (auto& segment : segments) {
+            const DeviceGuard guard(segment->device.device);
+            segment->attach_kv_tails();
+        }
+    }
+
+    void fill_kv_tails() {
+        constexpr double max_seconds = 60; // bounds startup; an unfilled slot is only unused
+        for (auto& segment : segments) {
+            if (!segment->kv_tails_attached) { continue; }
+            const DeviceGuard guard(segment->device.device);
+            segment->device.bind_to_current_thread();
+            (void)segment->residency->fill_kv_tails(std::numeric_limits<std::uint32_t>::max(),
+                                                    max_seconds);
+            segment->log_kv_tails("fill");
+        }
+    }
+
     // Any state change but verify_columns makes the recorded verification undo unusable.
     void discard_verify_undo() noexcept {
         for (auto& segment : segments) { segment->end_verify_undo(false); }
@@ -6351,6 +6523,7 @@ struct Program::Impl {
             (options.attention_fp32 && options.attention_fp64_partitioned)) {
             throw std::invalid_argument("DeepSeek Program: invalid experimental kernel options");
         }
+        if (kv_tails_enabled(options)) { validate_kv_tails(options); }
         if (devices.size() != model.segments().size() || devices.empty() ||
             (!options.segment_experts.empty() &&
              options.segment_experts.size() != devices.size()) ||
@@ -8221,6 +8394,7 @@ struct Program::Impl {
 
     void reset() {
         invalidate_rollback_states();
+        poisoned = true; // a segment that throws leaves the others already reset
         for (auto& segment : segments) { segment->reset(); }
         next     = 0;
         poisoned = false;
@@ -8440,6 +8614,7 @@ struct Program::Impl {
         }
         poisoned = true;
         const auto step_started = std::chrono::steady_clock::now();
+        reserve_kv_positions(next + 1);
         const bool step_lines =
             options.profile && (options.toggles.event_profile || options.toggles.step_profile);
         const auto before = step_lines ? step_snapshot() : StepSnapshot{};
@@ -8734,6 +8909,9 @@ std::vector<std::vector<float>> Program::verify_columns(std::span<const std::int
     const auto count = static_cast<std::uint32_t>(tokens.size());
     std::vector<std::vector<float>> result;
     try {
+        // Drafts included: a rejected column's rows are written too, and truncating them
+        // (retain_verified) never lends a slot again.
+        impl_->reserve_kv_positions(begin + count);
         for (auto& segment : impl_->segments) {
             const DeviceGuard guard(segment->device.device);
             segment->begin_verify_undo(begin, count);
@@ -8977,6 +9155,8 @@ std::vector<float> Program::prefill_impl(std::span<const std::int32_t> tokens,
                 throw ProgramStateCapacityError(
                     "DeepSeek verify: scratch budget cannot fit the whole batch");
             }
+            // Per native chunk, so the experts above it still serve this chunk from VRAM.
+            impl_->reserve_kv_positions(impl_->next + plan.chunk_columns);
             for (auto& segment : impl_->segments) {
                 if (segment->residency) { segment->residency->begin_round(); }
             }
@@ -9305,25 +9485,60 @@ void Program::restore_state(const ProgramState& state) {
                 "DeepSeek DSpark restore: host reserve would be consumed");
         }
     }
+    // Every payload must have exactly the extent save_state gives it at this position. Checked
+    // on all segments before anything is written.
+    const auto& config           = impl_->c;
+    const std::size_t latent_row = std::size_t(config.head_dim) * 2;
+    const std::size_t key_row    = std::size_t(config.index_head_dim) * 2;
+    for (std::size_t index = 0; index < impl_->segments.size(); ++index) {
+        const auto& segment = *impl_->segments[index];
+        const auto& source  = saved->segments[index];
+        bool valid          = source.carry.size() == segment.carry.bytes &&
+                     source.metadata.size() == segment.metadata.bytes &&
+                     source.layers.size() == segment.layers.size();
+        for (std::size_t layer = 0; valid && layer < segment.layers.size(); ++layer) {
+            const auto& buffers    = segment.layers[layer];
+            const auto& input      = source.layers[layer];
+            const auto ratio       = config.compress_ratios[layer];
+            const std::size_t rows = ratio ? saved->position / ratio : 0;
+            valid = input[0].size() == buffers.window.bytes &&
+                    input[1].size() == std::min(buffers.latents.bytes, rows * latent_row) &&
+                    input[2].size() == std::min(buffers.keys.bytes, rows * key_row) &&
+                    input[3].size() == buffers.tail_values.bytes &&
+                    input[4].size() == buffers.tail_logits.bytes;
+        }
+        if (!valid) {
+            throw std::invalid_argument("DeepSeek snapshot: incompatible buffer extent");
+        }
+    }
     impl_->invalidate_rollback_states();
     impl_->poisoned = true;
+    // The restored rows are KV writes: every segment retires the experts they reach first, with
+    // the work and the prefetch of an abandoned pass settled.
+    for (auto& segment : impl_->segments) {
+        if (!segment->kv_tails_attached) { continue; }
+        const DeviceGuard guard(segment->device.device);
+        segment->device.synchronize();
+        segment->residency->cancel_prefetch();
+    }
+    impl_->reserve_kv_positions(saved->position);
     for (std::size_t index = 0; index < impl_->segments.size(); ++index) {
         auto& segment      = *impl_->segments[index];
         const auto& source = saved->segments[index];
         const DeviceGuard guard(segment.device.device);
         segment.device.synchronize();
         if (segment.residency) { segment.residency->cancel_prefetch(); }
-        const auto upload = [&](DeviceBuffer& target, const std::vector<std::byte>& bytes) {
-            if (bytes.size() > target.bytes) {
-                throw std::invalid_argument("DeepSeek snapshot: incompatible buffer extent");
-            }
-            if (target.bytes) {
-                CUDA_CHECK(cudaMemsetAsync(target.p, 0, target.bytes, segment.stream()));
-            }
+        segment.log_kv_tails("restore");
+        const auto upload_prefix = [&](DeviceBuffer& target, const std::vector<std::byte>& bytes,
+                                       std::size_t clear) {
+            if (clear) { CUDA_CHECK(cudaMemsetAsync(target.p, 0, clear, segment.stream())); }
             if (!bytes.empty()) {
                 CUDA_CHECK(cudaMemcpyAsync(target.p, bytes.data(), bytes.size(),
                                            cudaMemcpyHostToDevice, segment.stream()));
             }
+        };
+        const auto upload = [&](DeviceBuffer& target, const std::vector<std::byte>& bytes) {
+            upload_prefix(target, bytes, target.bytes);
         };
         upload(segment.carry, source.carry);
         upload(segment.metadata, source.metadata);
@@ -9331,8 +9546,11 @@ void Program::restore_state(const ProgramState& state) {
             auto& buffers     = segment.layers[layer];
             const auto& input = source.layers.at(layer);
             upload(buffers.window, input[0]);
-            upload(buffers.latents, input[1]);
-            upload(buffers.keys, input[2]);
+            const auto ratio = config.compress_ratios[layer];
+            upload_prefix(buffers.latents, input[1],
+                          segment.compressed_clear_bytes(buffers.latents, latent_row, ratio));
+            upload_prefix(buffers.keys, input[2],
+                          segment.compressed_clear_bytes(buffers.keys, key_row, ratio));
             upload(buffers.tail_values, input[3]);
             upload(buffers.tail_logits, input[4]);
         }
@@ -9417,6 +9635,9 @@ std::vector<ProgramStats> Program::segment_stats() const {
         counters.engram_loaded_rows       = engram.loaded_rows;
         if (segment->residency) {
             counters.experts = segment->residency->stats();
+            if (segment->kv_tails_attached) {
+                counters.kv_tails = segment->residency->kv_tail_stats();
+            }
         } else {
             counters.experts.read_bytes = segment->read_bytes;
         }
@@ -9600,6 +9821,7 @@ void Program::set_toggles(const ProgramToggles& toggles) {
     toggles.validate_attention_batch_fp64(impl.options.attention_prefill_batch,
                                           impl.options.attention_fp64_partitioned,
                                           impl.options.attention_fp32);
+    if (Impl::kv_tails_enabled(impl.options)) { Impl::validate_kv_tail_toggles(toggles); }
     impl.apply_toggles(toggles);
 }
 
@@ -9852,9 +10074,10 @@ std::uint32_t Program::initialize_experts(const ExpertClassCache::SavedState& pr
             throw std::logic_error("DeepSeek: initial expert fill requires residency");
         }
     }
+    impl_->attach_kv_tails();
     ExpertClassCache::SavedState single;
     single.ranked.resize(1);
-    return fill_initial_expert_tiers(
+    const auto loaded = fill_initial_expert_tiers(
         ranked, impl_->segments.size(),
         [&](std::size_t index) {
             impl_->segments[index]->residency->warm_start(ranked, 64, 0,
@@ -9872,6 +10095,8 @@ std::uint32_t Program::initialize_experts(const ExpertClassCache::SavedState& pr
             single.ranked[0] = key;
             return (*owner)->residency->warm_start(single, 64, 1, false);
         });
+    impl_->fill_kv_tails();
+    return loaded;
 }
 
 std::uint32_t Program::warm_start_experts(const ExpertClassCache::SavedState& state,
@@ -9882,6 +10107,7 @@ std::uint32_t Program::warm_start_experts(const ExpertClassCache::SavedState& st
     for (const auto& segment : impl_->segments) {
         if (!segment->residency) { throw std::logic_error("DeepSeek: expert cache is disabled"); }
     }
+    impl_->attach_kv_tails();
     std::uint32_t loaded = 0;
     for (std::size_t index = 0; index < impl_->segments.size(); ++index) {
         const auto& segment      = impl_->segments[index];
@@ -9897,6 +10123,7 @@ std::uint32_t Program::warm_start_experts(const ExpertClassCache::SavedState& st
         }
         loaded += segment->residency->warm_start(local, count_cap, max_keys - loaded);
     }
+    impl_->fill_kv_tails();
     return loaded;
 }
 
@@ -9910,6 +10137,10 @@ void Program::update_runtime_options(const ProgramOptions& requested) {
     requested.toggles.validate_attention_batch_fp64(impl.options.attention_prefill_batch,
                                                     requested.attention_fp64_partitioned,
                                                     impl.options.attention_fp32);
+    if (Impl::kv_tails_enabled(impl.options)) {
+        Impl::validate_kv_tail_toggles(requested.toggles);
+        Impl::validate_kv_tail_cpu(requested);
+    }
     if (impl.next &&
         (requested.attention_fp64_partitioned != impl.options.attention_fp64_partitioned ||
          requested.attention_fp32 != impl.options.attention_fp32)) {

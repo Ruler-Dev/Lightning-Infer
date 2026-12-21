@@ -368,6 +368,21 @@ void sampling_and_contract() {
     environment["INFERNIX_DEEPSEEK_CPU_FAST_BLOCKS"] = "2";
     rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
     environment["INFERNIX_DEEPSEEK_CPU_FAST_BLOCKS"] = "1";
+    require(!runtime::deepseek_v41_native_options(engine, read).experts.kv_tail_experts,
+            "KV lending must be opt-in");
+    environment["INFERNIX_DEEPSEEK_KV_TAIL_EXPERTS"]     = "1";
+    environment["INFERNIX_DEEPSEEK_KV_TAIL_EXPERTS_0"]   = "0";
+    environment["INFERNIX_DEEPSEEK_KV_TAIL_MAX_SLOTS_1"] = "23";
+    const auto lending = runtime::deepseek_v41_native_options(engine, read);
+    require(lending.segment_experts.size() == 2 && !lending.segment_experts[0].kv_tail_experts &&
+                lending.segment_experts[1].kv_tail_experts &&
+                lending.segment_experts[1].kv_tail_max_slots == 23,
+            "KV lending must honor per-segment overrides");
+    environment["INFERNIX_DEEPSEEK_KV_TAIL_MAX_SLOTS_1"] = "4294967296";
+    rejects([&] { (void)runtime::deepseek_v41_native_options(engine, read); });
+    environment.erase("INFERNIX_DEEPSEEK_KV_TAIL_EXPERTS");
+    environment.erase("INFERNIX_DEEPSEEK_KV_TAIL_EXPERTS_0");
+    environment.erase("INFERNIX_DEEPSEEK_KV_TAIL_MAX_SLOTS_1");
     environment["INFERNIX_DEEPSEEK_EXPERT_VRAM_BYTES_0"] = "512";
     const auto split = runtime::deepseek_v41_native_options(engine, read);
     require(split.segment_experts.size() == 2 && split.segment_experts[0].device_bytes == 512 &&

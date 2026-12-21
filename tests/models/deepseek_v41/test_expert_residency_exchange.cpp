@@ -6,8 +6,11 @@
 //     begin_round);
 //   - background promotions driven by CPU-served misses (on_host) and layer-start steps
 //     (prefetch), committed between loads;
+//   - replicas in the unwritten tails of growing KV banks (kv_tail_experts);
 // checking after every operation that each expert lives in exactly one tier with its original
-// bytes, and that every returned VRAM frame holds the original bytes.
+// bytes (a KV-tail replica is the only allowed second copy), and that every returned VRAM frame
+// holds the original bytes.
+#include "models/deepseek_v41/cpu/canonical_expert.h"
 #include "models/deepseek_v41/expert_residency.h"
 
 #include <cuda_runtime.h>
@@ -18,6 +21,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace infernix;
@@ -104,7 +108,7 @@ public:
         }
         // VRAM: about six frames beyond staging; RAM: every expert plus the landing frame.
         options.device_bytes = largest + 6 * 140000;
-        options.host_bytes   = useful + largest + 65 * 4096;
+        options.host_bytes   = useful + largest + 2049 * 4096; // 8 MiB read ring plus alignment
         options.exclusive_tiers = true;
         options.prefetch        = false;
         residency_ = std::make_unique<ExpertResidency>(*model.storage, 0, kLayers, kExperts, device,
@@ -128,27 +132,35 @@ public:
 
     ExpertResidency& residency() { return *residency_; }
 
-    // Every expert in exactly one tier with its original bytes; no file read.
+    // Every expert in exactly one tier with its original bytes, except that a KV-tail replica
+    // also keeps its RAM copy; no file read.
     void check_all() {
         const auto usage = residency_->tier_usage();
         require(usage.unique_keys == kLayers * kExperts && usage.duplicate_bytes == 0,
                 "an expert is duplicated or lost");
+        std::uint32_t replicas = 0;
         for (std::uint32_t layer = 0; layer < kLayers; ++layer) {
             std::vector<std::byte> bytes(model_.frame(layer));
             for (std::uint32_t expert = 0; expert < kExperts; ++expert) {
                 const bool device = residency_->copy_device_resident(layer, expert, bytes);
                 const bool host   = residency_->host_resident(layer, expert);
-                require(device != host, "expert not in exactly one tier");
+                require(device || host, "expert in no tier");
+                replicas += device && host;
+                const auto check = [&] {
+                    for (std::size_t offset = 0; offset < bytes.size(); ++offset) {
+                        if (bytes[offset] != pattern(layer, expert, offset)) {
+                            throw std::runtime_error("expert bytes changed");
+                        }
+                    }
+                };
+                if (device) { check(); }
                 if (host) {
                     require(residency_->copy_host_resident(layer, expert, bytes), "RAM copy");
-                }
-                for (std::size_t offset = 0; offset < bytes.size(); ++offset) {
-                    if (bytes[offset] != pattern(layer, expert, offset)) {
-                        throw std::runtime_error("expert bytes changed");
-                    }
+                    check();
                 }
             }
         }
+        require(replicas == residency_->kv_tail_stats().resident, "expert not in exactly one tier");
         require(residency_->stats().read_bytes == 0, "the synthetic GGUF was read");
     }
 
@@ -309,6 +321,254 @@ void background(Synthetic& model, DeviceContext& device) {
             "background promotions did not move experts");
     require(stats.demotions == 0, "background mode wrote back synchronously");
 }
+
+constexpr std::uint32_t kCapacity = 1024;
+
+// The two compressed banks of one KV source layer, written like the compressor does: rows
+// [0, end / ratio) in order, never past them.
+struct KvBanks {
+    struct Bank {
+        DeviceBuffer buffer;
+        std::size_t stride, written = 0;
+    };
+    std::uint32_t ratio;
+    std::vector<Bank> banks;
+
+    explicit KvBanks(std::uint32_t ratio) : ratio(ratio) {
+        for (const std::size_t stride : {1024, 256}) {
+            banks.push_back({DeviceBuffer(kCapacity * stride), stride});
+            banks.back().buffer.fill(0);
+        }
+    }
+
+    std::vector<CompressedKvBank> views() const {
+        std::vector<CompressedKvBank> result;
+        for (const auto& bank : banks) {
+            result.push_back({static_cast<std::byte*>(bank.buffer.p), bank.buffer.bytes,
+                              bank.stride, ratio});
+        }
+        return result;
+    }
+
+    static std::byte value(std::size_t offset) { return std::byte((offset * 7 + 91) & 0xff); }
+
+    void write(std::uint32_t end) {
+        for (auto& bank : banks) {
+            const auto stop = end / ratio * bank.stride;
+            if (stop <= bank.written) { continue; }
+            std::vector<std::byte> rows(stop - bank.written);
+            for (std::size_t at = 0; at < rows.size(); ++at) { rows[at] = value(bank.written + at); }
+            bank.buffer.copy_from_host(rows.data(), rows.size(), bank.written);
+            bank.written = stop;
+        }
+    }
+
+    void check() const {
+        for (const auto& bank : banks) {
+            if (!bank.written) { continue; }
+            std::vector<std::byte> rows(bank.written);
+            bank.buffer.copy_to_host(rows.data(), rows.size());
+            for (std::size_t at = 0; at < rows.size(); ++at) {
+                require(rows[at] == value(at), "an expert overwrote live KV rows");
+            }
+        }
+    }
+};
+
+ExpertCacheOptions tail_options() {
+    ExpertCacheOptions options;
+    options.transactional_exchange = true;
+    options.freeze_prompt          = true;
+    options.kv_tail_experts        = true;
+    return options;
+}
+
+// An expert both in VRAM and in RAM: a tail replica.
+std::pair<std::uint32_t, std::uint32_t> replica(const ExpertResidency& residency) {
+    for (std::uint32_t layer = 0; layer < kLayers; ++layer) {
+        for (std::uint32_t expert = 0; expert < kExperts; ++expert) {
+            if (residency.device_resident(layer, expert) && residency.host_resident(layer, expert)) {
+                return {layer, expert};
+            }
+        }
+    }
+    throw std::runtime_error("no KV-tail replica");
+}
+
+// An expert owned by the VRAM pool whose frame has the same size as `layer`'s.
+std::pair<std::uint32_t, std::uint32_t> pool_resident(const Synthetic& model,
+                                                      const ExpertResidency& residency,
+                                                      std::uint32_t like) {
+    for (std::uint32_t layer = 0; layer < kLayers; ++layer) {
+        if (model.frame(layer) != model.frame(like)) { continue; }
+        for (std::uint32_t expert = 0; expert < kExperts; ++expert) {
+            if (residency.device_resident(layer, expert) &&
+                !residency.host_resident(layer, expert)) {
+                return {layer, expert};
+            }
+        }
+    }
+    throw std::runtime_error("no VRAM resident of the replica's class");
+}
+
+void store(ExpertResidency& residency, std::uint32_t layer, std::uint32_t expert) {
+    require(residency.store_host(layer, expert, [&](std::span<std::byte> target) {
+                for (std::size_t offset = 0; offset < target.size(); ++offset) {
+                    target[offset] = pattern(layer, expert, offset);
+                }
+            }),
+            "RAM store");
+}
+
+// Decode with exchanges while the KV banks grow over the lent slots.
+void tails_growth(Synthetic& model, DeviceContext& device, std::uint32_t ratio) {
+    KvBanks kv(ratio);
+    Harness harness(model, device, tail_options());
+    auto& residency = harness.residency();
+    require(residency.kv_tails_enabled(), "KV tails not enabled");
+    // The startup order of Program: a reset (which starts the prompt phase), then the fill.
+    residency.cancel_prefetch();
+    residency.attach_kv_tails(kv.views(), kCapacity);
+    require(residency.fill_kv_tails(2, 60) == 2, "fill ignored its upload limit");
+    require(residency.fill_kv_tails(100, 0) == 0, "fill ignored its time limit");
+    require(residency.fill_kv_tails(100, 60) == 4 && residency.kv_tail_stats().slots == 6,
+            "fill did not use every slot");
+    harness.check_all();
+    std::uint32_t state = 7;
+    for (std::uint32_t end = 1; end <= kCapacity; end = end == kCapacity ? end + 1
+                                                        : std::min(end + 37, kCapacity)) {
+        residency.begin_round();
+        residency.reserve_kv_positions(end);
+        kv.write(end);
+        for (std::uint32_t layer = 0; layer < kLayers; ++layer) {
+            harness.route(layer, group(state));
+        }
+        harness.check_all();
+        kv.check();
+    }
+    const auto stats = residency.kv_tail_stats();
+    // Ratio 2 fills half of its bank, so two latent slots live as long as the context.
+    require(stats.lendable == (ratio == 2 ? 2U : 0U) && stats.resident == stats.lendable &&
+                stats.retired == 6 - stats.lendable && stats.uploads == 6,
+            "unexpected replicas at the full context");
+    require(stats.hits > 0, "no replica served a load");
+    require(residency.stats().promotion_count > 5, "exchanges stopped beside the replicas");
+    residency.retire_kv_tails();
+    require(residency.fill_kv_tails(100, 60) == 0, "retired slots were lent again");
+    harness.check_all();
+    kv.check();
+    std::printf("tails ratio=%u hits=%llu retired=%llu fence_ms=%.3f\n", ratio,
+                static_cast<unsigned long long>(stats.hits),
+                static_cast<unsigned long long>(stats.retired), stats.fence_seconds * 1e3);
+}
+
+// Every path that takes a replica's RAM copy away, and readers against retirement.
+void tails_moves(Synthetic& model, DeviceContext& device) {
+    KvBanks kv(1);
+    Harness harness(model, device, tail_options());
+    auto& residency = harness.residency();
+    residency.attach_kv_tails(kv.views(), kCapacity);
+    require(residency.fill_kv_tails(100, 60) == 6, "fill");
+    {
+        // A load is served from the slot without a copy.
+        const auto [layer, expert] = replica(residency);
+        const auto before = residency.stats();
+        harness.route(layer, {static_cast<std::int32_t>(expert)});
+        const auto after = residency.stats();
+        require(residency.kv_tail_stats().hits == 1 && after.device_hits == before.device_hits + 1 &&
+                    after.upload_bytes == before.upload_bytes,
+                "a replica was not a VRAM hit");
+        // The same expert is still the active load: a peer takes it away.
+        residency.discard_copy(layer, expert, false);
+        require(!residency.device_resident(layer, expert) && !residency.host_resident(layer, expert),
+                "discard_copy left a replica");
+        store(residency, layer, expert);
+        harness.check_all();
+    }
+    require(residency.fill_kv_tails(100, 60) == 1, "a dropped slot was not refilled");
+    {
+        const auto [layer, expert]               = replica(residency);
+        const auto [victim_layer, victim_expert] = pool_resident(model, residency, layer);
+        require(residency.swap_into_device(layer, expert, victim_layer, victim_expert),
+                "swap of a replica refused");
+        require(residency.device_resident(layer, expert) && !residency.host_resident(layer, expert),
+                "swap did not move the replica's expert");
+        harness.check_all();
+    }
+    require(residency.fill_kv_tails(100, 60) == 1, "a swapped slot was not refilled");
+    {
+        const auto [layer, expert]           = replica(residency);
+        const auto [freed_layer, freed_expert] = pool_resident(model, residency, layer);
+        residency.discard_copy(freed_layer, freed_expert, true);
+        store(residency, freed_layer, freed_expert);
+        ExpertClassCache::SavedState single;
+        single.ranked.push_back(layer * kExperts + expert);
+        require(residency.warm_start(single, 64, 1, false) == 1, "warm start of a replica");
+        require(residency.device_resident(layer, expert) && !residency.host_resident(layer, expert),
+                "warm start did not move the replica's expert");
+        harness.check_all();
+    }
+    require(residency.fill_kv_tails(100, 60) == 1, "a warmed slot was not refilled");
+    {
+        const auto [layer, expert] = replica(residency);
+        const auto hits            = residency.kv_tail_stats().hits;
+        const auto lease           = residency.acquire_prefill(layer, expert, true);
+        require(lease && lease->tail && residency.kv_tail_stats().hits == hits,
+                "prefill did not lease the replica");
+        std::vector<std::byte> bytes(lease->size);
+        CUDA_CHECK(cudaMemcpy(bytes.data(), lease->bytes, bytes.size(), cudaMemcpyDeviceToHost));
+        for (std::size_t offset = 0; offset < bytes.size(); ++offset) {
+            require(bytes[offset] == pattern(layer, expert, offset), "prefill lease bytes");
+        }
+        bool refused = false;
+        try {
+            residency.retire_kv_tails();
+        } catch (const std::logic_error&) { refused = true; }
+        require(refused && residency.device_resident(layer, expert),
+                "a leased replica was retired");
+        residency.release_prefill(*lease);
+        // Still the active load: retirement orders itself after it.
+        harness.route(layer, {static_cast<std::int32_t>(expert)});
+        residency.retire_kv_tails();
+        require(!residency.kv_tail_stats().resident, "retirement left a replica");
+        harness.check_all();
+    }
+}
+
+void tails_options(Synthetic& model, DeviceContext& device) {
+    KvBanks kv(1);
+    const auto rejected = [](const auto& function) {
+        try {
+            function();
+        } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    {
+        Harness off(model, device, {});
+        auto& residency = off.residency();
+        require(!residency.kv_tails_enabled(), "KV tails must default to off");
+        residency.attach_kv_tails(kv.views(), kCapacity);
+        require(residency.fill_kv_tails(100, 60) == 0, "disabled KV tails were filled");
+        residency.reserve_kv_positions(1);
+        residency.retire_kv_tails();
+        require(!residency.kv_tail_stats().slots, "disabled KV tails were lent");
+        off.check_all();
+    }
+    require(rejected([&] {
+                auto options                  = tail_options();
+                options.background_promotions = true;
+                Harness invalid(model, device, options);
+            }),
+            "KV tails accepted background promotions");
+    Harness harness(model, device, tail_options());
+    struct Kernel {
+        cpu::CanonicalCpuKernel previous = cpu::canonical_cpu_default_kernel();
+        Kernel() { cpu::set_canonical_cpu_default_kernel(cpu::CanonicalCpuKernel::ggml); }
+        ~Kernel() { cpu::set_canonical_cpu_default_kernel(previous); }
+    } ggml;
+    require(rejected([&] { harness.residency().attach_kv_tails(kv.views(), kCapacity); }),
+            "KV tails accepted a CPU kernel that differs from the GPU");
+}
 } // namespace
 
 int main() {
@@ -326,6 +586,9 @@ int main() {
         Synthetic model;
         transactional_and_freeze(model, device);
         background(model, device);
+        for (const std::uint32_t ratio : {1U, 2U}) { tails_growth(model, device, ratio); }
+        tails_moves(model, device);
+        tails_options(model, device);
         std::puts("expert_residency_exchange=PASS");
         return 0;
     } catch (const std::exception& error) {

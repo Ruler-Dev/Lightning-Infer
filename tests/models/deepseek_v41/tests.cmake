@@ -1,3 +1,6 @@
+infernix_add_test(infernix_deepseek_v41_kv_experts_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kv_experts.cpp"
+  LIBRARIES infernix_core)
 infernix_add_test(infernix_deepseek_v41_canonical_cpu_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/cpu/test_canonical_projection.cpp"
   LIBRARIES infernix_deepseek_canonical_cpu)
@@ -106,6 +109,11 @@ infernix_add_test(infernix_deepseek_v41_prefetch_test
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/expert_prefetch.cpp"
     "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/expert_class_cache.cpp"
   LIBRARIES infernix_qwen4_exp_expert_cache)
+infernix_add_test(infernix_deepseek_v41_tail_tier_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_tail_tier.cpp"
+    "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/expert_tail_tier.cpp"
+  LIBRARIES infernix_qwen4_exp_expert_cache)
+set_tests_properties(infernix_deepseek_v41_tail_tier_test PROPERTIES LABELS "cpu" TIMEOUT 120)
 # WP2: exchange and background-move mechanics with real CUDA copies (no model file).
 infernix_add_test(infernix_deepseek_v41_exchange_cuda_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_exchange_cuda.cpp"

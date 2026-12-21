@@ -359,6 +359,15 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
             target.background_margin < 1) {
             throw std::invalid_argument("DeepSeek background promotion option outside its domain");
         }
+        // Experts in the unwritten tails of the compressed KV banks (construction only).
+        target.kv_tail_experts =
+            flag("INFERNIX_DEEPSEEK_KV_TAIL_EXPERTS" + suffix, target.kv_tail_experts);
+        const auto tail_slots = unsigned_value("INFERNIX_DEEPSEEK_KV_TAIL_MAX_SLOTS" + suffix,
+                                               target.kv_tail_max_slots);
+        if (tail_slots > UINT32_MAX) {
+            throw std::invalid_argument("DeepSeek KV tail slot limit outside uint32 domain");
+        }
+        target.kv_tail_max_slots = static_cast<std::uint32_t>(tail_slots);
     };
     exchange_options(options.experts, "");
     options.experts.freeze_prompt = flag("INFERNIX_DEEPSEEK_PREFILL_FREEZE", false);
@@ -657,7 +666,8 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
              {"EXPERT_VRAM_BYTES", "EXPERT_RAM_BYTES", "PROMOTION_BYTES", "PROMOTION_SECONDS",
               "PROMOTION_COUNT", "PROMOTION_MARGIN", "TRANSACTIONAL_EXCHANGE",
               "BACKGROUND_PROMOTIONS", "BACKGROUND_CHUNK_BYTES", "BACKGROUND_LINK_SECONDS",
-              "BACKGROUND_MARGIN", "BACKGROUND_BYTES"}) {
+              "BACKGROUND_MARGIN", "BACKGROUND_BYTES", "KV_TAIL_EXPERTS",
+              "KV_TAIL_MAX_SLOTS"}) {
             if (environment("INFERNIX_DEEPSEEK_" + std::string(field) + suffix)) {
                 segment_budgets = true;
             }

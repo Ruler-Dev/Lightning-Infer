@@ -4,6 +4,7 @@
 #include "core/device_guard.h"
 #include "core/read_only_file.h"
 #include "core/weight_view.h"
+#include "models/deepseek_v41/cpu/canonical_expert.h"
 #include "models/deepseek_v41/expert_prefetch.h"
 #include "models/deepseek_v41/expert_host_block.h"
 #include "models/deepseek_v41/expert_miss_stager.h"
@@ -165,6 +166,9 @@ struct ExpertResidency::Impl {
     std::unique_ptr<PinnedHostBuffer> landing;
     std::unique_ptr<ExpertClassCache> gpu_cache;
     std::optional<ExpertClassCache::Lease> active;
+    // kv_tail_experts (null when off), and the replica returned by the last load().
+    std::unique_ptr<ExpertTailTier> tails;
+    std::optional<std::uint32_t> active_tail;
     std::map<std::size_t, ReadOnlyFile> files;
     std::vector<std::byte> ring;
     ExpertCacheStats counters;
@@ -277,6 +281,44 @@ struct ExpertResidency::Impl {
         if (!mover) { return; }
         const DeviceGuard restore(device.device);
         mover->finish();
+    }
+
+    void create_tails() {
+        if (!options.kv_tail_experts) { return; }
+        if (options.background_promotions) {
+            // A background move up retires the RAM copy, which a replica keeps leased.
+            throw std::invalid_argument(
+                "DeepSeek residency: KV tail experts exclude background promotions");
+        }
+        ExpertTailTier::Io io;
+        io.fence = [this] {
+            const DeviceGuard restore(device.device);
+            device.bind_to_current_thread();
+            device.synchronize();
+            release_active_tail();
+        };
+        io.release_ram = [this](const ExpertTailTier::Lease& ram) { host_cache->release(ram); };
+        tails          = std::make_unique<ExpertTailTier>(sizes.size(), std::move(io));
+    }
+
+    void release_active_tail() {
+        if (!active_tail) { return; }
+        tails->release(*active_tail);
+        active_tail.reset();
+    }
+
+    // The context length decides whether a replica's expert runs on the GPU or on the CPU.
+    static void require_tail_exactness() {
+        if (cpu::canonical_cpu_default_kernel() == cpu::CanonicalCpuKernel::ggml) {
+            throw std::invalid_argument(
+                "DeepSeek residency: KV tail experts need a CPU kernel equal to the GPU's "
+                "(CPU_GGML=0)");
+        }
+    }
+
+    // Ends the replica of a key whose RAM copy is about to be discarded or exchanged.
+    void drop_tail(std::uint32_t selected) {
+        if (tails) { (void)tails->drop(selected); }
     }
 
     void create_background() {
@@ -476,6 +518,7 @@ struct ExpertResidency::Impl {
         counters.host_capacity   = host_cache->stats().capacity_bytes;
         counters.device_capacity = gpu_cache->capacity_bytes();
         counters.landing_bytes   = largest;
+        create_tails();
         create_background();
     }
 
@@ -504,6 +547,7 @@ struct ExpertResidency::Impl {
             gpu_cache->release(*active);
             active.reset();
         }
+        release_active_tail();
     }
 
     std::uint32_t key(std::uint32_t layer, std::uint32_t expert) const {
@@ -928,6 +972,12 @@ struct ExpertResidency::Impl {
             ++counters.device_hits;
             return weights(record, static_cast<std::byte*>(resident.p) + hit->offset);
         }
+        if (auto* frame = tails ? tails->acquire(selected) : nullptr) {
+            active_tail = selected;
+            ++counters.requests;
+            ++counters.device_hits;
+            return weights(record, frame);
+        }
         if (options.exclusive_tiers) {
             if (!retain_only &&
                 (options.transactional_exchange || prompt_phase() || mover || hold_tiers)) {
@@ -1113,22 +1163,31 @@ bool ExpertResidency::copy_device_resident(std::uint32_t layer, std::uint32_t ex
         throw std::invalid_argument("DeepSeek peer device copy: destination size");
     }
     const auto lease = impl_->gpu_cache->acquire(selected);
-    if (!lease) { return false; }
+    const auto* tail = !lease && impl_->tails ? impl_->tails->acquire(selected, false) : nullptr;
+    if (!lease && !tail) { return false; }
+    const auto release = [&] {
+        if (lease) {
+            impl_->gpu_cache->release(*lease);
+        } else {
+            impl_->tails->release(selected);
+        }
+    };
     try {
+        const auto* source =
+            lease ? static_cast<const std::byte*>(impl_->resident.p) + lease->offset : tail;
         const DeviceGuard restore(impl_->device.device);
         impl_->device.bind_to_current_thread();
         const auto started = Clock::now();
-        CUDA_CHECK(cudaMemcpyAsync(destination.data(),
-            static_cast<const std::byte*>(impl_->resident.p) + lease->offset, destination.size(),
-            cudaMemcpyDeviceToHost, impl_->device.stream));
+        CUDA_CHECK(cudaMemcpyAsync(destination.data(), source, destination.size(),
+                                   cudaMemcpyDeviceToHost, impl_->device.stream));
         impl_->device.synchronize();
         impl_->counters.peer_device_read_seconds += elapsed(started);
         impl_->counters.peer_device_read_bytes += destination.size();
     } catch (...) {
-        impl_->gpu_cache->release(*lease);
+        release();
         throw;
     }
-    impl_->gpu_cache->release(*lease);
+    release();
     return true;
 }
 
@@ -1149,6 +1208,7 @@ void ExpertResidency::discard_copy(std::uint32_t layer, std::uint32_t expert,
             impl_->gpu_cache->discard_ready(selected);
         }
     }
+    impl_->drop_tail(selected);
     impl_->host_cache->discard_ready(selected);
 }
 
@@ -1213,6 +1273,7 @@ void ExpertResidency::reset_stats() {
     impl_->host_copy_bytes       = 0;
     impl_->host_copy_count       = 0;
     impl_->host_copy_nanoseconds = 0;
+    if (impl_->tails) { impl_->tails->reset_stats(); }
     std::lock_guard lock(impl_->miss_mutex);
     impl_->miss = {};
 }
@@ -1253,8 +1314,9 @@ bool ExpertResidency::landing_contains(const void* address) const noexcept {
 }
 
 bool ExpertResidency::device_resident(std::uint32_t layer, std::uint32_t expert) const {
-    const auto lease = impl_->gpu_cache->acquire(impl_->key(layer, expert));
-    if (!lease) { return false; }
+    const auto selected = impl_->key(layer, expert);
+    const auto lease    = impl_->gpu_cache->acquire(selected);
+    if (!lease) { return impl_->tails && impl_->tails->find(selected); }
     impl_->gpu_cache->release(*lease);
     return true;
 }
@@ -1348,6 +1410,7 @@ bool ExpertResidency::swap_into_device(std::uint32_t layer, std::uint32_t expert
         !state.gpu_cache->idle(victim)) {
         return false;
     }
+    state.drop_tail(selected);
     auto* staging_bytes = static_cast<std::byte*>(state.staging.p);
     auto* vram          = static_cast<std::byte*>(state.resident.p);
     ExpertExchangeIo io;
@@ -1461,6 +1524,7 @@ std::uint32_t ExpertResidency::warm_start(const ExpertClassCache::SavedState& st
         if (auto destination = impl_->gpu_cache->reserve(key, {}, false)) {
             bool published = false;
             try {
+                impl_->drop_tail(key);
                 auto* landing = static_cast<std::byte*>(impl_->landing->data());
                 const auto destination_bytes =
                     std::span<std::byte>(landing, static_cast<std::size_t>(bytes));
@@ -1579,10 +1643,17 @@ ExpertResidency::acquire_prefill(std::uint32_t layer, std::uint32_t expert, bool
     result.size   = impl_->sizes[selected];
     result.device = device;
     if (device) {
-        const auto lease = impl_->gpu_cache->acquire(selected);
-        if (!lease) { return std::nullopt; }
-        result.lease = *lease;
-        result.bytes = static_cast<const std::byte*>(impl_->resident.p) + lease->offset;
+        if (const auto lease = impl_->gpu_cache->acquire(selected)) {
+            result.lease = *lease;
+            result.bytes = static_cast<const std::byte*>(impl_->resident.p) + lease->offset;
+        } else if (const auto* frame =
+                       impl_->tails ? impl_->tails->acquire(selected, false) : nullptr) {
+            result.tail      = true;
+            result.lease.key = selected;
+            result.bytes     = frame;
+        } else {
+            return std::nullopt;
+        }
     } else {
         const auto lease = impl_->host_cache->lease_ready(selected);
         if (!lease) { return std::nullopt; }
@@ -1594,7 +1665,9 @@ ExpertResidency::acquire_prefill(std::uint32_t layer, std::uint32_t expert, bool
 }
 
 void ExpertResidency::release_prefill(const PrefillLease& lease) {
-    if (lease.device) {
+    if (lease.tail) {
+        impl_->tails->release(lease.lease.key);
+    } else if (lease.device) {
         impl_->gpu_cache->release(lease.lease);
     } else {
         impl_->host_cache->release(lease.lease);
@@ -1618,6 +1691,61 @@ void ExpertResidency::read_prefill_source(std::uint32_t layer, std::uint32_t exp
         throw std::invalid_argument("DeepSeek prefill source read: destination size");
     }
     impl_->host_cache->read_into(selected, destination);
+}
+
+bool ExpertResidency::kv_tails_enabled() const noexcept { return impl_->tails != nullptr; }
+
+void ExpertResidency::attach_kv_tails(std::span<const CompressedKvBank> banks,
+                                      std::uint32_t capacity) {
+    if (!impl_->tails) { return; }
+    Impl::require_tail_exactness();
+    const auto largest = *std::max_element(impl_->sizes.begin(), impl_->sizes.end());
+    impl_->tails->attach(banks, capacity, static_cast<std::size_t>(largest),
+                         impl_->options.kv_tail_max_slots);
+}
+
+void ExpertResidency::reserve_kv_positions(std::uint32_t end) {
+    if (impl_->tails) { impl_->tails->reserve(end); }
+}
+
+void ExpertResidency::retire_kv_tails() {
+    if (impl_->tails) { impl_->tails->retire_all(); }
+}
+
+std::uint32_t ExpertResidency::fill_kv_tails(std::uint32_t max_uploads, double max_seconds) {
+    auto& state = *impl_;
+    if (!state.tails || !max_uploads || !(max_seconds > 0) || !state.tails->vacant()) { return 0; }
+    Impl::require_tail_exactness();
+    const DeviceGuard restore(state.device.device);
+    state.device.bind_to_current_thread();
+    const auto started   = Clock::now();
+    const auto residents = state.host_cache->saved_state();
+    std::uint32_t filled = 0;
+    for (const auto key : residents.ranked) {
+        auto* target = state.tails->vacant();
+        if (!target || filled == max_uploads || elapsed(started) >= max_seconds) { break; }
+        if (state.tails->find(key) || !state.gpu_cache->absent(key)) { continue; }
+        const auto ram = state.host_cache->lease_ready(key);
+        if (!ram) { continue; }
+        try {
+            const auto copy_started = Clock::now();
+            const auto source       = state.host_cache->bytes(*ram);
+            CUDA_CHECK(cudaMemcpyAsync(target, source.data(), source.size(),
+                                       cudaMemcpyHostToDevice, state.device.stream));
+            state.device.synchronize();
+            state.tails->publish(*ram, elapsed(copy_started));
+        } catch (...) {
+            cudaStreamSynchronize(state.device.stream);
+            state.host_cache->release(*ram);
+            throw;
+        }
+        ++filled;
+    }
+    return filled;
+}
+
+KvTailStats ExpertResidency::kv_tail_stats() const {
+    return impl_->tails ? impl_->tails->stats() : KvTailStats{};
 }
 
 ExpertTierUsage ExpertResidency::tier_usage() const {
