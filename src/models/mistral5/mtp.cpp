@@ -21,7 +21,8 @@ struct MtpHead::Impl {
     int device;
     cudaStream_t stream;
     std::size_t capacity, position = 0;
-    DeviceBuffer up, down;
+    DeviceBuffer up, down, draft_matrix;
+    std::vector<int> draft_ids;
     struct Stack {
         std::byte* ptr = nullptr;
         std::size_t bytes = 0;
@@ -278,7 +279,7 @@ struct MtpHead::Impl {
         kernels::axpy(x, tmp, 1.0F, d, stream);
     }
 
-    int append(std::span<const float> h, int token, bool readout, bool chained = false) {
+    int append(std::span<const float> h, int token, bool readout, bool chained = false, bool shortlist = false) {
         if (position >= capacity || h.size() != c.hidden_size) { throw std::out_of_range("MTP capacity or hidden size"); }
         const DeviceGuard guard(device);
         const int d = c.hidden_size;
@@ -304,6 +305,13 @@ struct MtpHead::Impl {
         }
         moe(shortcut);
         rms(x, "text/mtp/head_norm", norm, d);
+        if (shortlist && !draft_ids.empty()) {
+            kernels::nano_dense(draft_matrix.p, static_cast<int>(draft_ids.size()), d, norm, vocab, 1, stream);
+            CUDA_CHECK(cudaMemcpyAsync(logits.data(), vocab, draft_ids.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            ++position;
+            return draft_ids[std::max_element(logits.begin(), logits.begin() + draft_ids.size()) - logits.begin()];
+        }
         project("text/output_head", norm, vocab, c.vocab_size, d);
         CUDA_CHECK(cudaMemcpyAsync(logits.data(), vocab, logits.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -317,6 +325,27 @@ MtpHead::MtpHead(const Model& model, DeviceContext& device, std::uint32_t capaci
 std::uint64_t MtpHead::uploads() const noexcept { return impl_->transfers; }
 std::uint64_t MtpHead::pinned_bytes() const noexcept { return impl_->host_up.bytes + impl_->host_down.bytes; }
 MtpHead::~MtpHead() = default;
+void MtpHead::set_draft_vocab(std::span<const int> ids) {
+    auto& p = *impl_;
+    const auto& w = p.model.weight("text/output_head");
+    if (!p.model.nano() || w.qtype != QType::BF16 || ids.empty() || ids.size() > p.c.vocab_size) {
+        throw std::invalid_argument("expected nonempty Nano draft vocabulary");
+    }
+    std::vector<bool> seen(p.c.vocab_size);
+    for (auto id : ids) {
+        if (static_cast<unsigned>(id) >= seen.size() || seen[id]) { throw std::invalid_argument("invalid draft ID"); }
+        seen[id] = true;
+    }
+    const DeviceGuard guard(p.device);
+    DeviceBuffer map(ids.size_bytes()), packed(ids.size() * p.c.hidden_size * 2);
+    CUDA_CHECK(cudaMemcpyAsync(map.p, ids.data(), ids.size_bytes(), cudaMemcpyHostToDevice, p.stream));
+    kernels::nano_gather(w.qdata ? w.qdata : w.payload, static_cast<const int*>(map.p),
+                         static_cast<int>(ids.size()), p.c.hidden_size, packed.p, p.stream);
+    CUDA_CHECK(cudaStreamSynchronize(p.stream));
+    p.draft_ids.assign(ids.begin(), ids.end());
+    p.draft_matrix = std::move(packed);
+}
+
 void MtpHead::reset() {
     impl_->position = 0;
     impl_->ids.clear();
@@ -326,12 +355,12 @@ std::vector<std::int32_t> MtpHead::predict_chain(std::span<const float> hidden, 
     if (!count || count > p.capacity - p.position) { throw std::out_of_range("MTP chain length"); }
     std::vector<std::int32_t> drafts;
     drafts.reserve(count);
-    drafts.push_back(p.append(hidden, token, true));
+    drafts.push_back(p.append(hidden, token, true, false, true));
     const auto committed = p.position;
     auto first_routes = p.ids;
     try {
         for (std::size_t k = 1; k < count; ++k) {
-            drafts.push_back(p.append(hidden, drafts.back(), true, true));
+            drafts.push_back(p.append(hidden, drafts.back(), true, true, true));
         }
     } catch (...) {
         p.position = committed;

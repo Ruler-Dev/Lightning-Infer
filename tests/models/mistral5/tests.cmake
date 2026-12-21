@@ -41,6 +41,7 @@ infernix_add_test(infernix_mistral5_program_test
   LIBRARIES infernix_mistral5 infernix_mistral5_reference)
 set_tests_properties(infernix_mistral5_program_test PROPERTIES LABELS "gpu" SKIP_RETURN_CODE 77)
 add_executable(infernix_mistral5_run "${CMAKE_CURRENT_LIST_DIR}/run.cpp"
+  "${PROJECT_SOURCE_DIR}/src/models/mistral5/mtp.cpp"
   "${PROJECT_SOURCE_DIR}/src/models/mistral5/frontend/chat.cpp"
   "${PROJECT_SOURCE_DIR}/src/models/mistral5/frontend/tekken.cpp")
 infernix_test_includes(infernix_mistral5_run)

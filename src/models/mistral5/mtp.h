@@ -15,6 +15,8 @@ public:
     std::uint64_t pinned_bytes() const noexcept;
     ~MtpHead();
     void reset();
+    // Only the proposal chain is restricted. Target verification always uses all logits.
+    void set_draft_vocab(std::span<const int> ids);
     // Given h(t) and the committed target token t+1, predict t+2.
     std::int32_t predict(std::span<const float> hidden, std::int32_t token,
                          std::vector<float>* logits = nullptr, float* margin = nullptr);

@@ -76,6 +76,8 @@ struct ProgramOptions {
     bool profile         = false;
     // Model-owned one-token kernels for Q8_0 and FP32 matrices instead of ops::projection_fp32.
     bool fast_matvec     = true;
+    bool overlap_nano_experts = false;
+    bool four_row_verification = false;
     bool paired_verification = false; // reserve rollback buffers before sizing the expert cache
     bool cpu_experts     = false;
     unsigned cpu_workers = 11;
@@ -127,6 +129,13 @@ public:
     // and commit draft only if the first row predicts it. Return the last committed row.
     bool verify_pair(std::int32_t token, std::int32_t draft, std::vector<float>& hidden, std::vector<float>& logits,
                      std::vector<float>& first_hidden, DecodeOptions decode, std::int32_t* rejected_successor = nullptr);
+    // Anchor followed by 1..3 proposals. Returns the committed row count, including
+    // the anchor, and the corresponding hidden rows plus final target logits.
+    std::size_t window_limit() const;
+    // With greedy_pick the full vocabulary stays on device and logits is cleared.
+    std::size_t verify_window(std::span<const std::int32_t> tokens, std::vector<float>& rows,
+                              std::vector<float>& logits, DecodeOptions decode,
+                              std::int32_t* rejected_successor = nullptr, std::int32_t* greedy_pick = nullptr);
     // One in-process prefix checkpoint with fixed expert placement. The KV
     // prefix stays resident. reset() invalidates the checkpoint.
     void save_prefix();

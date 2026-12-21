@@ -615,6 +615,9 @@ struct Program::Impl {
         : model(model_), c(model_.config()), options(options_), capacity(std::max<std::uint32_t>(1, options_.prefill_tokens)) {
         if (model.nano()) {
             options.host_experts = true;
+            if (options.overlap_nano_experts) {
+                capacity = std::max<std::uint32_t>(capacity, max_window() * kernels::DecodeExperts::limit);
+            }
             capacity = std::max<std::size_t>(capacity, c.moe.used);
         }
         span_cap = std::max<std::size_t>(capacity, options.span_tokens);
@@ -676,9 +679,10 @@ struct Program::Impl {
             s.selected        = zeroed(attention_chunk * picked);
             s.logits          = zeroed(index + 1 == devices.size() ? c.vocab_size : 1);
             if (options.paired_verification && index + 1 == devices.size()) {
-                pair_logits = DeviceBuffer(2ULL * c.vocab_size * sizeof(float));
-                pair_inputs.allocate(2ULL * (c.moe.latent + c.moe.experts) * sizeof(float));
-                pair_outputs.allocate(2ULL * c.moe.latent * sizeof(float));
+                picks = DeviceBuffer(4 * sizeof(int));
+                pair_logits = DeviceBuffer(max_window() * c.vocab_size * sizeof(float));
+                pair_inputs.allocate(max_window() * (c.moe.latent + c.moe.experts) * sizeof(float));
+                pair_outputs.allocate(max_window() * c.moe.latent * sizeof(float));
             }
             for (std::uint32_t block = range.begin; block < range.end; ++block) {
                 block_segment[block] = index;
@@ -689,7 +693,7 @@ struct Program::Impl {
                     b.key_history   = zeroed((g.conv_kernel - 1) * g.householder * qk);
                     b.value_history = zeroed((g.conv_kernel - 1) * g.householder * vv);
                     if (options.paired_verification) {
-                        b.after_first = DeviceBuffer(b.state.bytes + b.query_history.bytes + b.key_history.bytes + b.value_history.bytes);
+                        b.after_first = DeviceBuffer((max_window() - 1) * (b.state.bytes + b.query_history.bytes + b.key_history.bytes + b.value_history.bytes));
                     }
                 } else if (c.blocks[block].mixer == Mixer::Attention) {
                     // Rows are FP32, or FP16 (half the bytes) with half_caches.
@@ -830,11 +834,11 @@ struct Program::Impl {
             const void* data = weight.qdata ? weight.qdata : weight.payload;
             if (weight.qtype == QType::BF16 && !rows) {
                 kernels::nano_dense(data, weight.n, weight.k, input, output, tokens, s.stream, options.tensor_prefill && (tc_parts & 1));
-            } else if (verifying && tokens == 2 && !rows) {
-                if (weight.qtype == QType::GGUF_Q8_0) {
+            } else if (verifying && tokens >= 2 && !rows) {
+                if (weight.qtype == QType::GGUF_Q8_0 && tokens == 2) {
                     kernels::matvec_q8_0_pair(data, weight.n, weight.k, input, output, s.stream);
                 } else {
-                    for (int i = 0; i < 2; ++i) {
+                    for (int i = 0; i < tokens; ++i) {
                         project(s, weight, input + i * weight.k, output + i * weight.n, kind, nullptr, 1);
                     }
                 }
@@ -914,11 +918,12 @@ struct Program::Impl {
         project(s, p + "decay", floats(s.x), floats(s.decay));
         project(s, p + "beta", floats(s.x), floats(s.beta));
         project(s, p + "gate", floats(s.x), floats(s.gate));
+        const int stride = verifying ? static_cast<int>(b.after_first.bytes / (max_window() - 1) / sizeof(float)) : 0;
         std::size_t offset = b.state.bytes;
         const auto conv = [&](DeviceBuffer& history, DeviceBuffer& input, const char* name, int channels, DeviceBuffer& output) {
             const float* taps = model.values(p + name);
             auto* snapshot = verifying ? reinterpret_cast<float*>(static_cast<std::byte*>(b.after_first.p) + offset) : nullptr;
-            kernels::conv_silu(floats(history), floats(input), taps, channels, kernel, floats(output), P().T, s.stream, snapshot);
+            kernels::conv_silu(floats(history), floats(input), taps, channels, kernel, floats(output), P().T, s.stream, snapshot, stride);
             offset += history.bytes;
         };
         conv(b.query_history, s.q, "query_conv", qk, s.qc);
@@ -926,7 +931,7 @@ struct Program::Impl {
         conv(b.value_history, s.v, "value_conv", steps * vv, s.vc);
         // A 40-head query crosses the 64-row dispatch threshold at T=2.
         // Match the exact single-row reductions for every verified token.
-        const int passes = verifying ? 2 : 1, rows = verifying ? 1 : P().T;
+        const int passes = verifying ? P().T : 1, rows = verifying ? 1 : P().T;
         for (int row = 0; row < passes; ++row) {
             kernels::l2_normalize_rows(floats(s.qc) + row * qk, static_cast<int>(g.qk_heads) * rows,
                                        static_cast<int>(g.qk_head_dim),
@@ -938,7 +943,7 @@ struct Program::Impl {
                                             static_cast<int>(g.v_head_dim), steps, g.decay_lower_bound};
         kernels::gdp_update(geometry, floats(b.state), floats(s.qc), floats(s.kc), floats(s.vc), floats(s.decay),
                             floats(s.beta), model.values(p + "a_log"), model.values(p + "dt_bias"), floats(s.mixed),
-                            P().T, s.stream, verifying ? floats(b.after_first) : nullptr);
+                            P().T, s.stream, verifying ? floats(b.after_first) : nullptr, stride);
         kernels::silu_gate(floats(s.mixed), floats(s.gate), vv * P().T, s.stream);
         for (int row = 0; row < passes; ++row) {
             kernels::group_rms(floats(s.mixed) + row * vv, model.values(p + "output_norm"), vv,
@@ -984,7 +989,7 @@ struct Program::Impl {
         // Each token attends to the rows up to its own; a few launches serve a chunk of tokens.
         kernels::AttentionBatch batch;
         batch.keys = b.keys.p, batch.values = b.values.p, batch.index_keys = b.index_keys.p, batch.half = half;
-        batch.tensor = options.tensor_prefill && P().T >= 4 && (tc_parts & 4);
+        batch.tensor = !verifying && options.tensor_prefill && P().T >= 4 && (tc_parts & 4);
         batch.heads = static_cast<int>(a.heads), batch.key_dim = static_cast<int>(a.key_length);
         batch.value_dim = static_cast<int>(a.value_length), batch.index_heads = static_cast<int>(x.heads);
         batch.index_dim = static_cast<int>(x.head_dim), batch.top_k = static_cast<int>(picked_rows);
@@ -1081,10 +1086,13 @@ struct Program::Impl {
 
 
     DecodeOptions decode;
+    int max_window() const { return options.four_row_verification ? 4 : 2; }
     bool verifying = false;
-    DeviceBuffer pair_logits;
+    DeviceBuffer pair_logits, picks;
+    bool pick_only = false;
+    int picked[4]{};
     std::vector<float> pair_hidden_host, pair_logits_host;
-    std::array<std::vector<cpu::ExpertView>, 2> pair_cpu;
+    std::array<std::vector<cpu::ExpertView>, 4> pair_cpu;
     PinnedBuffer pair_inputs, pair_outputs;
     PinnedBuffer router_readback;
     // Keep host views alive even if a CUDA call throws between dispatch and join.
@@ -1234,7 +1242,7 @@ struct Program::Impl {
             kernels::axpy(accumulated, floats(s.expert_out), weight, static_cast<int>(m.latent), s.stream);
         }
         // A grouped sum overwrites all rows. Clear only a CPU-only row.
-        if (!jobs.count && !initialized) {
+        if (!jobs.count && !initialized && !(pending && model.nano() && options.overlap_nano_experts)) {
             CUDA_CHECK(cudaMemsetAsync(accumulated, 0, std::size_t{m.latent} * 4, s.stream));
         }
         stamp(s, "host selection gap");
@@ -1244,41 +1252,75 @@ struct Program::Impl {
         P().routed_blocks.push_back(b);
     }
 
-    // Two independent router selections. Use the same resident kernels and
+    // Independent router selections. Use the same resident kernels and
     // AVX2 expert order as step(), never the prefill upload or tensor path.
-    void route_pair(Segment& s, std::uint32_t block, const std::string& base, LaneJob& job) {
+    template<class Independent>
+    void route_window(Segment& s, std::uint32_t block, const std::string& base, LaneJob& job, Independent&& independent) {
         const auto& m = c.moe;
         const auto p = base + "moe/";
         project(s, p + "router", floats(s.route), floats(s.router));
         project(s, p + "latent_down", floats(s.route), floats(s.latent));
         const auto wait_start = std::chrono::steady_clock::now();
-        const auto bytes = 2ULL * m.latent * sizeof(float);
+        const int n = P().T;
+        const auto bytes = n * m.latent * sizeof(float);
         CUDA_CHECK(cudaMemcpyAsync(pair_inputs.p, s.latent.p, bytes, cudaMemcpyDeviceToHost, s.stream));
-        CUDA_CHECK(cudaMemcpyAsync(pair_inputs.p + bytes, s.router.p, 2ULL * m.experts * sizeof(float),
+        CUDA_CHECK(cudaMemcpyAsync(pair_inputs.p + bytes, s.router.p, n * m.experts * sizeof(float),
                                    cudaMemcpyDeviceToHost, s.stream));
-        cpu::prepare(options.cpu_workers);
-        CUDA_CHECK(cudaStreamSynchronize(s.stream));
+        if (model.nano() && options.overlap_nano_experts) {
+            // Queue the independent mixer before waiting for host routing.
+            // Neither it nor the shared expert touches the latent or pair scratch.
+            if (!s.route_ready) { CUDA_CHECK(cudaEventCreateWithFlags(&s.route_ready, cudaEventDisableTiming)); }
+            CUDA_CHECK(cudaEventRecord(s.route_ready, s.stream));
+            independent();
+            cpu::prepare(options.cpu_workers);
+            CUDA_CHECK(cudaEventSynchronize(s.route_ready));
+        } else {
+            cpu::prepare(options.cpu_workers);
+            CUDA_CHECK(cudaStreamSynchronize(s.stream));
+        }
         P().counters.route_wait_seconds +=
             std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_start).count();
         // Previous uploads have completed before reusing the pinned result.
         const auto* scores = reinterpret_cast<const float*>(pair_inputs.p + bytes);
-        kernels::DecodeExperts pending[2]{};
+        kernels::DecodeExperts pending[4]{};
         P().T = 1;
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < n; ++i) {
             route_row(s, block, p, scores + i * m.experts, floats(s.latent) + i * m.latent,
                       floats(s.accumulated) + i * m.latent, &pending[i]);
             pair_cpu[i].swap(P().on_cpu);
         }
-        P().T = 2;
-        if (!pair_cpu[0].empty() || !pair_cpu[1].empty()) {
-            job.result = pool.submit([this] {
+        P().T = n;
+        if (std::any_of(pair_cpu.begin(), pair_cpu.begin() + n, [](const auto& v) { return !v.empty(); })) {
+            job.result = pool.submit([this, n] {
                 const auto start = std::chrono::steady_clock::now();
-                scratch0.lane->run_pair(pair_cpu[0], pair_cpu[1], reinterpret_cast<const float*>(pair_inputs.p),
-                                        reinterpret_cast<float*>(pair_outputs.p), options.cpu_workers);
+                const auto* x = reinterpret_cast<const float*>(pair_inputs.p);
+                auto* y = reinterpret_cast<float*>(pair_outputs.p);
+                for (int i = 0; i < n; i += 2) {
+                    const auto off = i * c.moe.latent;
+                    if (i + 1 < n) {
+                        scratch0.lane->run_pair(pair_cpu[i], pair_cpu[i+1], x + off, y + off, options.cpu_workers);
+                    } else if (pair_cpu[i].empty()) {
+                        std::fill_n(y + off, c.moe.latent, 0.f);
+                    } else {
+                        scratch0.lane->run(pair_cpu[i], x + off, y + off, options.cpu_workers);
+                    }
+                }
                 return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             });
         }
-        for (int i = 0; i < 2; ++i) {
+        if (model.nano() && options.overlap_nano_experts) {
+            // The router event above has already synchronized the input.
+            // Reuse the prefill transfer stream and its idle event until the join.
+            kernels::decode_nano_window(pending, n, m.latent, m.width, m.clamp_scale, floats(s.latent),
+                                        floats(s.hidden_pairs), floats(s.out_pairs), floats(s.accumulated), s.copy_stream);
+            CUDA_CHECK(cudaEventRecord(s.copy_done[0], s.copy_stream));
+            for (int i = 0; i < n; ++i) {
+                if (pending[i].count) { ++P().counters.expert_groups; }
+                P().counters.grouped_experts += pending[i].count;
+            }
+            return;
+        }
+        for (int i = 0; i < n; ++i) {
             launch_resident(s, pending[i], floats(s.latent) + i * m.latent, floats(s.accumulated) + i * m.latent);
         }
     }
@@ -1288,7 +1330,7 @@ struct Program::Impl {
         const auto& m       = c.moe;
         const std::string p = base + "moe/";
         project(s, p + "shared_up", floats(s.x2), floats(s.hidden));
-        kernels::sqrelu(floats(s.hidden), static_cast<int>(m.width), m.clamp_scale, s.stream);
+        kernels::sqrelu(floats(s.hidden), static_cast<int>(m.width) * P().T, m.clamp_scale, s.stream);
         project(s, p + "shared_down", floats(s.hidden), floats(s.update2));
         stamp(s, "shared");
     }
@@ -1728,18 +1770,20 @@ struct Program::Impl {
     void moe_finish_tokens(Segment& s, const std::string& base, LaneJob& lane_job) {
         const auto& m       = c.moe;
         const std::string p = base + "moe/";
-        project(s, p + "shared_up", floats(s.x2), floats(s.hidden));
-        kernels::sqrelu(floats(s.hidden), static_cast<int>(m.width) * P().T, m.clamp_scale, s.stream);
-        project(s, p + "shared_down", floats(s.hidden), floats(s.update2));
+        if (verifying && model.nano() && options.overlap_nano_experts) {
+            CUDA_CHECK(cudaStreamWaitEvent(s.stream, s.copy_done[0], 0));
+        } else {
+            shared_expert(s, base);
+        }
         if (lane_job.result.valid()) {
             submit_before_join(s);
             const auto before_join = std::chrono::steady_clock::now();
             P().counters.cpu_seconds += lane_job.result.get();
             P().counters.cpu_join_seconds +=
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - before_join).count();
-            CUDA_CHECK(cudaMemcpyAsync(s.expert_out.p, pair_outputs.p, pair_outputs.bytes,
+            CUDA_CHECK(cudaMemcpyAsync(s.expert_out.p, pair_outputs.p, P().S * c.moe.latent * sizeof(float),
                                        cudaMemcpyHostToDevice, s.stream));
-            kernels::axpy(floats(s.accumulated), floats(s.expert_out), 1.0F, 2 * c.moe.latent, s.stream);
+            kernels::axpy(floats(s.accumulated), floats(s.expert_out), 1.0F, P().S * c.moe.latent, s.stream);
         }
         float* latent = floats(s.latent) + P().chunk_off * m.latent; // its inputs were consumed
         kernels::group_rms(floats(s.accumulated) + P().chunk_off * m.latent, model.values(p + "latent_norm"),
@@ -1804,7 +1848,7 @@ struct Program::Impl {
     // Capture only the independent subgraph; the attention row and expert slots vary.
     template<class Work>
     void run_mixer_graph(Segment& s, std::size_t block, Work&& work) {
-        const int variant = verifying ? 3 : decode.candidate_q8 ? 2 : decode.short_tiles ? 1 : 0;
+        const int variant = verifying ? 1 + P().S : decode.candidate_q8 ? 2 : decode.short_tiles ? 1 : 0;
         auto& exec = s.mixer_graphs[{block, variant}];
         if (!exec) {
             cudaGraph_t graph = nullptr;
@@ -1887,6 +1931,7 @@ struct Program::Impl {
                 if (graph) { run_mixer_graph(s, block, work); }
                 else { work(); }
             };
+            const bool window_overlap = verifying && model.nano() && options.overlap_nano_experts && kind.ffn == Ffn::Moe;
             const bool early = decode.fast_router && decode.early_mixer && kind.ffn == Ffn::Moe && P().S == 1;
             mark(s, nullptr);
             if (kind.ffn == Ffn::Moe && P().S == 1) {
@@ -1899,9 +1944,18 @@ struct Program::Impl {
                     lane_job.result = pool.submit([this] { return run_lane(); });
                 }
             } else if (kind.ffn == Ffn::Moe && verifying) {
-                P().chunk_off = 0, P().T = 2;
+                P().chunk_off = 0, P().T = P().S;
                 read(s, s.residual, base + "moe/shortcut_read", base + "moe/shortcut_norm", floats(s.route));
-                route_pair(s, block, base, lane_job);
+                route_window(s, block, base, lane_job, [&] {
+                    const auto work = [&] {
+                        mixer();
+                        read(s, s.residual, base + "ffn_read", base + "ffn_norm", floats(s.x2));
+                        shared_expert(s, base);
+                    };
+                    if (decode.graph_mixer && !decode.events && kind.mixer == Mixer::Gdp) {
+                        run_mixer_graph(s, block, work);
+                    } else { work(); }
+                });
             } else if (kind.ffn == Ffn::Moe) {
                 // The experts read the block's input: every chunk is routed before any is mixed.
                 chunks([&] {
@@ -1911,12 +1965,12 @@ struct Program::Impl {
                 moe_route_span(s, block);
             }
             mark(s, "phase: route + device experts");
-            if (verifying && decode.graph_mixer && !decode.events && kind.mixer == Mixer::Gdp) {
-                // Both rows and all checkpoint addresses are fixed for the graph lifetime.
-                P().chunk_off = 0, P().T = 2;
+            if (!window_overlap && verifying && decode.graph_mixer && !decode.events && kind.mixer == Mixer::Gdp) {
+                // Window rows and all checkpoint addresses are fixed for the graph lifetime.
+                P().chunk_off = 0, P().T = P().S;
                 run_mixer_graph(s, block, mixer);
-            } else if (!early && graph) { independent(); }
-            else if (!early) { mixer(); }
+            } else if (!window_overlap && !early && graph) { independent(); }
+            else if (!window_overlap && !early) { mixer(); }
             if (kind.ffn == Ffn::Dense) {
                 chunks([&] {
                     read(s, s.residual, base + "ffn_read", base + "ffn_norm", floats(s.x));
@@ -1933,7 +1987,9 @@ struct Program::Impl {
                 if (!verifying) { moe_experts_span(s, block); }
                 mark(s, "phase: host experts");
                 chunks([&] {
-                    read(s, s.residual, base + "ffn_read", base + "ffn_norm", floats(s.x2));
+                    if (!window_overlap) {
+                        read(s, s.residual, base + "ffn_read", base + "ffn_norm", floats(s.x2));
+                    }
                     moe_finish_tokens(s, base, lane_job);
                     write(s, floats(s.update), base + "ffn");
                 });
@@ -1967,13 +2023,20 @@ struct Program::Impl {
             return;
         }
         if (verifying) {
-            P().chunk_off = 0, P().T = 2;
+            P().chunk_off = 0, P().T = P().S;
             read(s, s.residual, "text/final_read", "text/final_norm", floats(s.x));
-            project(s, model.weight("text/output_head"), floats(s.x), floats(pair_logits), "output_head", nullptr, 2);
-            pair_hidden_host.resize(2 * width);
-            pair_logits_host.resize(2 * c.vocab_size);
-            CUDA_CHECK(cudaMemcpyAsync(pair_hidden_host.data(), s.x.p, 2 * width * sizeof(float), cudaMemcpyDeviceToHost, s.stream));
-            CUDA_CHECK(cudaMemcpyAsync(pair_logits_host.data(), pair_logits.p, pair_logits.bytes, cudaMemcpyDeviceToHost, s.stream));
+            project(s, model.weight("text/output_head"), floats(s.x), floats(pair_logits), "output_head", nullptr, P().S);
+            pair_hidden_host.resize(P().S * width);
+
+            CUDA_CHECK(cudaMemcpyAsync(pair_hidden_host.data(), s.x.p, P().S * width * sizeof(float), cudaMemcpyDeviceToHost, s.stream));
+            if (pick_only) {
+                kernels::nano_pick(floats(pair_logits), c.vocab_size, P().S, static_cast<int*>(picks.p), s.stream);
+                CUDA_CHECK(cudaMemcpyAsync(picked, picks.p, P().S * sizeof(int), cudaMemcpyDeviceToHost, s.stream));
+            } else {
+                pair_logits_host.resize(P().S * c.vocab_size);
+                CUDA_CHECK(cudaMemcpyAsync(pair_logits_host.data(), pair_logits.p, pair_logits_host.size() * sizeof(float),
+                                           cudaMemcpyDeviceToHost, s.stream));
+            }
         } else if (hidden_out || logits_out) {
             P().chunk_off = pass.rows - 1, P().T = 1;
             read(s, s.residual, "text/final_read", "text/final_norm", floats(s.x));
@@ -2169,36 +2232,59 @@ void Program::step(std::int32_t token, std::vector<float>* hidden, std::vector<f
 }
 bool Program::verify_pair(std::int32_t token, std::int32_t draft, std::vector<float>& hidden, std::vector<float>& logits,
                           std::vector<float>& first_hidden, DecodeOptions decode, std::int32_t* rejected_successor) {
-    auto& p = *impl_;
-    if (!p.options.paired_verification || p.capacity < 2 || !p.options.host_experts || p.options.expert_swaps_per_token || p.options.profile ||
-        !p.options.fast_matvec || draft < 0 || static_cast<std::uint32_t>(draft) >= p.c.vocab_size) {
-        throw std::invalid_argument("enable paired_verification with fixed host experts, fast matvec and capacity >= 2");
-    }
     const std::int32_t tokens[] = {token, draft};
+    std::vector<float> rows;
+    const auto kept = verify_window(tokens, rows, logits, decode, rejected_successor);
+    const auto width = impl_->c.hidden_size;
+    first_hidden.assign(rows.begin(), rows.begin() + width);
+    hidden.assign(rows.end() - width, rows.end());
+    return kept == 2;
+}
+
+std::size_t Program::window_limit() const { return impl_->max_window(); }
+
+std::size_t Program::verify_window(std::span<const std::int32_t> tokens, std::vector<float>& rows,
+                                   std::vector<float>& logits, DecodeOptions decode, std::int32_t* rejected_successor, std::int32_t* greedy_pick) {
+    auto& p = *impl_;
+    const auto n = tokens.size();
+    if (!p.options.paired_verification || n < 2 || n > window_limit() || p.capacity < n ||
+        !p.options.host_experts || p.options.expert_swaps_per_token || p.options.profile || !p.options.fast_matvec ||
+        std::any_of(tokens.begin(), tokens.end(), [&](auto id) { return static_cast<unsigned>(id) >= p.c.vocab_size; })) {
+        throw std::invalid_argument("invalid verification window or placement");
+    }
     struct Reset {
         Impl& p;
-        ~Reset() { p.verifying = false; p.decode = {}; }
+        ~Reset() { p.verifying = p.pick_only = false; p.decode = {}; }
     } reset{p};
     p.verifying = true;
+    p.pick_only = greedy_pick != nullptr;
     p.decode = decode;
     p.forward(tokens, nullptr, nullptr);
     const auto width = p.c.hidden_size, vocab = p.c.vocab_size;
     const auto h = p.pair_hidden_host.begin(), l = p.pair_logits_host.begin();
-    const bool accept = std::max_element(l, l + vocab) - l == draft;
-    if (rejected_successor && !accept) {
-        *rejected_successor = static_cast<std::int32_t>(std::max_element(l + vocab, l + 2 * vocab) - (l + vocab));
+    const auto pick = [&](std::size_t row) {
+        if (p.pick_only) { return p.picked[row]; }
+        const auto start = l + row * vocab;
+        return static_cast<int>(std::max_element(start, start + vocab) - start);
+    };
+    std::size_t keep = 1;
+    while (keep < n && pick(keep - 1) == tokens[keep]) { ++keep; }
+    rows.assign(h, h + keep * width);
+    if (greedy_pick) {
+        logits.clear();
+        *greedy_pick = pick(keep - 1);
+    } else {
+        logits.assign(l + (keep - 1) * vocab, l + keep * vocab);
     }
-    first_hidden.assign(h, h + width);
-    hidden.assign(h + (accept ? width : 0), h + (accept ? 2 * width : width));
-    logits.assign(l + (accept ? vocab : 0), l + (accept ? 2 * vocab : vocab));
-    if (!accept) {
+    if (keep < n) {
+        if (rejected_successor) { *rejected_successor = pick(keep); }
         for (auto& s : p.segments) {
             const DeviceGuard guard(s.device);
             const auto& range = p.model.segments()[s.index];
             for (auto i = range.begin; i < range.end; ++i) {
                 auto& b = p.blocks[i];
                 if (!b.after_first.p) { continue; }
-                std::size_t offset = 0;
+                std::size_t offset = (keep - 1) * (b.after_first.bytes / (p.max_window() - 1));
                 for (auto* buf : {&b.state, &b.query_history, &b.key_history, &b.value_history}) {
                     p.restore_checkpoint(b, *buf, offset, s.stream);
                     offset += buf->bytes;
@@ -2210,8 +2296,8 @@ bool Program::verify_pair(std::int32_t token, std::int32_t draft, std::vector<fl
     // Only committed routes affect placement statistics. Operational counters
     // include the work spent computing a rejected row.
     auto& scratch = p.scratch0;
-    for (int row = 0; row <= static_cast<int>(accept); ++row) {
-        for (std::size_t i = row; i < scratch.routed.size(); i += 2) {
+    for (std::size_t row = 0; row < keep; ++row) {
+        for (std::size_t i = row; i < scratch.routed.size(); i += n) {
             const auto offset = scratch.routed_blocks[i] * p.c.moe.experts;
             for (const auto id : scratch.routed[i]) {
                 ++p.route_counts[offset + id];
@@ -2220,15 +2306,15 @@ bool Program::verify_pair(std::int32_t token, std::int32_t draft, std::vector<fl
         }
         p.finish(1);
     }
-    const auto count = scratch.routed.size() / 2;
+    const auto count = scratch.routed.size() / n;
     for (std::size_t i = 0; i < count; ++i) {
-        const auto src = 2 * i + static_cast<std::size_t>(accept);
+        const auto src = n * i + keep - 1;
         if (src != i) { scratch.routed[i] = std::move(scratch.routed[src]); }
         scratch.routed_blocks[i] = scratch.routed_blocks[src];
     }
     scratch.routed.resize(count);
     scratch.routed_blocks.resize(count);
-    return accept;
+    return keep;
 }
 
 void Program::prefill(std::span<const std::int32_t> tokens, std::size_t span_limit) {

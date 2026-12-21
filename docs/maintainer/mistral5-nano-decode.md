@@ -1,0 +1,126 @@
+# Nano decode comparison with Basalt 0.10.0
+
+## What the measured server ran
+
+The Basalt tag resolves to [a4cfc94](https://github.com/jesdga95/basalt/tree/a4cfc94f798402d9895a55a68fdd3fafcc6ec429).
+The installed server reported 0.10.0. Its startup log identified a 5080
+primary running dense layers and KV, 6,931 experts on the PRO 4000,
+10 expert copies per layer on the primary and an 11-worker CPU pool.
+GPU peer access failed the startup probe, so exchanges went through the
+host. Main weights were 4.28 GiB and on-card expert storage was 22.48
+GiB. Reordering two contiguous layer ranges cannot reproduce this layout.
+
+The [coding replay](mistral5-nano-formats.md) ran one sequence. The
+three Basalt requests reported 981, 904 and 1,001 windows for 2,047
+decoded tokens each. That is 2.13 output tokens per verification window
+and about 21 ms per window on average. The timing includes drafting.
+In this server the reasoning cap can split a request into two engine
+runs. The [timing formatter](https://github.com/jesdga95/basalt/blob/v0.10.0/serve/service_core.py#L154-L181)
+uses the last draft counters, so do not divide the reported accepted
+drafts by the full request length. The engine log shows both runs.
+
+## Five mechanisms to compare
+
+1. **Verify multiple rows.** A default [four-row window](https://github.com/jesdga95/basalt/blob/v0.10.0/docs/models/mistral5.md#L164-L168)
+   verifies one anchor and up to three chained candidates. The target
+   retains only the accepted prefix. Compare greedy IDs, all rejection
+   positions, subsequent logits and committed routing statistics.
+2. **Reduce draft work.** The installed server loaded 33,280 vocabulary
+   rows and a 30 MiB two-bit screening copy. [Draft selection](https://github.com/jesdga95/basalt/blob/v0.10.0/src/models/mistral5/session_mtp.cpp#L150-L196)
+   uses an approximate pass, then rescores candidates. The
+   [screening contract](https://github.com/jesdga95/basalt/blob/v0.10.0/include/basalt/kernels/mx_screen.hpp#L1-L5)
+   permits a different proposal. The target must still pick across the full
+   vocabulary. LI accepts a local ID list and packs the selected BF16
+   rows. The supplied text file alone contained 32,768 IDs. No third-party
+   vocabulary, binary, or weights are bundled.
+3. **Overlap experts.** Basalt [routes before the mixer](https://github.com/jesdga95/basalt/blob/v0.10.0/src/models/mistral5/session_forward.cpp#L272-L305)
+   and [forks device experts](https://github.com/jesdga95/basalt/blob/v0.10.0/src/models/mistral5/session_forward.cpp#L357-L391).
+   CPU and peer dispatch use mapped queues. Expert copies follow the
+   [previous window](https://github.com/jesdga95/basalt/blob/v0.10.0/src/models/mistral5/experts.hpp#L25-L34).
+   LI still reads router scores to the host. Its experimental overlap
+   submits the mixer and shared work behind the readback and launches
+   resident experts for all rows on a separate stream.
+4. **Reduce weight traffic.** Basalt uses [MXFP8 for most large projections](https://github.com/jesdga95/basalt/blob/v0.10.0/docs/models/mistral5.md#L27-L35)
+   and [Q8_1 activations](https://github.com/jesdga95/basalt/blob/v0.10.0/src/models/mistral5/session_forward.cpp#L101-L109)
+   in decode. LI retains BF16 weights and FP32 accumulation. Changing
+   target precision requires a separate quality test. The Basalt pack
+   and the local NVFP4 checkpoint are different quantizations.
+5. **Remove host launches.** The single-window path caches [CUDA graphs by shape](https://github.com/jesdga95/basalt/blob/v0.10.0/src/models/mistral5/session_forward.cpp#L45-L85)
+   and captures the [draft chain](https://github.com/jesdga95/basalt/blob/v0.10.0/src/models/mistral5/session_mtp.cpp#L211-L235).
+   LI captures GDP subgraphs. Its greedy verification can return the
+   winning IDs directly instead of copying each full logit row.
+   Full graph capture would also require moving routing and expert task
+   submission out of the host launch loop.
+
+## Verification
+
+Run the existing paired benchmark with `--window4` instead of `--paired`
+and optionally `--draft-vocab PATH` (whitespace-separated unique token IDs,
+hash comments). Use `--overlap-nano` to test the separate stream. The
+unmodified 128-token coding prompt with three repetitions measured
+37.66 tok/s serial and 39.80 tok/s with three proposals and the reduced
+head before the stream and on-device selection changes. All IDs matched.
+64 of 186 offered drafts were accepted in 63 windows. Draft generation
+took about 2.6 ms per window, verification 47?48 ms. The earlier
+single-proposal median of 44.12 tok/s was faster. Window length alone
+does not account for the difference from Basalt.
+
+### Multi-turn validation
+
+Use the same frozen JSONL recording and expert profile as the original
+benchmark. Both stay local. Run `infernix_mistral5_run` with these arguments:
+
+```text
+nano-compact.infernix --host-experts --split 26 --context 24576 --cache-gib 14,5
+--half-caches --prefill-tokens 1024 --span-tokens 8192 --reuse-prefix
+--max-tokens 2048 --effort high --chat-jsonl requests.jsonl
+--placement coding.routes --decode-mode 659 --mtp-window 2 --mtp-check
+--draft-vocab mistral5-mtp.txt
+```
+
+The check restores the prefix and compares every greedy ID against serial
+execution outside the speculative timer. Global counters include both
+passes. The draft state resets on each request. Accepted drafts advance
+the private cache with verified hidden states. Final target logits always
+span the full vocabulary. Keep the 19 GiB fixed target cache for both
+passes because the resident predictor also needs memory on the 5080.
+
+| Turn | Serial tok/s | Pair tok/s | Accepted / offered | Matched |
+|---|---:|---:|---:|---:|
+| Ledger | 26.46 | 35.08 | 826 / 1,220 | 2,048 |
+| Rollback | 26.34 | 35.51 | 834 / 1,213 | 2,048 |
+| Snapshots | 26.63 | 34.38 | 782 / 1,264 | 2,048 |
+
+The initial two-row run used host logit selection and sequential GPU
+expert submission. Aggregate 34.99 tok/s versus 26.47 serial. Of
+175.62 s in speculative decode, the verifier consumed 168.57 s.
+Only 6.30 s went into proposal generation. Speeding up the draft alone
+cannot close the measured gap.
+
+### Four rows, concurrent resident experts and GPU selection
+
+Replace `--mtp-window 2` with `--mtp-window 4 --overlap-nano` in the
+replay above. The target now sends only the greedy IDs back for selection.
+The mixer and shared path can run before the CPU finishes ranking the
+experts. The transfer stream processes all the local resident experts in
+three launches, joining the main stream before the final reduction.
+
+| Turn | Serial tok/s | MTP tok/s | Accepted / offered | Windows | Matched |
+|---|---:|---:|---:|---:|---:|
+| Ledger | 26.41 | 38.07 | 1,150 / 2,686 | 896 | 2,048 |
+| Rollback | 26.59 | 38.17 | 1,150 / 2,688 | 897 | 2,048 |
+| Snapshots | 26.74 | 35.71 | 1,070 / 2,929 | 977 | 2,048 |
+
+Total 6,144 tokens in 164.796 s, 37.28 tok/s versus 26.58 serial
+(+40.3%). Load was 81.03 s and is excluded. The initial prefill ran
+at 978.33 tok/s. The next two turns reused 11,866 and 12,399 tokens.
+The combined changes gained 6.6% over the earlier pair trial. Do not
+attribute the gain to window size alone. Serial parity here refers to
+the LI target on the same saved prefix, not to the Basalt checkpoint.
+
+The verifier used 150.99 s, drafts 13.15 s and advances 0.49 s. Overall
+time per window was approximately 59.5 ms versus 21.0 ms on Basalt,
+including a small number of unpaired boundary steps. Effective yield
+was around 2.22 versus 2.13 tokens per window. This points to verifier
+latency as the priority. Separate hardware placement from quantization
+in follow-up experiments. Retain the current path as the exact reference.

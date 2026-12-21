@@ -103,6 +103,7 @@ int main(int argc, char** argv) try {
     if (pairs) {
         if (tokens.size() < 4) { throw std::invalid_argument("pair test needs at least four tokens"); }
         options.paired_verification = true;
+        options.four_row_verification = std::getenv("M5_VERIFY_FOUR") != nullptr;
         options.prefill_tokens = 16;
         options.expert_swaps_per_token = 0;
     }
@@ -137,6 +138,21 @@ int main(int argc, char** argv) try {
         }
         for (std::size_t i = 0; i < counts.size(); ++i) {
             if (program.route_counts()[i] != 2 * counts[i]) { throw std::runtime_error("rejected route leaked"); }
+        }
+        if (options.four_row_verification && sequence.size() >= 5) {
+            for (int n : {3, 4}) {
+                for (int keep = 1; keep <= n; ++keep) {
+                    program.reset();
+                    std::vector<int> window(sequence.begin(), sequence.begin() + n);
+                    if (keep < n) { window[keep] = (window[keep] + 1) % model.config().vocab_size; }
+                    if (program.verify_window(window, first, l, decode) != keep || l != scores[keep - 1]) {
+                        throw std::runtime_error("window verification mismatch");
+                    }
+                    program.step(sequence[keep], &h, &l, decode);
+                    if (h != states[keep] || l != scores[keep]) { throw std::runtime_error("window continuation mismatch"); }
+                }
+            }
+            std::cout << "PASS 3/4-row windows and continuation" << std::endl;
         }
         program.reset();
         program.step(sequence[0], &h, &l, decode);

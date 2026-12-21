@@ -5,6 +5,8 @@
 //       [--user-file PATH] [--routes-out FILE] [--placement FILE] [--half-caches]
 // --chat-jsonl PATH: replay each messages array independently, preserving expert residency.
 // --reuse-prefix: checkpoint every replay prompt except its last token, reuse only on exact prefix match.
+// --mtp-window 2|4: Nano greedy speculation with fixed placement. --draft-vocab PATH limits proposals.
+// --mtp-check runs a separate serial comparison after every trial. --overlap-nano uses the transfer stream.
 // --bench-span N (repeatable): interleave --repeat trials per span before the ordinary run.
 // --decode-mode M (repeatable, default 27 for --host-experts, 0 otherwise): mask 1 overlap CPU, 2 pinned router and partial sort,
 // 4 four-row Q8 tiles, 8 overlap first-segment promotions, 16 grouped device experts. Multiple modes alternate order with fixed expert placement.
@@ -25,6 +27,7 @@
 // --check compares every position with a dump written by infernix_mistral5_reference_run
 // (same prompt): final hidden state, logits of generated positions, and follows the dump's tokens.
 #include "artifact/schema.h"
+#include "draft_window.h"
 #include "core/device.h"
 #include "core/device_guard.h"
 #include "models/mistral5/frontend/chat.h"
@@ -68,6 +71,10 @@ int main(int argc, char** argv) try {
     ReasoningEffort effort = ReasoningEffort::None;
     int max_tokens = 32;
     bool half_caches = false;
+    int mtp_window = 0;
+    bool check_mtp = false;
+    bool overlap_nano = false;
+    std::string draft_vocab;
     bool reuse_prefix = false;
     bool raw = false, cpu_experts = false, profile = false, generic = false, prefetch = false, host = false, serial_segments = false;
     double pin_gib = 0;
@@ -88,6 +95,10 @@ int main(int argc, char** argv) try {
             return std::string(argv[++index]);
         };
         if (flag == "--user") { users.push_back(value()); }
+        else if (flag == "--mtp-window") { mtp_window = std::stoi(value()); }
+        else if (flag == "--mtp-check") { check_mtp = true; }
+        else if (flag == "--overlap-nano") { overlap_nano = true; }
+        else if (flag == "--draft-vocab") { draft_vocab = value(); }
         else if (flag == "--reuse-prefix") { reuse_prefix = true; }
         else if (flag == "--chat-jsonl") {
             if (!users.empty()) { throw std::invalid_argument("pass --chat-jsonl alone"); }
@@ -199,8 +210,22 @@ int main(int argc, char** argv) try {
         blocks = static_cast<std::uint32_t>(parse_text_config(reader.directory().component("text").config).blocks.size());
     }
     const std::vector<std::uint32_t> ends = split > 0 ? std::vector{split, blocks} : std::vector{blocks};
-    const Model model(argv[1], devices, ends);
+    if ((mtp_window || check_mtp || overlap_nano || !draft_vocab.empty()) &&
+        ((mtp_window != 2 && mtp_window != 4) || !host || warm || batch < 4 || profile || generic ||
+         !check.empty() || !routes_out.empty() || max_tokens < 1 || !bench_spans.empty() || (check_mtp && decode_repeat != 1))) {
+        throw std::invalid_argument("MTP needs --mtp-window 2 or 4, batched prefill and fixed host experts");
+    }
+    const Model model(argv[1], devices, ends, mtp_window != 0);
+    std::unique_ptr<MtpHead> predictor;
+    if (mtp_window) {
+        if (!model.nano()) { throw std::invalid_argument("MTP replay requires Nano"); }
+        predictor = std::make_unique<MtpHead>(model, *devices.back(), std::min<unsigned>(context, max_tokens));
+        if (!draft_vocab.empty()) { predictor->set_draft_vocab(read_draft_ids(draft_vocab)); }
+    }
     ProgramOptions options;
+    options.paired_verification = mtp_window != 0;
+    options.overlap_nano_experts = overlap_nano;
+    options.four_row_verification = mtp_window == 4;
     options.max_context        = context;
     for (std::size_t index = 0; index < devices.size(); ++index) {
         const DeviceGuard guard(devices[index]->device);
@@ -397,6 +422,7 @@ int main(int argc, char** argv) try {
                     compare(prompt[index], false);
                 }
             }
+            if (check_mtp && !reuse_prefix) { program.save_prefix(); }
             const double prefill = seconds(start);
             const auto before = program.counters();
             const auto prior = decode_options.events ? program.profile() : decltype(program.profile()){};
@@ -404,14 +430,46 @@ int main(int argc, char** argv) try {
             int token = prompt.back();
             std::vector<int> generated;
             start = Clock::now();
-            for (int step = 0; step < max_tokens; ++step) {
-                program.step(token, dump.is_open() ? &hidden : nullptr, &logits, decode_options);
-                compare(token, true);
-                token = static_cast<int>(std::max_element(logits.begin(), logits.end()) - logits.begin());
-                if (token == model.config().eos_token_id) { break; }
+            struct WindowStats {
+                std::vector<int>& ids;
+                int offered = 0, accepted = 0, pairs = 0;
+                double predict_ms = 0, verify_ms = 0, advance_ms = 0;
+            } stats{generated};
+            std::vector<float> rows;
+            if (predictor) { predictor->reset(); }
+            const auto eos = model.config().eos_token_id;
+            while (static_cast<int>(generated.size()) < max_tokens) {
+                if (predictor && !generated.empty() && generated.size() + 1 < max_tokens) {
+                    token = verify_drafts(program, *predictor, stats, max_tokens, eos, hidden, rows, logits, decode_options);
+                    if (generated.back() == eos) { generated.pop_back(); break; }
+                } else {
+                    program.step(token, (predictor || dump.is_open()) ? &hidden : nullptr, &logits, decode_options);
+                    compare(token, true);
+                    token = static_cast<int>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+                }
+                if (token == eos) { break; }
                 generated.push_back(token);
             }
             const double decode = seconds(start);
+            if (predictor) {
+                std::cerr << "MTP windows " << stats.pairs << " accepted " << stats.accepted << "/" << stats.offered
+                          << " draft ms " << stats.predict_ms << " verify ms " << stats.verify_ms
+                          << " advance ms " << stats.advance_ms << std::endl;
+            }
+            if (check_mtp) {
+                program.restore_prefix();
+                token = prompt.back();
+                const auto serial_start = Clock::now();
+                for (std::size_t i = 0; i < static_cast<std::size_t>(max_tokens); ++i) {
+                    program.step(token, nullptr, &logits, decode_options);
+                    token = static_cast<int>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+                    if (token != (i < generated.size() ? generated[i] : eos)) {
+                        throw std::runtime_error("MTP greedy mismatch at " + std::to_string(i));
+                    }
+                    if (token == eos) { break; }
+                }
+                std::cerr << "PASS MTP greedy IDs, serial " << generated.size() / seconds(serial_start) << " tok/s\n";
+            }
             if (reuse_prefix) { std::cerr << "prefix reused " << cached << " tokens\n"; }
             std::cerr << "prompt " << prompt.size() << " tokens: prefill " << fresh << " in " << prefill
                       << " s (" << fresh / std::max(prefill, 1e-9) << " tok/s), decode "

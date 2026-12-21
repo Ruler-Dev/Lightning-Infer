@@ -15,6 +15,7 @@
 #include "models/deepseek_v41/cpu/canonical_team.h"
 #include "models/mistral5/frontend/chat.h"
 #include "models/mistral5/mtp.h"
+#include "draft_window.h"
 #include "models/mistral5/prompt_lookup.h"
 #include "models/mistral5/program.h"
 #include "models/mistral5/reference/forward.h"
@@ -303,6 +304,32 @@ void audit_pairs(Program& program, std::span<const int> prompt) {
     };
     prepare();
     std::vector<float> h, logits, first;
+    if (program.window_limit() == 4) {
+        for (int n = 3; n <= 4; ++n) {
+            for (int keep = 1; keep <= n; ++keep) {
+                prepare();
+                std::vector<int> window(input, input + n);
+                if (keep < n) { window[keep] = (window[keep] + 1) % scores[0].size(); }
+                std::vector<float> rows;
+                const auto committed = program.verify_window(window, rows, logits, decode);
+                if (committed != keep || !equal(logits, scores[keep - 1]) ||
+                    rows.size() != keep * states[0].size()) { throw std::runtime_error("window verification mismatch"); }
+                for (int i = 0; i < keep; ++i) {
+                    if (std::memcmp(rows.data() + i * states[i].size(), states[i].data(), states[i].size() * sizeof(float))) {
+                        throw std::runtime_error("window hidden mismatch");
+                    }
+                }
+                if (keep < 4) {
+                    program.step(input[keep], &h, &logits, decode);
+                    if (!equal(h, states[keep]) || !equal(logits, scores[keep])) {
+                        throw std::runtime_error("window rollback mismatch");
+                    }
+                }
+            }
+        }
+        std::cout << "PASS 3/4-row windows, all acceptance lengths and rollback" << std::endl;
+        prepare();
+    }
     const bool miss = program.verify_pair(input[0], (input[1] + 1) % scores[0].size(), h, logits, first, decode);
     const bool rejected_equal = !miss && equal(first, states[0]) && equal(h, states[0]) && equal(logits, scores[0]);
     const bool hit = program.verify_pair(input[1], input[2], h, logits, first, decode);
@@ -319,6 +346,7 @@ void audit_pairs(Program& program, std::span<const int> prompt) {
 struct Trial {
     std::vector<int> ids;
     std::vector<std::uint32_t> draft_routes;
+    int offered = 0;
     int pairs = 0, accepted = 0, skipped = 0, looked_up = 0, lookup_hits = 0;
     double seconds = 0, predict_ms = 0, verify_ms = 0, advance_ms = 0;
     double cpu_ms = 0, join_ms = 0, router_ms = 0;
@@ -379,6 +407,11 @@ Trial generate(Program& program, MtpHead* head, std::span<const int> prompt, int
             const bool more = head && selector.use_head() && result.ids.size()+1 < limit;
             if (more) { head->advance(hidden, known); }
             program.step(known, more ? &hidden : nullptr, &logits, decode);
+        } else if (program.window_limit() == 4 && mode == bench::Mtp) {
+            const int bonus = verify_drafts(program, *head, result, limit, eos, hidden, first_hidden, logits, decode);
+            if (result.ids.back() == eos) { break; }
+            result.ids.push_back(bonus);
+            continue;
         } else {
             const auto draft_start = Clock::now();
             float margin = 0;
@@ -605,7 +638,7 @@ void benchmark(Program& program, MtpHead& head, const frontend::Tekken& tekken, 
             if (paired >= 4) { std::cout << " lookup " << trial.lookup_hits << "/" << trial.looked_up; }
             if (paired == 2 || paired >= 4) { std::cout << " skipped " << trial.skipped; }
             if (trial.pairs) {
-                std::cout << " accepted " << trial.accepted << '/' << trial.pairs
+                std::cout << " accepted " << trial.accepted << '/' << (trial.offered ? trial.offered : trial.pairs) << " windows " << trial.pairs
                           << " ms/cycle draft " << trial.predict_ms / (trial.pairs + trial.skipped)
                           << " verify " << trial.verify_ms / trial.pairs
                           << " cache advance " << trial.advance_ms / trial.pairs;
@@ -637,6 +670,9 @@ int main(int argc, char** argv) try {
     const bool oracle = std::string(argv[2]) == "--oracle";
     std::vector<std::string> paths;
     std::string routes, edit_prompt, trace_prefix, session;
+    bool four = false;
+    bool overlap_nano = false;
+    std::string draft_vocab;
     unsigned turn_budget = 48, mtp_slots = 0, workers = 11, chunk = 512, fence = 0;
     std::vector<std::size_t> fixed_slots;
     int live = -1;
@@ -651,7 +687,10 @@ int main(int argc, char** argv) try {
             if (++i == argc) { throw std::invalid_argument("missing value for " + flag); }
             return std::string(argv[i]);
         };
-        if (flag == "--paired") { paired = true; }
+        if (flag == "--window4") { four = paired = true; }
+        else if (flag == "--overlap-nano") { overlap_nano = true; }
+        else if (flag == "--draft-vocab") { draft_vocab = arg(); }
+        else if (flag == "--paired") { paired = true; }
         else if (flag == "--conversation") { session = arg(); paired = true; }
         else if (flag == "--live") {
             const auto name = arg();
@@ -681,6 +720,7 @@ int main(int argc, char** argv) try {
         else { paths.push_back(flag); }
     }
     if (fence>7 || (fence && (session.empty() || live<0))) { throw std::invalid_argument("lane fence needs live conversation and mode 0..7"); }
+    if (overlap_nano && !paired) { throw std::invalid_argument("--overlap-nano requires paired verification"); }
     if (!oracle && ((paths.empty() && session.empty()) || tokens < 2 || tokens > 4096 || !split)) {
         throw std::invalid_argument("need prompt files, two segments and 2..4096 tokens");
     }
@@ -740,12 +780,23 @@ int main(int argc, char** argv) try {
         options.segment_cache_bytes = {ProgramOptions::kAllFree, ProgramOptions::kAllFree};
         options.segment_reserve_bytes = {1ULL << 30, 2ULL << 30};
         options.paired_verification = paired;
+        options.overlap_nano_experts = overlap_nano;
+        options.four_row_verification = four;
+        if (four && (!model.nano() || policies || !session.empty() || !edit_prompt.empty() || min_margin > 0)) {
+            throw std::invalid_argument("--window4 requires standalone Nano greedy comparison");
+        }
         options.expert_swaps_per_token = paired ? 0 : 2;
         if (!routes.empty()) { options.expert_priority = placement(routes, config); }
         // Allocate the predictor before sizing the target cache so the full
         // 2 GiB desktop reserve remains available throughout both variants.
         std::unique_ptr<MtpHead> predictor;
         if (paired) { predictor = std::make_unique<MtpHead>(model, *devices.back(), session.empty() ? std::max(tokens, chain_tokens) : 8192, mtp_slots); }
+        if (!draft_vocab.empty()) {
+            if (!four) { throw std::invalid_argument("--draft-vocab requires --window4"); }
+            const auto ids = read_draft_ids(draft_vocab);
+            predictor->set_draft_vocab(ids);
+            std::cerr << "draft vocabulary " << ids.size() << std::endl;
+        }
         Program program(model, devices, options);
         std::cerr << "target resident slots " << artifact::Json(program.resident_slots()).dump() << std::endl;
         std::cerr << "teacher host experts GiB " << program.counters().host_bytes / double(1ULL << 30) << std::endl;
