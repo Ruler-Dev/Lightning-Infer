@@ -10,6 +10,7 @@
 #include "core/read_only_file.h"
 #include "models/mistral5/cpu/expert.h"
 #include "models/mistral5/kernels.h"
+#include "models/mistral5/router.h"
 
 #include <infernix/ops/projection_fp32.h>
 
@@ -1137,18 +1138,9 @@ struct Program::Impl {
         const auto& m = c.moe;
         const auto block = b;
         const auto& bias = model.host(p + "router_bias");
-        std::vector<std::uint32_t> ranked(m.experts);
-        std::iota(ranked.begin(), ranked.end(), 0U);
-        const auto higher = [&](std::uint32_t l, std::uint32_t r) {
-            const auto left = scores[l] + bias[l], right = scores[r] + bias[r];
-            return left == right ? l < r : left > right;
-        };
-        if (decode.fast_router) {
-            std::partial_sort(ranked.begin(), ranked.begin() + m.used, ranked.end(), higher);
-        } else {
-            std::stable_sort(ranked.begin(), ranked.end(), higher);
-        }
-        ranked.resize(m.used);
+        std::vector<std::uint32_t> ranked;
+        std::vector<float> selection;
+        rank_experts(ranked, selection, scores, bias, m.experts, m.used, m.score_bias, decode.fast_router);
         std::vector<double> weights(m.used);
         double maximum = -INFINITY, denominator = 0;
         for (std::size_t slot = 0; slot < m.used; ++slot) {
@@ -1493,17 +1485,12 @@ struct Program::Impl {
         P().counters.route_wait_seconds +=
             std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_start).count();
         const auto& bias = model.host(p + "router_bias");
-        std::vector<std::uint32_t> ranked(m.experts);
+        std::vector<std::uint32_t> ranked;
+        std::vector<float> selection;
         std::vector<double> weights(m.used);
         for (int t = 0; t < P().T; ++t) {
             const float* score = P().host.data() + std::size_t(t) * m.experts;
-            std::iota(ranked.begin(), ranked.end(), 0U);
-            // The `used` best, ties to the lower id, in rank order (a stable sort's first entries).
-            const auto better = [&](std::uint32_t l, std::uint32_t r) {
-                const float sl = score[l] + bias[l], sr = score[r] + bias[r];
-                return sl > sr || (sl == sr && l < r);
-            };
-            std::partial_sort(ranked.begin(), ranked.begin() + m.used, ranked.end(), better);
+            rank_experts(ranked, selection, score, bias, m.experts, m.used, m.score_bias, true);
             double maximum = -INFINITY, denominator = 0;
             for (std::size_t slot = 0; slot < m.used; ++slot) {
                 weights[slot] = log_sigmoid(score[ranked[slot]]);

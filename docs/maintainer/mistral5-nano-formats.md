@@ -156,3 +156,20 @@ uses the [shortcut block](https://github.com/mistral/Mistral5-NemoChonk-Preview/
 when shortcut routing is enabled. The extra MTP shortcut normalization binds
 to the projected input before attention. The shared FFN still consumes the
 post-attention residual. The two normalization weights are distinct.
+
+## Routing and MTP regression checks
+
+The optional MoE field `router_bias_space` defaults to logit for existing
+artifacts. Score mode ranks sigmoid(logit) plus bias, with ties to lower IDs.
+Both policies normalize the unbiased sigmoid values. A null GDP decay floor
+uses the existing no-clamp code path. Numeric floors must stay negative.
+The opt-in `mtp_shortcut` path requires a predictor and a separate shortcut
+norm at `text/mtp/moe/shortcut_norm`.
+
+On two GPUs, the tiny Q8 model with score bias and null floor passed 24-token
+decode against the CPU reference (worst relative logits L2 2.49e-6), chunked
+FP32 prefill (2.11e-6) and tensor core prefill with half caches (4.81e-4).
+The tiny FP32 predictor with separate shortcut norm matched routes and top-1
+through cache-only rows and rollback (worst relative L2 2.55e-7). The original
+logit-bias control also passed decode, prefill and MTP. These are policy tests
+on synthetic weights, not a Nano model benchmark.

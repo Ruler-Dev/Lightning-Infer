@@ -42,9 +42,11 @@ struct TextConfig {
     struct Moe {
         std::uint32_t experts = 0, used = 0, latent = 0, width = 0;
         float weight_scale = 0, clamp_scale = 0;
+        bool score_bias = false;  // Nano biases sigmoid probabilities, Flash biases logits.
     } moe;
     std::uint32_t dense_ffn_width = 0;
     std::uint32_t mtp_layers      = 0;
+    bool mtp_shortcut            = false;
 
     std::uint32_t special_count = 0;
     std::int32_t bos_token_id   = -1;

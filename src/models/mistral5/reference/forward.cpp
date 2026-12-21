@@ -355,9 +355,13 @@ Vector Forward::moe(std::size_t block, const Vector& routed, const Vector& share
     const std::string p = predictor ? "text/mtp/moe/" : "text/blocks/" + std::to_string(block) + "/moe/";
     const Vector logits = project(p + "router", routed);
     const auto bias     = values(p + "router_bias");
+    if (bias.size() != m.experts || logits.size() != m.experts) {
+        throw std::runtime_error("reference forward: inconsistent router dimensions");
+    }
     std::vector<std::uint32_t> ranked(m.experts);
     std::iota(ranked.begin(), ranked.end(), 0U);
     std::stable_sort(ranked.begin(), ranked.end(), [&](std::uint32_t l, std::uint32_t r) {
+        if (m.score_bias) { return sigmoid(logits[l]) + bias[l] > sigmoid(logits[r]) + bias[r]; }
         return logits[l] + bias[l] > logits[r] + bias[r];
     });
     ranked.resize(m.used);
@@ -405,11 +409,13 @@ Vector Forward::mtp(std::span<const float> hidden, std::int32_t token, Vector* n
     const auto h = rms(Vector(hidden.begin(), hidden.end()), "text/mtp/hidden_norm");
     cat.insert(cat.end(), h.begin(), h.end());
     Vector x = project("text/mtp/projection", cat);
+    Vector shortcut;
+    if (config_.mtp_shortcut) { shortcut = rms(x, "text/mtp/moe/shortcut_norm"); }
     const auto attn = attention(index, rms(x, "text/mtp/mixer_norm"));
     for (std::size_t d = 0; d < x.size(); ++d) { x[d] += attn[d]; }
     const auto normalized = rms(x, "text/mtp/ffn_norm");
     trace_.experts.clear();
-    const auto ffn = moe(index, normalized, normalized);
+    const auto ffn = moe(index, config_.mtp_shortcut ? shortcut : normalized, normalized);
     for (std::size_t d = 0; d < x.size(); ++d) { x[d] += ffn[d]; }
     const auto state = rms(x, "text/mtp/head_norm");
     if (next_hidden) { *next_hidden = state; }

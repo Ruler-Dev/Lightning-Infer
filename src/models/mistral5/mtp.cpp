@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/device_guard.h"
 #include "models/mistral5/kernels.h"
+#include "models/mistral5/router.h"
 
 #include <algorithm>
 #include <cmath>
@@ -34,7 +35,7 @@ struct MtpHead::Impl {
     unsigned resident = 0;
     StoredExpert sample;
     std::vector<DeviceBuffer> buffers;
-    std::vector<float> embedding, scores, logits;
+    std::vector<float> embedding, scores, logits, selection;
     std::vector<std::uint32_t> ids;
     float *cat, *raw, *x, *norm, *tmp, *query, *mixed, *keys, *values, *index_keys, *iq, *ik, *iw;
     float *router, *latent, *acc, *normalized, *hidden, *out, *vocab;
@@ -207,22 +208,17 @@ struct MtpHead::Impl {
         kernels::axpy(x, tmp, 1.0F, d, stream);
     }
 
-    void moe() {
+    void moe(const float* shortcut) {
         const auto& m = c.moe;
         const int d = c.hidden_size;
         rms(x, "text/mtp/ffn_norm", norm, d);
-        project("text/mtp/moe/router", norm, router, m.experts, d);
-        project("text/mtp/moe/latent_down", norm, latent, m.latent, d);
+        const float* routed = shortcut ? shortcut : norm;
+        project("text/mtp/moe/router", routed, router, m.experts, d);
+        project("text/mtp/moe/latent_down", routed, latent, m.latent, d);
         CUDA_CHECK(cudaMemcpyAsync(scores.data(), router, scores.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         const auto& bias = model.host("text/mtp/moe/router_bias");
-        ids.resize(m.experts);
-        std::iota(ids.begin(), ids.end(), 0U);
-        std::partial_sort(ids.begin(), ids.begin() + m.used, ids.end(), [&](auto l, auto r) {
-            const float a = scores[l] + bias.at(l), b = scores[r] + bias.at(r);
-            return a == b ? l < r : a > b;
-        });
-        ids.resize(m.used);
+        rank_experts(ids, selection, scores.data(), bias, m.experts, m.used, m.score_bias, true);
         prepare_experts();
         kernels::DecodeExperts jobs{};
         jobs.count = m.used;
@@ -273,6 +269,9 @@ struct MtpHead::Impl {
         rms(raw, "text/mtp/embedding_norm", cat, d);
         rms(raw + d, "text/mtp/hidden_norm", cat + d, d);
         project("text/mtp/projection", cat, x, d, 2 * d);
+        // The projection has consumed cat. Reuse its first row before attention updates x.
+        float* shortcut = readout && c.mtp_shortcut ? cat : nullptr;
+        if (shortcut) { rms(x, "text/mtp/moe/shortcut_norm", shortcut, d); }
         attention(readout);
         if (!readout) {
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -280,7 +279,7 @@ struct MtpHead::Impl {
             ids.clear();
             return -1;
         }
-        moe();
+        moe(shortcut);
         rms(x, "text/mtp/head_norm", norm, d);
         project("text/output_head", norm, vocab, c.vocab_size, d);
         CUDA_CHECK(cudaMemcpyAsync(logits.data(), vocab, logits.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));

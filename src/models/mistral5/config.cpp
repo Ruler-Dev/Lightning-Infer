@@ -98,9 +98,12 @@ TextConfig parse_text_config(const Json& config) {
     out.gdp.v_head_dim        = integer(gdp, "v_head_dim");
     out.gdp.conv_kernel       = integer(gdp, "conv_kernel");
     out.gdp.householder       = integer(gdp, "householder");
-    out.gdp.decay_lower_bound = real(gdp, "decay_lower_bound");
+    // A JSON null disables clipping. Both GDP kernel paths use zero as the no-floor sentinel.
+    if (!member(gdp, "decay_lower_bound").is_null()) {
+        out.gdp.decay_lower_bound = real(gdp, "decay_lower_bound");
+        require(out.gdp.decay_lower_bound < 0, "mixer decay bound must be negative");
+    }
     require(out.gdp.qk_heads == out.gdp.v_heads, "mixer key and value head counts differ");
-    require(out.gdp.decay_lower_bound < 0, "mixer decay bound must be negative");
 
     const Json& attention      = member(config, "attention");
     out.attention.heads        = integer(attention, "heads");
@@ -113,6 +116,11 @@ TextConfig parse_text_config(const Json& config) {
     out.index.top_k    = integer(index, "top_k");
 
     const Json& moe      = member(config, "moe");
+    if (moe.contains("router_bias_space")) {
+        const auto& space = moe.at("router_bias_space");
+        require(space == "score" || space == "logit", "unknown router bias space");
+        out.moe.score_bias = space == "score";
+    }
     out.moe.experts      = integer(moe, "experts");
     out.moe.used         = integer(moe, "used");
     out.moe.latent       = integer(moe, "latent");
@@ -124,6 +132,12 @@ TextConfig parse_text_config(const Json& config) {
 
     out.dense_ffn_width = integer(config, "dense_ffn_width");
     out.mtp_layers      = integer(config, "mtp_layers", false);
+    if (config.contains("mtp_shortcut")) {
+        const auto& shortcut = config.at("mtp_shortcut");
+        require(shortcut.is_boolean(), "invalid MTP shortcut");
+        out.mtp_shortcut = shortcut.get<bool>();
+        require(!out.mtp_shortcut || out.mtp_layers == 1, "MTP shortcut without predictor");
+    }
     require(out.mtp_layers <= 1, "at most one MTP layer");
     require(out.rms_norm_eps > 0, "RMS epsilon must be positive");
 

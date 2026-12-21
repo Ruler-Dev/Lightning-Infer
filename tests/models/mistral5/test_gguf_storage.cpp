@@ -3,6 +3,8 @@
 // With the two files (as the converter writes them for a real GGUF) the Flash geometry is checked.
 #include "models/mistral5/gguf_storage.h"
 
+#include "models/mistral5/router.h"
+
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -81,6 +83,37 @@ Json small_storage() {
 
 int main(int argc, char** argv) try {
     const TextConfig config = parse_text_config(small_config());
+    require(!config.moe.score_bias, "Flash must default to logit-space bias");
+    auto nano = small_config();
+    nano["moe"]["router_bias_space"] = "score";
+    nano["gdp"]["decay_lower_bound"] = nullptr;
+    nano["mtp_layers"] = 1;
+    nano["mtp_shortcut"] = true;
+    const auto parsed = parse_text_config(nano);
+    require(!config.mtp_shortcut && parsed.mtp_shortcut, "MTP shortcut opt-in");
+    rejects([&] { auto c = nano; c["mtp_layers"] = 0; (void)parse_text_config(c); },
+            "MTP shortcut without predictor");
+    require(parsed.moe.score_bias && parsed.gdp.decay_lower_bound == 0, "Nano routing and unclipped GDP");
+    const float logits[] = {4, 2, 2};
+    const float bias[] = {0, 0.2F, 0.2F};
+    std::vector<std::uint32_t> ids;
+    std::vector<float> scratch;
+    rejects([&] { rank_experts(ids, scratch, logits, std::span(bias).first(2), 3, 2, true, true); },
+            "short router bias");
+    for (bool fast : {false, true}) {
+        rank_experts(ids, scratch, logits, bias, 3, 2, false, fast);
+        require(ids[0] == 0 && ids[1] == 1, "Flash logit ranking");
+        rank_experts(ids, scratch, logits, bias, 3, 2, true, fast);
+        require(ids[0] == 1 && ids[1] == 2, "Nano probability ranking and ties");
+        for (int i = 0; i < 3; ++i) {
+            const double expected = 0.5 * (1 + std::tanh(0.5 * logits[i])) + bias[i];
+            require(std::abs(scratch[i] - expected) < 1e-7, "selection score vs FP64");
+        }
+    }
+    rejects([&] { auto c = nano; c["moe"]["router_bias_space"] = "invalid"; (void)parse_text_config(c); },
+            "unknown router bias space");
+    rejects([&] { auto c = nano; c["gdp"]["decay_lower_bound"] = 0; (void)parse_text_config(c); },
+            "explicit nonnegative decay floor");
     require(config.blocks.size() == 4 && config.count(Mixer::Gdp) == 2 &&
                 config.count(Mixer::Attention) == 1 && config.count(Ffn::Moe) == 2 &&
                 config.count(Ffn::Dense) == 1, "block census");
