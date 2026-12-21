@@ -542,3 +542,30 @@ Total decode was 6144 tokens in 59.4242 seconds, **103.39 tok/s**.
 Only generated tokens count. Model load, prefill and serial checks
 are outside decode timing. The three window counts (945, 1021, 1039)
 and accepted proposal counts (1102, 1026, 1007) matched the sweep.
+
+### 1,048,576 configured rows on two devices
+
+On the same replay, setting `--context 1048576` and dropping the local slot
+limit failed at cudaMalloc with the dense-on-5080 configuration. After
+loading dense weights the 5080 reported 8.09 GiB free. The eight FP16
+attention caches alone require 10 GiB (256 + 256 + 128 half values per
+row per block).
+
+For the successful run use the fresh-process command above with
+`--context 1048576`, replace `--nano-dual-cache` with `--split 26`, omit
+`--local-slots 1385` and use `--decode-mode 659`. Keep the compact head,
+RAM embedding, adaptive threshold 0.65 and serial checks. Load took
+155.72 s. Expert residency was 15.28 GiB on devices and 31.97 GiB on CPU.
+First-turn CPU routes per window rose from 54.52 to 224.86. Both the
+placement and execution mode changed, so the difference cannot be
+attributed solely to the context setting.
+
+| Turn | Prompt tokens | Fresh tokens | Prefill tok/s | Adaptive tok/s | Serial tok/s |
+|---|---:|---:|---:|---:|---:|
+| Ledger | 11867 | 11866 | 862.41 | 57.25 | 39.33 |
+| Rollback | 12400 | 533 | 281.98 | 55.15 | 39.25 |
+| Snapshots | 12936 | 536 | 284.18 | 54.48 | 38.90 |
+
+Exit 0. All 6144 IDs matched serial with this placement. Decode took
+110.5039 s (55.60 tok/s). This tests allocation of the 1M window and
+decode with about 12k prompt tokens, not a fully populated 1M history.
