@@ -464,3 +464,81 @@ sequences match, with a separate serial check per turn. Both GPUs
 passed the device-table FP64 test and the attention and dense tests.
 Mini Nano and Flash and the AVX2 regression passed. The thread did
 not beat direct graph submission. Use 238227 for the next experiment.
+
+### Adaptive MTP verification on Nano
+
+The draft GPU returns both the greedy ID and its probability within the
+draft vocabulary. Stop extending the chain when the product of those
+probabilities falls below the requested threshold. Always verify at
+least the first proposal. This heuristic only sizes the speculative
+window. History matches still use a full window and every committed
+token must pass the full target vocabulary check. Zero disables the
+extra softmax reduction. The probability test uses an independent
+double-precision sum on the host and includes ties and a uniform row.
+
+The following PowerShell command assumes the same GPU reservation and
+preflight checks as above. Supply paths to the runner, checkpoint,
+frozen chat requests, frequency counts and draft ID list. The local
+slot limit is specific to the measured workstation. Reduce it if the
+normal desktop reserve leaves fewer slots. That changes placement.
+
+```powershell
+$env:CUDA_DEVICE_ORDER = 'PCI_BUS_ID'
+$env:INFERNIX_DEEPSEEK_CPU_SPIN_US = '1200'
+& $runner $checkpoint --host-experts --nano-dual-cache --compact-head `
+  --lookup-min 6 --context 24576 --nano-mx8 --half-caches --prefill-tokens 1024 `
+  --span-tokens 8192 --reuse-prefix --max-tokens 2048 --effort high `
+  --chat-jsonl $requests --placement $routes --ram-embedding --local-slots 1385 `
+  --decode-mode 238227 --chain-threshold 0.65 --mtp-window 4 --overlap-nano `
+  --mtp-check --draft-vocab $vocabulary
+```
+
+The optional RAM embedding adds about 1.5 GiB of host storage during load.
+The AVX2 window reduction preserves expert order with FP64 accumulators.
+Its outputs matched the serial implementation byte for byte with one
+and eleven workers. The spin setting is process-local and can increase
+CPU usage. No production settings changed.
+
+Repeat the mode and threshold pair in the order below to compare the
+same saved prefixes. This is a fixed-order sweep, one sample per cell.
+Every row has the same CPU settings and RAM embedding. All twelve
+generations matched the serial target for their respective prompts.
+
+| Threshold | Ledger | Rollback | Snapshots | Total tok/s |
+|---|---:|---:|---:|---:|
+| 0 | 100.15 | 91.43 | 92.65 | 94.59 |
+| 0.25 | 101.80 | 95.48 | 95.74 | 97.59 |
+| 0.45 | 105.16 | 99.11 | 99.36 | 101.14 |
+| 0.65 | 108.35 | 100.40 | 101.11 | 103.16 |
+
+The best row produced 6144 tokens in 59.5553 seconds. On the first
+turn it used 945 verification windows instead of 901, but reduced
+CPU expert work from 69.59 to 54.52 routes per window. Verification
+fell from 18.10 to 17.14 seconds and drafting from 2.15 to 1.57 seconds.
+The initial prefill of 11866 tokens ran at 830.45 tok/s.
+
+The [Basalt reference](mistral5-nano-formats.md) measured 101.45 tok/s
+and 101.28 on its recorded repeat. Treat these as comparable throughput
+on this task. The engines use different weight representations and
+token accounting. Greedy equality is checked against the same LI MXFP8
+target and fixed expert placement. It does not establish accuracy against
+BF16, identical output to Basalt, or task success. This replay reuses
+recorded history and fixed expert slots. It does not measure live expert
+promotion or performance at 1M context.
+
+### Fresh-process confirmation
+
+Run just the 0.65 command above. Exit 0. Load took 90.87 s and the
+first prefill processed 11866 tokens in 14.3269 s (828.23 tok/s).
+The next two turns reused 11866 and 12399 prompt tokens respectively.
+
+| Turn | New prompt tokens | Serial tok/s | Adaptive tok/s | Verified IDs |
+|---|---:|---:|---:|---:|
+| Ledger | 11866 | 41.09 | 108.16 | 2048 |
+| Rollback | 533 | 41.08 | 101.37 | 2048 |
+| Snapshots | 536 | 41.21 | 100.96 | 2048 |
+
+Total decode was 6144 tokens in 59.4242 seconds, **103.39 tok/s**.
+Only generated tokens count. Model load, prefill and serial checks
+are outside decode timing. The three window counts (945, 1021, 1039)
+and accepted proposal counts (1102, 1026, 1007) matched the sweep.

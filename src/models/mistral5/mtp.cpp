@@ -23,6 +23,7 @@ struct MtpHead::Impl {
     std::size_t capacity, position = 0;
     DeviceBuffer up, down, draft_matrix, mma_scratch, head_input;
     int terms = 0;
+    float chain_threshold = 0, confidence = 1;
     std::vector<int> draft_ids;
     struct Stack {
         std::byte* ptr = nullptr;
@@ -316,10 +317,15 @@ struct MtpHead::Impl {
                 // raw is dead after the input projection. The original shortlist order
                 // breaks ties, exactly as with max_element on the host.
                 auto* pick = reinterpret_cast<int*>(raw);
-                kernels::nano_pick(vocab, static_cast<int>(draft_ids.size()), 1, pick, stream);
-                int id = -1;
-                CUDA_CHECK(cudaMemcpyAsync(&id, pick, sizeof(id), cudaMemcpyDeviceToHost, stream));
+                struct Choice { int id; float probability; } choice{-1, 1};
+                static_assert(sizeof(Choice) == 8 && offsetof(Choice, probability) == 4);
+                kernels::nano_pick(vocab, static_cast<int>(draft_ids.size()), 1, pick, stream,
+                                   chain_threshold ? raw + 1 : nullptr);
+                CUDA_CHECK(cudaMemcpyAsync(&choice, pick, chain_threshold ? sizeof(choice) : sizeof(int),
+                                           cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
+                confidence = choice.probability;
+                const int id = choice.id;
                 if (static_cast<size_t>(id) >= draft_ids.size()) throw std::runtime_error("invalid Nano draft pick");
                 ++position;
                 return draft_ids[id];
@@ -393,6 +399,13 @@ void MtpHead::reset() {
     impl_->position = 0;
     impl_->ids.clear();
 }
+void MtpHead::set_chain_threshold(float threshold) {
+    if (!(threshold >= 0 && threshold <= 1) ||
+        (threshold && (impl_->draft_ids.empty() || impl_->model.host_head().empty())))
+        throw std::invalid_argument("adaptive drafts require a compact head and draft vocabulary");
+    impl_->chain_threshold = threshold;
+}
+
 std::vector<std::int32_t> MtpHead::predict_chain(std::span<const float> hidden, std::int32_t token, std::size_t count) {
     auto& p = *impl_;
     if (!count || count > p.capacity - p.position) { throw std::out_of_range("MTP chain length"); }
@@ -402,8 +415,11 @@ std::vector<std::int32_t> MtpHead::predict_chain(std::span<const float> hidden, 
     const auto committed = p.position;
     auto first_routes = p.ids;
     try {
-        for (std::size_t k = 1; k < count; ++k) {
+        // This estimate controls work only. Every emitted ID still comes from target verification.
+        float cumulative = p.confidence;
+        for (std::size_t k = 1; k < count && cumulative >= p.chain_threshold; ++k) {
             drafts.push_back(p.append(hidden, drafts.back(), true, true, true));
+            cumulative *= p.confidence;
         }
     } catch (...) {
         p.position = committed;

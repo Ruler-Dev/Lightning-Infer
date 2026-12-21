@@ -25,7 +25,8 @@ class Model {
 public:
     // One device per segment; segment_ends are block indices, the last equal to the block count.
     Model(const std::filesystem::path& path, std::span<DeviceContext* const> devices,
-          std::span<const std::uint32_t> segment_ends, bool load_mtp = false, bool mx8 = false, bool compact_head = false);
+          std::span<const std::uint32_t> segment_ends, bool load_mtp = false, bool mx8 = false, bool compact_head = false,
+          bool ram_embedding = false);
     Model(const Model&)            = delete;
     Model& operator=(const Model&) = delete;
 
@@ -64,6 +65,7 @@ private:
     std::map<std::string, std::vector<float>, std::less<>> host_;
     std::unique_ptr<GgufStorage> storage_;
     std::string vocabulary_;
+    std::vector<std::byte> embedding_ram_;
     QType embedding_format_          = QType::FP32;
     std::uint64_t embedding_offset_  = 0;
     std::uint64_t embedding_row_bytes_ = 0;

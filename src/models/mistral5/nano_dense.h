@@ -14,7 +14,7 @@ void nano_mx8(const void* packed, int rows, int cols, const float* x, float* out
               void* input, cudaStream_t stream);
 
 // Greedy over each full row. Lowest ID wins ties.
-void nano_pick(const float* logits, int vocab, int tokens, int* picks, cudaStream_t stream);
+void nano_pick(const float* logits, int vocab, int tokens, int* picks, cudaStream_t stream, float* probabilities = nullptr);
 
 void nano_gather(const void* weights, const int* ids, int count, int cols, void* out, cudaStream_t stream);
 

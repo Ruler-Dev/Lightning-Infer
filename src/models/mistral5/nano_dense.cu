@@ -129,7 +129,8 @@ __global__ void window_dense(const __nv_bfloat16* __restrict__ weights, int rows
 
 } // namespace
 
-__global__ void pick_rows(const float* logits, int vocab, int* picks) {
+template<bool Confidence>
+__global__ void pick_rows(const float* logits, int vocab, int* picks, float* probabilities) {
     __shared__ float scores[512];
     __shared__ int ids[512];
     const int lane = threadIdx.x;
@@ -152,10 +153,24 @@ __global__ void pick_rows(const float* logits, int vocab, int* picks) {
         }
     }
     if (!lane) { picks[blockIdx.x] = isnan(row[0]) ? 0 : ids[0]; }
+    if constexpr (Confidence) {
+        __syncthreads();
+        const float maximum = scores[0];
+        float sum = 0;
+        for (int i = lane; i < vocab; i += blockDim.x) sum += expf(row[i] - maximum);
+        __syncthreads();
+        scores[lane] = sum;
+        for (int step = blockDim.x / 2; step; step /= 2) {
+            __syncthreads();
+            if (lane < step) scores[lane] += scores[lane + step];
+        }
+        if (!lane) probabilities[blockIdx.x] = 1.f / scores[0];
+    }
 }
 
-void nano_pick(const float* logits, int vocab, int tokens, int* picks, cudaStream_t stream) {
-    pick_rows<<<tokens, 512, 0, stream>>>(logits, vocab, picks);
+void nano_pick(const float* logits, int vocab, int tokens, int* picks, cudaStream_t stream, float* probabilities) {
+    if (probabilities) pick_rows<true><<<tokens, 512, 0, stream>>>(logits, vocab, picks, probabilities);
+    else pick_rows<false><<<tokens, 512, 0, stream>>>(logits, vocab, picks, nullptr);
     CUDA_CHECK(cudaGetLastError());
 }
 

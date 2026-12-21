@@ -117,6 +117,19 @@ int main(int argc, char** argv) try {
         std::vector<int> result(4);
         ids.copy_to_host(result.data(), ids.bytes);
         if (result != std::vector<int>{cols - 1, 999, 0, 4097}) { throw std::runtime_error("greedy tie break"); }
+        DeviceBuffer probabilities(4 * sizeof(float));
+        models::mistral5::kernels::nano_pick(static_cast<const float*>(scores.p), cols, 4,
+                                            static_cast<int*>(ids.p), nullptr, static_cast<float*>(probabilities.p));
+        float actual[4];
+        probabilities.copy_to_host(actual, sizeof(actual));
+        ids.copy_to_host(result.data(), ids.bytes);
+        if (result != std::vector<int>{cols - 1, 999, 0, 4097}) throw std::runtime_error("confidence tie break");
+        for (int r = 0; r < 4; ++r) {
+            double sum = 0;
+            for (int i = 0; i < cols; ++i)
+                sum += std::exp(double(logits[r * cols + i]) - logits[r * cols + result[r]]);
+            if (!(std::abs(actual[r] * sum - 1.0) < 3e-5)) throw std::runtime_error("draft probability");
+        }
     }
     {
         constexpr int width = 3072;

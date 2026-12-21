@@ -8,6 +8,10 @@
 // --mtp-window 2|4: Nano greedy speculation with fixed placement. --draft-vocab PATH limits proposals.
 // --lookup-min N: use a verified history continuation after an exact N-token suffix match.
 // --nano-offload: dense on PCI device 1, resident experts on device 0, fixed placement.
+// --ram-embedding reads the original embedding table into RAM during model load.
+// --local-slots N fixes the dual-cache local allocation within the free memory budget.
+// --chain-threshold P stops MTP after cumulative top probabilities fall below P.
+// Repeat once per decode mode for matched sweeps. Zero keeps fixed-length proposals.
 // --nano-mx8: experimental lossy MXFP8 for large Nano block projections and decode head.
 // --mtp-check verifies the first trial per prompt against serial and compares later trials by ID. --overlap-nano uses the transfer stream.
 // --bench-span N (repeatable): interleave --repeat trials per span before the ordinary run.
@@ -16,6 +20,8 @@
 // 32 enqueue mixer/shared before waiting for pinned router, 64 flush + pinned host result,
 // 128 alternate Q8 matvec, 256 diagnostic stream intervals (time separately), 512 GDP graphs.
 // Bit 13 uses mapped expert transfers, bit 14 queries the expert stream after dispatch (offload only).
+// Bit 15 merges host and device experts, bit 16 uses the active CPU lane, bit 17 captures
+// mapped remote expert work in a graph, bit 18 dispatches merged remote work on another thread.
 // Bits 10..12 select submission before the CPU join: 0 none, 1 stream query, 2 stream sync,
 // 3 event record, 4 record + query, 5 record + sync, 6 record + poll.
 // --decode-repeat N: replay each prompt from reset (or --reuse-prefix snapshot) and compare greedy IDs.
@@ -79,7 +85,7 @@ int main(int argc, char** argv) try {
     int max_tokens = 32;
     bool half_caches = false;
     bool stripe = false;
-    bool mx8 = false, offload = false, local_cache = false, compact_head = false;
+    bool mx8 = false, offload = false, local_cache = false, compact_head = false, ram_embedding = false;
     int fp4_terms = 0;
     int lookup_min = 0;
     int mtp_window = 0;
@@ -87,6 +93,7 @@ int main(int argc, char** argv) try {
     bool overlap_nano = false;
     std::string draft_vocab;
     int draft_limit = 0, local_limit = 0;
+    std::vector<float> thresholds;
     bool reuse_prefix = false;
     bool raw = false, cpu_experts = false, profile = false, generic = false, prefetch = false, host = false, serial_segments = false;
     double pin_gib = 0;
@@ -107,6 +114,7 @@ int main(int argc, char** argv) try {
             return std::string(argv[++index]);
         };
         if (flag == "--user") { users.push_back(value()); }
+        else if (flag == "--ram-embedding") { ram_embedding = true; }
         else if (flag == "--compact-head") { compact_head = true; }
         else if (flag == "--stripe-cache") { stripe = local_cache = offload = true; }
         else if (flag == "--nano-dual-cache") { local_cache = offload = true; }
@@ -118,6 +126,7 @@ int main(int argc, char** argv) try {
         else if (flag == "--mtp-check") { check_mtp = true; }
         else if (flag == "--overlap-nano") { overlap_nano = true; }
         else if (flag == "--local-slots") { local_limit = std::stoi(value()); }
+        else if (flag == "--chain-threshold") { thresholds.push_back(std::stof(value())); }
         else if (flag == "--draft-limit") { draft_limit = std::stoi(value()); }
         else if (flag == "--draft-vocab") { draft_vocab = value(); }
         else if (flag == "--reuse-prefix") { reuse_prefix = true; }
@@ -191,6 +200,9 @@ int main(int argc, char** argv) try {
     }
     // Explicit mode 0 keeps the serial CPU/router path for comparisons.
     if (modes.empty()) { modes.push_back(host ? 27 : 0); }
+    if (!thresholds.empty() && (!mtp_window || !compact_head || draft_vocab.empty() ||
+        (thresholds.size() != 1 && thresholds.size() != modes.size())))
+        throw std::invalid_argument("--chain-threshold needs MTP with compact draft vocabulary and one value or one per mode");
     const bool compare_mtp = check_mtp && reuse_prefix && modes.size() > 1;
     if (std::any_of(modes.begin(), modes.end(), [](int mode) { return mode < 0 || mode > 524287 || ((mode >> 10) & 7) == 7; }) ||
         (modes.size() > 1 && (warm || (!compare_mtp && decode_repeat < 2)))) {
@@ -247,7 +259,7 @@ int main(int argc, char** argv) try {
     if (local_limit < 0 || (local_limit && !local_cache)) throw std::invalid_argument("invalid local slots or missing dual cache");
     if (draft_limit < 0 || (draft_limit && draft_vocab.empty())) throw std::invalid_argument("--draft-limit requires a nonnegative limit and a vocabulary");
     if (compact_head && !mx8) throw std::invalid_argument("--compact-head requires --nano-mx8");
-    const Model model(argv[1], devices, ends, mtp_window != 0, mx8, compact_head);
+    const Model model(argv[1], devices, ends, mtp_window != 0, mx8, compact_head, ram_embedding);
     std::unique_ptr<MtpHead> predictor;
     if (mtp_window) {
         if (!model.nano()) { throw std::invalid_argument("MTP replay requires Nano"); }
@@ -479,7 +491,14 @@ int main(int argc, char** argv) try {
                 double predict_ms = 0, verify_ms = 0, advance_ms = 0;
             } stats{generated};
             std::vector<float> rows;
-            if (predictor) { predictor->reset(); }
+            if (predictor) {
+                predictor->reset();
+                if (!thresholds.empty()) {
+                    const float threshold = thresholds[thresholds.size() == 1 ? 0 : index];
+                    predictor->set_chain_threshold(threshold);
+                    std::cerr << "MTP threshold " << threshold << " mode " << mode << '\n';
+                }
+            }
             const auto eos = model.config().eos_token_id;
             PromptLookup lookup;
             size_t indexed = 0, retrieved = 0, retrieved_hits = 0;
@@ -590,6 +609,7 @@ int main(int argc, char** argv) try {
             auto& rates = trials[i];
             std::sort(rates.begin(), rates.end());
             const double median = (rates[(rates.size() - 1) / 2] + rates[rates.size() / 2]) * 0.5;
+            if (!thresholds.empty()) std::cerr << "chain threshold " << thresholds[thresholds.size() == 1 ? 0 : i] << " ";
             std::cerr << "decode mode " << modes[i] << " median over " << rates.size() << " runs: " << median
                       << " tok/s, greedy IDs " << (identical ? "equal" : "DIFFER") << '\n';
         }

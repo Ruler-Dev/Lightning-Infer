@@ -33,7 +33,7 @@ const GgufStorage& Model::storage() const {
 }
 
 Model::Model(const std::filesystem::path& path, std::span<DeviceContext* const> devices,
-             std::span<const std::uint32_t> segment_ends, bool load_mtp, bool mx8, bool compact_head)
+             std::span<const std::uint32_t> segment_ends, bool load_mtp, bool mx8, bool compact_head, bool ram_embedding)
     : reader_(std::make_unique<artifact::Reader>(path)) {
     const artifact::Reader& reader = *reader_;
     const auto& text = reader.directory().component("text").config;
@@ -98,6 +98,10 @@ Model::Model(const std::filesystem::path& path, std::span<DeviceContext* const> 
             embedding_format_    = geometry.format;
             embedding_offset_    = object.offset;
             embedding_row_bytes_ = object.bytes / config_.vocab_size;
+            if (ram_embedding) {
+                embedding_ram_ = reader.read_range(object.offset, object.bytes);
+                continue;
+            }
             const auto pieces    = reader.segments(object.offset, object.bytes);
             if (pieces.size() == 1) {
                 embedding_map_         = std::make_unique<ReadOnlyFile>(reader.file_path(pieces.front().file_index));
@@ -226,7 +230,9 @@ void Model::embedding(std::int32_t token, std::span<float> out) const {
     std::vector<std::byte> read;
     std::span<const std::byte> bytes;
     const std::uint64_t at = static_cast<std::uint64_t>(token) * embedding_row_bytes_;
-    if (embedding_map_ && embedding_file_offset_ + at + embedding_row_bytes_ <= embedding_map_->mapped_bytes().size()) {
+    if (!embedding_ram_.empty()) {
+        bytes = std::span<const std::byte>(embedding_ram_).subspan(at, embedding_row_bytes_);
+    } else if (embedding_map_ && embedding_file_offset_ + at + embedding_row_bytes_ <= embedding_map_->mapped_bytes().size()) {
         bytes = embedding_map_->mapped_bytes().subspan(embedding_file_offset_ + at, embedding_row_bytes_);
     } else {
         read  = reader_->read_range(embedding_offset_ + at, embedding_row_bytes_);
