@@ -9,6 +9,8 @@
 // --lookup-min N: use a verified history continuation after an exact N-token suffix match.
 // --nano-offload: dense on PCI device 1, resident experts on device 0, fixed placement.
 // --ram-embedding reads the original embedding table into RAM during model load.
+// --kv-experts N allows up to N extra experts in unused INT8 cache rows. The
+// --mtp-check reserves the turn up front for reproducible serial verification.
 // --local-slots N fixes the dual-cache local allocation within the free memory budget.
 // --chain-threshold P stops MTP after cumulative top probabilities fall below P.
 // Repeat once per decode mode for matched sweeps. Zero keeps fixed-length proposals.
@@ -93,7 +95,7 @@ int main(int argc, char** argv) try {
     bool check_mtp = false;
     bool overlap_nano = false;
     std::string draft_vocab;
-    int draft_limit = 0, local_limit = 0;
+    int draft_limit = 0, local_limit = 0, kv_slots = 0;
     std::vector<float> thresholds;
     bool reuse_prefix = false;
     bool raw = false, cpu_experts = false, profile = false, generic = false, prefetch = false, host = false, serial_segments = false;
@@ -126,6 +128,7 @@ int main(int argc, char** argv) try {
         else if (flag == "--mtp-window") { mtp_window = std::stoi(value()); }
         else if (flag == "--mtp-check") { check_mtp = true; }
         else if (flag == "--overlap-nano") { overlap_nano = true; }
+        else if (flag == "--kv-experts") { kv_slots = std::stoi(value()); }
         else if (flag == "--local-slots") { local_limit = std::stoi(value()); }
         else if (flag == "--chain-threshold") { thresholds.push_back(std::stof(value())); }
         else if (flag == "--draft-limit") { draft_limit = std::stoi(value()); }
@@ -259,6 +262,7 @@ int main(int argc, char** argv) try {
          !check.empty() || !routes_out.empty() || max_tokens < 1 || !bench_spans.empty() || (check_mtp && decode_repeat != 1))) {
         throw std::invalid_argument("MTP needs --mtp-window 2 or 4, batched prefill and fixed host experts");
     }
+    if (kv_slots < 0) throw std::invalid_argument("invalid KV slots");
     if (local_limit < 0 || (local_limit && !local_cache)) throw std::invalid_argument("invalid local slots or missing dual cache");
     if (draft_limit < 0 || (draft_limit && draft_vocab.empty())) throw std::invalid_argument("--draft-limit requires a nonnegative limit and a vocabulary");
     if (compact_head && !mx8) throw std::invalid_argument("--compact-head requires --nano-mx8");
@@ -280,6 +284,7 @@ int main(int argc, char** argv) try {
     options.nano_local_cache = local_cache;
     options.nano_stripe_cache = stripe;
     options.nano_local_limit = local_limit;
+    options.nano_kv_slots = kv_slots;
     options.nano_fp4_terms = fp4_terms;
     options.overlap_nano_experts = overlap_nano;
     options.four_row_verification = mtp_window == 4;
@@ -383,6 +388,8 @@ int main(int argc, char** argv) try {
     std::size_t prefill_tokens = 0, decode_tokens = 0;
     std::vector<std::uint32_t> counted;
     std::vector<int> saved;
+    int last_anchor = -1;
+    DecodeOptions last_options{};
     for (const std::string& user : users) {
         if (routes_first && static_cast<std::size_t>(&user - users.data()) == routes_first) {
             counted.assign(program.route_counts().begin(), program.route_counts().end());
@@ -445,6 +452,10 @@ int main(int argc, char** argv) try {
             }
             std::cerr << "; gathered " << program.counters().upload_seconds << " s\n";
         }
+        if (kv_slots) {
+            if (check_mtp) program.reserve_rows(prompt.size() + size_t(max_tokens) - 1);
+            std::cerr << "Nano active slots " << program.resident_slots().front() << "\n";
+        }
         std::vector<std::vector<double>> trials(modes.size());
         const auto stage_time = [&](const char* key) {
             for (const auto& entry : program.profile()) {
@@ -487,6 +498,8 @@ int main(int argc, char** argv) try {
             const auto prior = decode_options.events ? program.profile() : decltype(program.profile()){};
             const double first = stage_time("wall: first segment"), later = stage_time("wall: later segment");
             int token = prompt.back();
+            last_anchor = token;
+            last_options = decode_options;
             std::vector<int> generated;
             start = Clock::now();
             struct WindowStats {
@@ -633,6 +646,38 @@ int main(int argc, char** argv) try {
               << " direct, gathered in " << counters.upload_seconds << " s\n";
     for (std::size_t index = 0; index < counters.link_gib_per_second.size(); ++index) {
         std::cerr << "host link of segment " << index << ": " << counters.link_gib_per_second[index] << " GiB/s (pageable)\n";
+    }
+    if (kv_slots && check_mtp && last_anchor >= 0) {
+        // After timing, force partial and full reclamation. The same saved
+        // prefix must remain readable and host backups must reproduce the logits
+        // exactly by keeping the same device reduction order.
+        const auto initial_slots = program.counters().borrowed_slots;
+        const auto initial_count = program.resident_slots().front();
+        std::uint64_t initial_cpu = 0;
+        std::vector<float> before;
+        for (auto rows : {0U, context / 2, context}) {
+            program.reserve_rows(rows);
+            program.restore_prefix();
+            const auto prior_cpu = program.counters().cpu_experts;
+            const auto prior_loads = program.counters().kv_reloads;
+            program.step(last_anchor, nullptr, &logits, last_options);
+            const auto cpu = program.counters().cpu_experts - prior_cpu;
+            if (!rows) initial_cpu = cpu;
+            if (rows == context && (program.counters().borrowed_slots ||
+                program.resident_slots().front() + initial_slots != initial_count))
+                throw std::runtime_error("KV slot accounting after release");
+            if (before.empty()) before = logits;
+            double error = 0, norm = 0;
+            for (size_t j = 0; j < logits.size(); ++j) {
+                const double delta = double(logits[j]) - before[j];
+                error += delta * delta;
+                norm += double(before[j]) * before[j];
+            }
+            const double relative = std::sqrt(error / norm);
+            std::cerr << "KV reservation " << rows << " slots " << program.resident_slots().front()
+                      << " reloads " << program.counters().kv_reloads - prior_loads << " CPU routes " << cpu << " initial " << initial_cpu << " logit relative L2 " << relative << '\n';
+            if (cpu != initial_cpu || before != logits || !std::isfinite(relative)) throw std::runtime_error("KV slot release changed logits");
+        }
     }
     if (!routes_out.empty()) {
         auto total = read_routes(routes_out, blocks, experts);

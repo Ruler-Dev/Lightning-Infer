@@ -1644,14 +1644,18 @@ __global__ void store_i8_rows(const float* input, signed char* output, int dim) 
     __shared__ double shared[kThreads];
     const int d = threadIdx.x;
     const float value = d < dim ? input[size_t(blockIdx.x) * dim + d] : 0.f;
-    const float scale = float(block_max(shared, fabsf(value)) / 127.0);
+    const float magnitude = fabsf(value);
+    const double peak = block_max(shared, magnitude < INFINITY ? magnitude : INFINITY);
+    // Invalid projections must not be hidden as finite zero rows.
+    const float scale = peak < INFINITY ? float(peak / 127.0) : __uint_as_float(0x7FC00000U);
     auto* row = output + size_t(blockIdx.x) * (dim + sizeof(float));
     if (!d) *reinterpret_cast<float*>(row + dim) = scale;
-    if (d < dim) row[d] = scale ? max(-127, min(127, __float2int_rn(value / scale))) : 0;
+    if (d < dim) row[d] = scale > 0.f ? max(-127, min(127, __float2int_rn(value / scale))) : 0;
 }
 
 void store_int8(const float* x, void* out, int dim, int rows, cudaStream_t stream) {
-    if ((dim != 128 && dim != 256) || rows < 1) throw std::invalid_argument("invalid INT8 cache geometry");
+    if (!x || !out || (dim != 128 && dim != 256) || rows < 1 || reinterpret_cast<std::uintptr_t>(out) % alignof(float))
+        throw std::invalid_argument("invalid INT8 cache geometry");
     store_i8_rows<<<rows, kThreads, 0, stream>>>(x, static_cast<signed char*>(out), dim);
     CUDA_CHECK(cudaGetLastError());
 }

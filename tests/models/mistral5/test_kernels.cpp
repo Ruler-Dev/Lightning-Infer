@@ -1,6 +1,8 @@
 // Mistral 5 one-token matrix-vector kernels against an FP64 product over exactly decoded weights
 // (random valid Q8_0, IQ2_XXS and Q2_K blocks at Flash shapes), with timings.
 //   infernix_mistral5_kernels_test [device]
+#include "core/arena.h"
+#include "core/kv_expert_slots.h"
 #include "core/device.h"
 #include "models/mistral5/kernels.h"
 #include "ops/linear/gguf/blocks_cpu.h"
@@ -9,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <algorithm>
 #include <iterator>
@@ -364,7 +367,7 @@ bool check_attention(bool half, int first_count, int tokens, std::mt19937_64& rn
                     for (int d = 0; d < value_dim; ++d) { sum[d] += w * values[row * value_dim + d]; }
                 }
                 for (int d = 0; d < value_dim; ++d) {
-                    if (!(std::abs(sum[d] / denominator - out[tc8 ? 0 : 1][t * heads * value_dim + d]) < 2e-6)) {
+                    if (!(std::abs(sum[d] / denominator - out[1][t * heads * value_dim + d]) < (tc8 ? 2e-4 : 2e-6))) {
                         throw std::runtime_error("Nano attention FP64 mismatch");
                     }
                 }
@@ -669,10 +672,47 @@ int main(int argc, char** argv) try {
     const Format q2k{"Q2_K", QType::GGUF_Q2_K, 256, 84, {80, 82}, kernels::matvec_q2_k};
     std::mt19937_64 rng(20261219);
     bool ok = true;
+    if (argc > 2 && std::string(argv[2]) == "int8-long")
+        return check_attention(false, 1048573, 4, rng, true, true) ? 0 : 1;
     for (int n : {1, 2, 3, 4}) {
         ok = check_gdp(n, rng) && ok;
         ok = check_attention(false, 2047, n, rng, true) && ok;
         ok = check_attention(true, 12288, n, rng, true) && ok;
+    }
+    {
+        using namespace infernix;
+        std::vector<std::byte> data(260 * 139);
+        std::vector<KvExpertSlot> slots;
+        append_kv_slots(slots, data.data(), data.size(), 260, 4096);
+        rank_kv_slots(slots, 7);
+        if (slots.size() != 7) throw std::runtime_error("KV slot capacity");
+        size_t end = data.size();
+        for (const auto& slot : slots) {
+            const size_t start = slot.address - data.data();
+            if (start % 256 || start + 4096 > end || slot.safe_rows * 260 > start ||
+                (slot.safe_rows + 1) * 260 <= start) throw std::runtime_error("overlapping KV slot");
+            end = start;
+        }
+        size_t retired = 0;
+        const auto retire = [&](const KvExpertSlot&) { ++retired; };
+        const auto boundary = slots.back().safe_rows;
+        reserve_kv_rows(slots, boundary, retire);
+        if (retired) throw std::runtime_error("premature KV reclamation");
+        reserve_kv_rows(slots, boundary + 1, retire);
+        if (retired != 1) throw std::runtime_error("missed first KV reclamation");
+        reserve_kv_rows(slots, 139, retire);
+        if (retired != 7 || !slots.empty()) throw std::runtime_error("incomplete KV reclamation");
+    }
+    {
+        float input[256]{};
+        input[0] = std::numeric_limits<float>::quiet_NaN();
+        input[129] = std::numeric_limits<float>::infinity();
+        float packed[66]{};
+        DeviceBuffer source(sizeof(input)), target(sizeof(packed));
+        source.copy_from_host(input, sizeof(input));
+        kernels::store_int8(static_cast<const float*>(source.p), target.p, 128, 2, nullptr);
+        target.copy_to_host(packed, sizeof(packed));
+        if (!std::isnan(packed[32]) || !std::isnan(packed[65])) throw std::runtime_error("INT8 nonfinite scale");
     }
     auto cache_rng = rng;
     for (int n : {1, 2, 3, 4}) ok = check_attention(false, 12288, n, cache_rng, true, true) && ok;

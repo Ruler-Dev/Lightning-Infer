@@ -1,3 +1,4 @@
+#include "core/kv_expert_slots.h"
 #include "models/mistral5/program.h"
 #include "models/mistral5/nano_dense.h"
 #include "models/mistral5/nano_storage.h"
@@ -246,6 +247,7 @@ struct Program::Impl {
         // One allocation cut into equal expert slots: per-expert cudaMalloc wastes VRAM.
         DeviceBuffer pool, local_pool, local_sum;
         size_t local_begin = SIZE_MAX;
+        std::vector<KvExpertSlot> kv_slots;
         bool local_active = false;
         std::vector<std::size_t> free_slots;
         // Static residency: the expert each slot holds ((block << 32) | id) and the slot's weights.
@@ -275,6 +277,7 @@ struct Program::Impl {
     std::vector<char> chunk_pinned; // page-locked chunks go to a device without the staging copy
     std::uint64_t frame_up = 0, frame_down = 0; // stored bytes of one expert's matrices
     std::vector<std::vector<std::int32_t>> place;
+    std::uint32_t first_kv_backup = UINT32_MAX;
     std::vector<std::uint32_t> route_counts;
     // Recent use of every expert (halved every kHeatHalfLife tokens); drives warming.
     static constexpr std::uint32_t kHeatHalfLife = 2048;
@@ -315,6 +318,8 @@ struct Program::Impl {
         return host_chunks[frame / kFramesPerChunk] + std::uint64_t{frame % kFramesPerChunk} * (frame_up + frame_down);
     }
     std::byte* slot_base(const Segment& s, std::size_t slot) const {
+        if (!s.kv_slots.empty() && slot >= s.local_begin)
+            return s.kv_slots.at(slot - s.local_begin).address;
         if (slot >= s.local_begin)
             return static_cast<std::byte*>(s.local_pool.p) + (slot - s.local_begin) * slot_bytes();
         return static_cast<std::byte*>(s.pool.p) + slot * slot_bytes();
@@ -387,6 +392,10 @@ struct Program::Impl {
                 }
             }
         }
+        first_kv_backup = frames;
+        for (auto& s : segments) {
+            for (auto& slot : s.kv_slots) slot.backup = -1 - static_cast<int>(frames++);
+        }
         if (frames && !cpu_ok) {
             throw std::runtime_error("Mistral 5 Program: experts the CPU cannot read do not fit the device cache");
         }
@@ -405,7 +414,9 @@ struct Program::Impl {
                 for (std::uint32_t id = 0; id < experts; ++id) {
                     const auto at = place[b][id];
                     for (int down = 0; down < 2; ++down) {
-                        auto* dst = at < 0 ? host_frame(at) + (down ? frame_up : 0) : temp.data();
+                        const int backup = at >= 0 && size_t(at) >= s.local_begin && !s.kv_slots.empty()
+                            ? s.kv_slots.at(at - s.local_begin).backup : at;
+                        auto* dst = backup < 0 ? host_frame(backup) + (down ? frame_up : 0) : temp.data();
                         table.read_frame(id, down != 0, {dst, frame_up});
                         if (at >= 0) {
                             const DeviceGuard target(size_t(at) >= s.local_begin ? s.device :
@@ -464,6 +475,10 @@ struct Program::Impl {
             work();
             for (auto& thread : pool) { thread.join(); }
             if (failed) { throw std::runtime_error("Mistral 5 Program: short read of an expert stack"); }
+        }
+        if (options.nano_kv_slots) {
+            const DeviceGuard guard(segments.front().device);
+            CUDA_CHECK(cudaDeviceSynchronize());
         }
         // Every expert has the same storage, so a slot's weights describe whichever expert it holds.
         for (Segment& s : segments) {
@@ -629,6 +644,9 @@ struct Program::Impl {
 
     Impl(const Model& model_, std::span<DeviceContext* const> devices, ProgramOptions options_)
         : model(model_), c(model_.config()), options(options_), capacity(std::max<std::uint32_t>(1, options_.prefill_tokens)) {
+        if (options.nano_kv_slots && (!options.int8_caches || options.nano_expert_device < 0 ||
+            !options.nano_local_cache || options.nano_stripe_cache || options.nano_local_limit))
+            throw std::invalid_argument("KV slots require INT8 Nano dual cache without fixed local slots or striping");
         if (options.int8_caches && (!model.nano() || options.half_caches || c.attention.key_length != 256 ||
                                     c.attention.value_length != 256 || c.index.head_dim != 128 ||
                                     c.index.heads != 4 || c.attention.heads != 16))
@@ -819,20 +837,35 @@ struct Program::Impl {
                 if (remote_experts && options.nano_local_cache) {
                     const DeviceGuard local(s.device);
                     s.local_sum = zeroed(max_window() * c.moe.latent);
-                    size_t free_bytes = 0, total = 0;
-                    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
-                    constexpr size_t reserve = size_t(2) << 30;
-                    size_t extra = free_bytes > reserve ? (free_bytes - reserve) / slot_bytes() : 0;
-                    if (options.nano_local_limit) {
-                        if (options.nano_local_limit > extra)
-                            throw std::runtime_error("requested Nano local slots exceed available VRAM after reserve");
-                        extra = options.nano_local_limit;
-                    }
-                    if (extra) {
-                        s.local_pool = DeviceBuffer(extra * slot_bytes());
+                    if (options.nano_kv_slots) {
+                        for (auto& b : blocks) {
+                            if (!b.keys.p) continue;
+                            for (auto* cache : {&b.keys, &b.values, &b.index_keys}) {
+                                const size_t stride = (cache == &b.index_keys ? c.index.head_dim : c.attention.key_length) + sizeof(float);
+                                append_kv_slots(s.kv_slots, static_cast<std::byte*>(cache->p), cache->bytes, stride, slot_bytes());
+                            }
+                        }
+                        rank_kv_slots(s.kv_slots, options.nano_kv_slots);
                         s.local_begin = slots;
-                        slots += extra;
-                        std::fprintf(stderr, "Nano local experts: %zu slots on device %d\n", extra, s.device);
+                        slots += s.kv_slots.size();
+                        scratch0.counters.borrowed_slots = s.kv_slots.size();
+                        std::fprintf(stderr, "Nano borrowed KV slots: %zu on device %d\n", s.kv_slots.size(), s.device);
+                    } else {
+                        size_t free_bytes = 0, total = 0;
+                        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
+                        constexpr size_t reserve = size_t(2) << 30;
+                        size_t extra = free_bytes > reserve ? (free_bytes - reserve) / slot_bytes() : 0;
+                        if (options.nano_local_limit) {
+                            if (options.nano_local_limit > extra)
+                                throw std::runtime_error("requested Nano local slots exceed available VRAM after reserve");
+                            extra = options.nano_local_limit;
+                        }
+                        if (extra) {
+                            s.local_pool = DeviceBuffer(extra * slot_bytes());
+                            s.local_begin = slots;
+                            slots += extra;
+                            std::fprintf(stderr, "Nano local experts: %zu slots on device %d\n", extra, s.device);
+                        }
                     }
                 }
                 if (options.nano_stripe_cache && s.local_pool.p) {
@@ -869,6 +902,28 @@ struct Program::Impl {
     std::uint64_t heat_tokens = 0, prefix_heat_tokens = 0;
     bool prefix_valid = false;
     std::uint32_t prefix_position = 0;
+
+    void reserve_rows(size_t rows) {
+        if (rows > options.max_context) throw std::out_of_range("KV reservation exceeds context");
+        if (!options.nano_kv_slots) return;
+        auto& s = segments.front();
+        // Only single-segment Nano may borrow. Fence both streams before
+        // reassignment, including work left queued by an earlier exception.
+        if (s.kv_slots.empty() || rows <= s.kv_slots.back().safe_rows) return;
+        const DeviceGuard guard(s.device);
+        CUDA_CHECK(cudaStreamSynchronize(s.stream));
+        CUDA_CHECK(cudaStreamSynchronize(s.copy_stream));
+        reserve_kv_rows(s.kv_slots, rows, [&](const KvExpertSlot& slot) {
+            const auto key = s.slot_owner.back();
+            if (key != ~0ULL) {
+                place[key >> 32][std::uint32_t(key)] = slot.backup;
+                scratch0.counters.device_expert_bytes -= frame_up + frame_down;
+            }
+            scratch0.counters.device_cache_bytes -= slot_bytes();
+            s.slot_owner.pop_back();
+            --scratch0.counters.borrowed_slots;
+        });
+    }
 
     void transfer_prefix(bool restore) {
         if (options.expert_swaps_per_token || !options.host_experts || (restore && !prefix_valid)) {
@@ -1444,7 +1499,7 @@ struct Program::Impl {
     }
 
     void route_row(Segment& s, std::uint32_t b, const std::string& p, const float* scores, float* latent,
-                   float* accumulated, kernels::DecodeExperts* pending = nullptr, kernels::DecodeExperts* local_pending = nullptr) {
+                   float* accumulated, kernels::DecodeExperts* pending = nullptr, kernels::DecodeExperts* local_pending = nullptr, int window_row = 0) {
         const auto& m = c.moe;
         const auto block = b;
         const auto& bias = model.host(p + "router_bias");
@@ -1476,6 +1531,29 @@ struct Program::Impl {
             if (!verifying) {
                 ++route_counts[block * m.experts + ranked[slot]];
                 heat[block * m.experts + ranked[slot]] += 1.0F;
+            }
+            // Retirement changes storage only. Preserve the local GPU arithmetic
+            // and route order on every decode, including across MTP rollback.
+            // Offload prefill does not use this helper's transient staging ring.
+            if (options.nano_kv_slots) {
+                const auto at = place[b][ranked[slot]];
+                if (at < 0 && static_cast<unsigned>(-1 - at) >= first_kv_backup) {
+                    const size_t frame = window_row * m.used + slot;
+                    auto& staging = helpers.at(s.index).transient;
+                    if ((frame + 1) * slot_bytes() > staging.bytes)
+                        throw std::logic_error("insufficient Nano staging frames");
+                    auto* dst = static_cast<std::byte*>(staging.p) + frame * slot_bytes();
+                    const auto* src = host_frame(at);
+                    CUDA_CHECK(cudaMemcpyAsync(dst, src, frame_up, cudaMemcpyHostToDevice, s.copy_stream));
+                    CUDA_CHECK(cudaMemcpyAsync(dst + up_bytes(), src + frame_up, frame_down,
+                                               cudaMemcpyHostToDevice, s.copy_stream));
+                    const int j = local_jobs.count++;
+                    local_jobs.up[j] = dst;
+                    local_jobs.down[j] = dst + up_bytes();
+                    local_jobs.scale[j] = weight;
+                    ++P().counters.kv_reloads;
+                    continue;
+                }
             }
             ResidentExpert* e = expert(s, b, ranked[slot]);
             if (!e) {
@@ -1562,7 +1640,7 @@ struct Program::Impl {
         P().T = 1;
         for (int i = 0; i < n; ++i) {
             route_row(s, block, p, scores + i * m.experts, floats(s.latent) + i * m.latent,
-                      floats(s.accumulated) + i * m.latent, &pending[i], &local[i]);
+                      floats(s.accumulated) + i * m.latent, &pending[i], &local[i], i);
             pair_cpu[i].swap(P().on_cpu);
         }
         P().T = n;
@@ -1612,7 +1690,7 @@ struct Program::Impl {
                 } else {
                     send_experts(pending, n, pair_inputs.p);
                 }
-                if (s.local_pool.p) launch_local(s, local, n);
+                if (s.local_pool.p || options.nano_kv_slots) launch_local(s, local, n);
             } else {
                 kernels::decode_nano_window(pending, n, m.latent, m.width, m.clamp_scale, floats(s.latent),
                                             floats(s.hidden_pairs), floats(s.out_pairs), floats(s.accumulated), s.copy_stream,
@@ -2447,6 +2525,7 @@ struct Program::Impl {
             throw std::invalid_argument("Mistral 5 Program: a forward takes 1 to span_tokens tokens");
         }
         if (context_position + tokens.size() > options.max_context) { throw std::runtime_error("Mistral 5 Program: context is full"); }
+        reserve_rows(context_position + tokens.size());
         if (helper_pending) { helper_pending = false, choose_helper(); }
         Handoff& pass = handoffs[0];
         pass.first    = context_position;
@@ -2478,6 +2557,10 @@ struct Program::Impl {
     void prefill(std::span<const std::int32_t> tokens, std::size_t limit) {
         if (limit > span_cap) { throw std::invalid_argument("prefill span exceeds allocated capacity"); }
         if (!limit) { limit = span_cap; }
+        if (tokens.size() > options.max_context - context_position)
+            throw std::runtime_error("Mistral 5 Program: context is full");
+        // Validate the entire prompt before retiring slots or mutating any prefix.
+        reserve_rows(context_position + tokens.size());
         if (!options.parallel_segments || segments.size() != 2 || tokens.size() <= limit) {
             while (!tokens.empty()) {
                 const std::size_t count = std::min<std::size_t>(tokens.size(), limit);
@@ -2486,7 +2569,6 @@ struct Program::Impl {
             }
             return;
         }
-        if (context_position + tokens.size() > options.max_context) { throw std::runtime_error("Mistral 5 Program: context is full"); }
         if (helper_pending) { helper_pending = false, choose_helper(); }
         const std::size_t total = tokens.size();
         std::uint32_t first     = context_position;
@@ -2725,6 +2807,7 @@ std::vector<std::size_t> Program::resident_slots() const {
     for (const auto& segment : impl_->segments) { result.push_back(segment.slot_owner.size()); }
     return result;
 }
+void Program::reserve_rows(std::size_t rows) { impl_->reserve_rows(rows); }
 void Program::reset() { impl_->reset(); }
 std::uint32_t Program::position() const noexcept { return impl_->context_position; }
 const ProgramCounters& Program::counters() const noexcept { return impl_->scratch0.counters; }

@@ -76,6 +76,7 @@ struct ProgramOptions {
     // Attention keys, values and index keys kept as FP16 rows instead of FP32: 15.4 KB instead
     // of 30.7 KB of device memory per context row on Flash.
     bool half_caches = false;
+    std::uint32_t nano_kv_slots = 0; // optional temporary experts in unused INT8 rows
     bool int8_caches = false; // Nano only, mutually exclusive with half_caches
     // Host-RAM tier: once a segment's device cache is full, further experts are computed on the
     // CPU straight from the mapped GGUF (AVX2 lane) instead of evicting and uploading.
@@ -107,6 +108,8 @@ struct ProgramOptions {
 };
 
 struct ProgramCounters {
+    std::size_t borrowed_slots = 0;
+    std::uint64_t kv_reloads = 0;
     std::uint64_t tokens = 0, expert_hits = 0, expert_misses = 0, expert_bytes_read = 0, cpu_experts = 0;
     std::uint64_t host_bytes = 0, device_expert_bytes = 0; // static residency
     std::uint64_t pinned_expert_bytes = 0;                 // of host_bytes, page-locked
@@ -155,6 +158,8 @@ public:
     std::vector<std::size_t> resident_slots() const;
     // Promote from committed routing history between turns. Invalidates the prefix.
     std::uint64_t warm_turn(std::uint32_t swaps_per_segment);
+    // Give KV rows priority over borrowed expert storage. Monotonic over the program lifetime.
+    void reserve_rows(std::size_t rows);
     void reset();
     // Reads every routed expert of the mapped GGUF into RAM with large sequential reads (the
     // host tier would otherwise fault them in piecemeal while generating). Blocking; returns the

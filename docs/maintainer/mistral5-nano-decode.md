@@ -596,3 +596,59 @@ to the split FP16 run. Resident experts occupied 21.48 GiB on GPU and
 Exit 0. 6144 IDs matched the serial INT8 target. Aggregate decode was
 81.68 tok/s in 75.2229 s. First prefill was slower than split FP16
 (862.41 tok/s). This is the short replay with a large allocation.
+
+## Borrowing unwritten INT8 rows for Nano experts
+
+With the INT8 command above, add `--kv-experts 1536` and set
+`--chain-threshold 0.9`. This is opt-in. The model still owns its entire
+1,048,576-row allocation. Only the unused ends of the append-only key,
+value and index buffers may store replicas. Slot boundaries are aligned
+to 256 bytes. The most popular experts get the slots that can survive
+the most rows. Every replica keeps its original packed weights in RAM.
+
+The alternatives considered were fixed FP16, fixed INT8, a smaller
+advertised window, a paged allocator, and lending contiguous tails.
+FP16 and INT8 alone leave too little room for experts at startup.
+A smaller window changes the request contract. Paging would require
+different kernel addressing and more rollback state. Lending keeps
+existing addresses and attention kernels, but commits extra RAM for
+backups and can slow down as the context grows.
+
+Before a write, reserve through the last possible row including draft
+tokens. Fence both streams before withdrawing a slot. The high-water
+mark never retreats, even on reset or rejected drafts. There is no
+refill after a shorter request. During decode a retired replica stages
+from host into a transient frame on the same GPU in the same route
+order. Prefill has its own execution policy. The verification runner
+reserves the complete timed turn before comparing against serial.
+
+An early sweep at thresholds 0.65, 0.8 and 0.9 reached 99.55, 103.84
+and 104.57 tok/s. These runs did not qualify. Reassigning retired
+experts to CPU changed the anchor logits at the forced half-window
+boundary (relative L2 0.001813). A first staging attempt missed the
+backup index initialization and reproduced the failure with 66 CPU
+routes instead of 50. The regression check now requires identical
+logits and CPU route counts after restoring the same saved prefix.
+
+### Validated three-turn replay
+
+| Turn | Fresh tokens | Prefill tok/s | Adaptive tok/s | Serial tok/s |
+|---|---:|---:|---:|---:|
+| Ledger | 11866 | 602.70 | 107.06 | 38.57 |
+| Rollback | 533 | 300.33 | 105.82 | 38.25 |
+| Snapshots | 536 | 310.19 | 100.04 | 38.16 |
+
+Exit 0. All 6144 greedy IDs matched the same serial INT8 target. Adaptive
+decode took 58.9549 seconds, or 104.22 tok/s. GPU expert residency was
+26.5452 GiB and host storage was 25.7674 GiB. Load took 228.48 seconds.
+The single replay is above the 101.28 tok/s Basalt reference, with different
+weights and runtime settings. The margin is too small to claim a repeatable
+win. No cross-precision quality equivalence was established.
+
+After timing, reserving 0 additional rows, then through 524288 and 1048576,
+left 8022, 7278 and 6518 total slots. The anchor required 1, 17 and 35
+temporary uploads respectively, 49 CPU routes each time, identical logits
+and zero relative L2 error. This exercises memory ownership at full capacity.
+Only about 13k prompt tokens were actually processed per turn including
+the reused prefix. The standalone 1M attention check used synthetic rows.
+Throughput at a filled 1M window is unknown.
