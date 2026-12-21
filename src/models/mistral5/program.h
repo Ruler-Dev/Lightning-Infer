@@ -31,6 +31,7 @@ struct DecodeOptions {
     unsigned lane_fence = 0;
     bool mapped_experts = false;
     bool flush_experts = false;
+    bool merge_experts = false;
 };
 
 struct ProgramOptions {

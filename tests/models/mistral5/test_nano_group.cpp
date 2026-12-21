@@ -146,6 +146,31 @@ int main(int argc, char** argv) try {
     for (int i : {0, 2, 3}) { std::copy(result.begin(), result.end(), expected_window.begin() + i * latent); }
     k::decode_nano_window(jobs, 4, latent, width, 2, all, hidden, rows, sum, nullptr);
     check(sum, expected_window, 3e-6);
+    // Two pinned partial sums, optional device subtotal. Check the original
+    // reduction order and all combinations of empty contributor groups.
+    float* pinned = nullptr;
+    CUDA_CHECK(cudaHostAlloc(&pinned, 8 * latent * sizeof(float), cudaHostAllocPortable));
+    std::vector<float> subtotal(4 * latent);
+    std::mt19937 samples(81);
+    for (int i = 0; i < 4*latent; ++i) {
+        pinned[i] = float(int(samples() & 31)-16) / 8;
+        pinned[4*latent+i] = float(int(samples() & 63)-32) / 16;
+        subtotal[i] = float(int(samples() & 127)-64) / 32;
+    }
+    auto* device_sum = upload(subtotal);
+    for (int mask = 0; mask < 4; ++mask) {
+        std::vector<double> oracle(4 * latent);
+        for (int i = 0; i < 4*latent; ++i)
+            oracle[i] = double(pinned[i]) + (mask&1 ? subtotal[i] : 0) + (mask&2 ? pinned[4*latent+i] : 0);
+        k::nano_merge_rows(pinned, mask&1 ? device_sum : nullptr, mask&2 ? pinned+4*latent : nullptr,
+                           sum, 4*latent, nullptr);
+        check(sum, oracle, 1e-8);
+    }
+    k::nano_router_rows(device_sum, 3*latent, device_sum+3*latent, latent, pinned, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    if (!std::equal(subtotal.begin(), subtotal.end(), pinned)) throw std::runtime_error("router readback mismatch");
+    CUDA_CHECK(cudaFree(device_sum));
+    CUDA_CHECK(cudaFreeHost(pinned));
     auto* workspace = upload(std::vector<unsigned char>(k::nano_mma_scratch(4)));
     // Distinct inputs, a CPU-only token and the very last scratch slot.
     auto edge = batch;

@@ -661,6 +661,20 @@ __global__ void window_project(const __grid_constant__ NanoWindow window, int la
     }
 }
 
+__global__ void router_rows(const float* latent, int n, const float* scores, int m, float* host) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n + m) host[i] = i < n ? latent[i] : scores[i - n];
+}
+
+__global__ void merge_rows(const float* remote, const float* local, const float* cpu, float* result, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    float value = remote[i];
+    if (local) value = __fmaf_rn(1.f, local[i], value);
+    if (cpu) value = __fmaf_rn(1.f, cpu[i], value);
+    result[i] = value;
+}
+
 __global__ void window_sum(const __grid_constant__ NanoWindow window, int latent, const float* rows, float* sum) {
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= latent) { return; }
@@ -1006,6 +1020,17 @@ void matvec_q8_0_rows(const void* weight, int rows, int cols, const float* x, fl
 
 void matvec_fp32(const float* weight, int rows, int cols, const float* x, float* out, cudaStream_t stream) {
     matvec_fp32_kernel<<<(rows + 7) / 8, kThreads, 0, stream>>>(weight, rows, cols, x, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void nano_router_rows(const float* latent, int n, const float* scores, int m, float* host, cudaStream_t stream) {
+    router_rows<<<blocks_for(n+m), kThreads, 0, stream>>>(latent, n, scores, m, host);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void nano_merge_rows(const float* remote, const float* local, const float* cpu,
+                     float* result, int count, cudaStream_t stream) {
+    merge_rows<<<blocks_for(count), kThreads, 0, stream>>>(remote, local, cpu, result, count);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -188,9 +188,9 @@ int main(int argc, char** argv) try {
     }
     // Explicit mode 0 keeps the serial CPU/router path for comparisons.
     if (modes.empty()) { modes.push_back(host ? 27 : 0); }
-    if (std::any_of(modes.begin(), modes.end(), [](int mode) { return mode < 0 || mode > 32767 || ((mode >> 10) & 7) == 7; }) ||
+    if (std::any_of(modes.begin(), modes.end(), [](int mode) { return mode < 0 || mode > 65535 || ((mode >> 10) & 7) == 7; }) ||
         (modes.size() > 1 && (warm || decode_repeat < 2))) {
-        throw std::invalid_argument("decode modes must be 0..32767 with fence 0..6, comparisons require --decode-repeat >= 2 and --warm 0");
+        throw std::invalid_argument("decode modes must be 0..65535 with fence 0..6, comparisons require --decode-repeat >= 2 and --warm 0");
     }
     if (decode_repeat < 1 || (decode_repeat > 1 && (repeat != 1 || max_tokens < 1 || !check.empty() || !routes_out.empty()))) {
         throw std::invalid_argument("decode repetitions require positive token counts and no --repeat, --check or --routes-out");
@@ -433,7 +433,7 @@ int main(int argc, char** argv) try {
             const int mode = modes[index];
             const DecodeOptions decode_options{bool(mode & 1), bool(mode & 2), bool(mode & 4), bool(mode & 8), bool(mode & 16),
                                       bool(mode & 32), bool(mode & 64), bool(mode & 128), bool(mode & 256), bool(mode & 512), unsigned((mode >> 10) & 7),
-                                      bool(mode & 8192), bool(mode & 16384)};
+                                      bool(mode & 8192), bool(mode & 16384), bool(mode & 32768)};
             auto& rates = trials[index];
             const auto prefix = std::span(prompt).first(prompt.size() - 1);
             const auto cached = reuse_prefix && saved.size() <= prefix.size() &&

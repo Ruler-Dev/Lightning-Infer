@@ -1433,11 +1433,16 @@ struct Program::Impl {
             read(s, s.residual, p + "shortcut_read", p + "shortcut_norm", floats(s.route));
             project(s, p + "router", floats(s.route), floats(s.router));
             project(s, p + "latent_down", floats(s.route), floats(s.latent));
+            if (decode.merge_experts) {
+                kernels::nano_router_rows(floats(s.latent), n*m.latent, floats(s.router), n*m.experts,
+                                          reinterpret_cast<float*>(pair_inputs.p), s.stream);
+                return;
+            }
             CUDA_CHECK(cudaMemcpyAsync(pair_inputs.p, s.latent.p, bytes, cudaMemcpyDeviceToHost, s.stream));
             CUDA_CHECK(cudaMemcpyAsync(pair_inputs.p + bytes, s.router.p, n * m.experts * sizeof(float),
                                        cudaMemcpyDeviceToHost, s.stream));
         };
-        if (window_graphs()) { run_graph(s, block, 10 + n, enqueue); }
+        if (window_graphs()) { run_graph(s, block, (decode.merge_experts ? 60 : 10) + n, enqueue); }
         else { enqueue(); }
         if (model.nano() && options.overlap_nano_experts) {
             // Queue the independent mixer before waiting for host routing.
@@ -1988,12 +1993,26 @@ struct Program::Impl {
             P().counters.cpu_join_seconds +=
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - before_join).count();
         }
-        if (remote_experts && verifying) {
+        const bool merge = remote_experts && verifying && decode.merge_experts;
+        const bool local = s.local_active;
+        if (merge) {
+            {
+                const DeviceGuard guard(remote_experts->device);
+                CUDA_CHECK(cudaStreamSynchronize(remote_experts->stream));
+            }
+            if (local) CUDA_CHECK(cudaStreamWaitEvent(s.stream, s.copy_done[0], 0));
+            s.local_active = false;
+        } else if (remote_experts && verifying) {
             receive_experts(s, floats(s.accumulated), size_t(P().S)*m.latent*sizeof(float));
             join_local(s, floats(s.accumulated), P().S);
         }
         const auto tail = [&] {
-            if (host) {
+            if (merge) {
+                kernels::nano_merge_rows(reinterpret_cast<const float*>(remote_experts->host_result.p),
+                                         local ? floats(s.local_sum) : nullptr,
+                                         host ? reinterpret_cast<const float*>(pair_outputs.p) : nullptr,
+                                         floats(s.accumulated), P().S * m.latent, s.stream);
+            } else if (host) {
                 CUDA_CHECK(cudaMemcpyAsync(s.expert_out.p, pair_outputs.p, P().S * m.latent * sizeof(float),
                                            cudaMemcpyHostToDevice, s.stream));
                 kernels::axpy(floats(s.accumulated), floats(s.expert_out), 1.0F, P().S * m.latent, s.stream);
@@ -2005,7 +2024,8 @@ struct Program::Impl {
             kernels::axpy(floats(s.update), floats(s.update2), 1.0F, static_cast<int>(c.hidden_size) * P().T, s.stream);
             write(s, floats(s.update), base + "ffn");
         };
-        if (window_graphs()) { run_graph(s, block, (host ? 30 : 20) + P().S, tail); }
+        const int variant = (host ? 30 : 20) + P().S + (merge ? (local ? 100 : 200) : 0);
+        if (window_graphs()) { run_graph(s, block, variant, tail); }
         else { tail(); }
     }
 

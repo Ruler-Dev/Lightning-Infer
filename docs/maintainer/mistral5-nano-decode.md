@@ -391,3 +391,23 @@ Total 6144 in 73.6235 s, 83.45 tok/s, exit 0. First prefill 833.61
 tok/s. The run used 1385 local expert slots and 26.01 GiB total.
 Placement, draft selection implementation and cache capacity changed
 together. The timing does not isolate a gain from striping.
+
+### Fused expert return and router readback
+
+Use --nano-dual-cache (PRO first), --compact-head, --lookup-min 6 and
+--decode-mode 41619. Bit 15 enables one mapped readback of router scores
+and latents, plus an ordered sum of the remote, optional local and optional
+host rows in the captured tail. Each combination of active sources has a
+separate graph key. Both GPUs passed the independent host reduction and
+router layout tests. Resident slots on device 1 numbered 1385.
+
+| Turn | CPU experts/window | Serial tok/s | MTP tok/s | Matched |
+|---|---:|---:|---:|---:|
+| Ledger | 69.59 | 41.29 | 94.47 | 2048 |
+| Rollback | 73.31 | 41.26 | 87.58 | 2048 |
+| Snapshots | 70.81 | 41.30 | 88.30 | 2048 |
+
+Total 6144 in 68.2583 seconds, 90.01 tok/s, exit 0. Cold prefill 824.26
+tok/s. The run did not retain proportional placement. It is not a
+controlled attribution to the two kernels alone. At 2841 windows the
+100 tok/s budget is 21.63 ms/window including drafts.
