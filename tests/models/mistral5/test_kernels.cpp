@@ -1,6 +1,6 @@
 // Mistral 5 one-token matrix-vector kernels against an FP64 product over exactly decoded weights
 // (random valid Q8_0, IQ2_XXS and Q2_K blocks at Flash shapes), with timings.
-//   infernix_mistral5_kernels_test [device]
+//   infernix_mistral5_kernels_test [device [int8 | int8-long]]
 #include "core/device.h"
 #include "models/mistral5/kernels.h"
 #include "ops/linear/gguf/blocks_cpu.h"
@@ -12,6 +12,7 @@
 #include <numeric>
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -334,6 +335,311 @@ bool check_attention(bool half, int first_count, int tokens, std::mt19937_64& rn
     return wrong == 0 && relative < 5e-3 && moved * 10000 <= picked;
 }
 
+// ---- INT8 attention caches. A row is `dim` signed bytes, then an FP32 scale = max|x| / 127.
+
+struct DeviceBytes {
+    void* p = nullptr;
+    explicit DeviceBytes(std::size_t bytes) {
+        CUDA_CHECK(cudaMalloc(&p, bytes));
+        CUDA_CHECK(cudaMemset(p, 0xFF, bytes)); // FP32 NaN, row id -1: an output left unwritten fails
+    }
+    DeviceBytes(const void* host, std::size_t bytes) : DeviceBytes(bytes) {
+        CUDA_CHECK(cudaMemcpy(p, host, bytes, cudaMemcpyHostToDevice));
+    }
+    ~DeviceBytes() { (void)cudaFree(p); }
+    DeviceBytes(const DeviceBytes&)            = delete;
+    DeviceBytes& operator=(const DeviceBytes&) = delete;
+    float* floats() const { return static_cast<float*>(p); }
+};
+
+// A cache encoded by the test, so the attention oracle does not depend on store_int8.
+struct Int8Rows {
+    int dim = 0;
+    std::vector<signed char> bytes;
+    Int8Rows(int dim_, int rows) : dim(dim_), bytes(stride() * rows) {}
+    std::size_t stride() const { return static_cast<std::size_t>(dim) + sizeof(float); }
+    const signed char* codes(int row) const { return bytes.data() + row * stride(); }
+    double scale(int row) const {
+        float value;
+        std::memcpy(&value, codes(row) + dim, sizeof(value));
+        return value;
+    }
+    void set(int row, const float* x) {
+        double peak = 0;
+        for (int d = 0; d < dim; ++d) { peak = std::max(peak, std::abs(static_cast<double>(x[d]))); }
+        const float factor = static_cast<float>(peak / 127.0);
+        signed char* out   = bytes.data() + row * stride();
+        for (int d = 0; d < dim; ++d) {
+            const double code = factor > 0 ? std::nearbyint(x[d] / static_cast<double>(factor)) : 0.0;
+            out[d]            = static_cast<signed char>(std::clamp(code, -127.0, 127.0));
+        }
+        std::memcpy(out + dim, &factor, sizeof(factor));
+    }
+    // query . row in FP64 over the exactly decoded values.
+    double dot(const float* query, int row) const {
+        const signed char* code = codes(row);
+        double sum              = 0;
+        for (int d = 0; d < dim; ++d) { sum += static_cast<double>(query[d]) * code[d]; }
+        return sum * scale(row);
+    }
+};
+
+// store_int8 against the exact format, appended in two calls. Rows of very different magnitude sit
+// side by side, a non-finite row must have a NaN scale and zero codes and leave its neighbours alone.
+bool check_int8_codec(int dim, int rows, std::mt19937_64& rng) {
+    constexpr std::size_t kGuard = 256;
+    constexpr float kNan = std::numeric_limits<float>::quiet_NaN(), kInf = std::numeric_limits<float>::infinity();
+    const std::size_t stride = static_cast<std::size_t>(dim) + sizeof(float), bytes = stride * rows;
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::vector<float> x(static_cast<std::size_t>(rows) * dim);
+    for (int r = 0; r < rows; ++r) {
+        float* row = x.data() + static_cast<std::size_t>(r) * dim;
+        for (int d = 0; d < dim; ++d) { row[d] = normal(rng); }
+        const auto scaled = [&](float factor) { for (int d = 0; d < dim; ++d) { row[d] *= factor; } };
+        switch (r % 12) { // row 0 is an ordinary one
+        case 1: scaled(0.0F); break;
+        case 2: row[dim - 1] = -9.0F; break; // the peak is negative, in the last column
+        case 3: scaled(1e-20F); break;
+        case 4: scaled(1e20F); break;
+        case 5: scaled(0.0F), row[0] = 3.0F; break;
+        case 6: row[dim / 2] = kNan; break;
+        case 7: row[0] = kNan; break;
+        case 8: row[dim - 1] = kInf; break;
+        case 9: row[1] = -kInf; break;
+        case 10: std::fill_n(row, dim, kNan); break;
+        default: break;
+        }
+    }
+    const DeviceBytes input(x.data(), x.size() * sizeof(float)), output(bytes + 2 * kGuard);
+    auto* target    = static_cast<std::byte*>(output.p) + kGuard;
+    const int first = std::max(1, rows / 3);
+    std::vector<signed char> got(bytes + 2 * kGuard);
+    const auto fetch = [&] { CUDA_CHECK(cudaMemcpy(got.data(), output.p, got.size(), cudaMemcpyDeviceToHost)); };
+    const auto untouched = [&](std::size_t begin, std::size_t end) {
+        return std::all_of(got.begin() + begin, got.begin() + end, [](signed char v) { return v == -1; });
+    };
+    kernels::store_int8(input.floats(), target, dim, first, nullptr);
+    fetch();
+    bool guards = untouched(0, kGuard) && untouched(kGuard + first * stride, got.size());
+    if (first < rows) {
+        kernels::store_int8(input.floats() + static_cast<std::size_t>(first) * dim, target + first * stride, dim,
+                            rows - first, nullptr);
+        fetch();
+        guards = guards && untouched(0, kGuard) && untouched(kGuard + bytes, got.size());
+    }
+    int wrong_scale = 0, wrong_code = 0, lost_nan = 0;
+    for (int r = 0; r < rows; ++r) {
+        const float* row        = x.data() + static_cast<std::size_t>(r) * dim;
+        const signed char* code = got.data() + kGuard + r * stride;
+        float scale;
+        std::memcpy(&scale, code + dim, sizeof(scale));
+        if (!std::all_of(row, row + dim, [](float v) { return std::isfinite(v); })) {
+            lost_nan += !std::isnan(scale) || !std::all_of(code, code + dim, [](signed char v) { return v == 0; });
+            continue;
+        }
+        double peak = 0;
+        for (int d = 0; d < dim; ++d) { peak = std::max(peak, std::abs(static_cast<double>(row[d]))); }
+        wrong_scale += scale != static_cast<float>(peak / 127.0);
+        for (int d = 0; d < dim; ++d) {
+            // Half a step, plus the FP32 rounding of the scale and of the quotient.
+            const double error = std::abs(static_cast<double>(code[d]) * scale - row[d]);
+            wrong_code += code[d] == -128 || !(error <= 0.50002 * scale);
+        }
+    }
+    const bool ok = guards && !wrong_scale && !wrong_code && !lost_nan;
+    std::cout << "INT8 codec " << rows << " x " << dim << ": wrong scales " << wrong_scale << ", wrong codes " << wrong_code
+              << ", non-finite rows not marked " << lost_nan << ", guards " << (guards ? "intact" : "OVERWRITTEN")
+              << (ok ? "" : " FAIL") << '\n';
+    return ok;
+}
+
+// The batched attention over INT8 caches at Flash's geometry, both forms against FP64 over the
+// exactly decoded rows: every index score, the picks, every head of every token. The rows past the
+// context hold NaN scales (lent expert bytes in the program) and must not be read.
+// `ties`: index rows repeat five patterns, so the cut at top_k falls among equal scores.
+bool check_attention_int8(int first_count, int tokens, std::mt19937_64& rng, bool ties = false) {
+    constexpr int heads = 32, key_dim = 256, value_dim = 256, index_heads = 8, index_dim = 128, top_k = 2048;
+    constexpr int kForeignRows   = 64;
+    constexpr double kIndexError = 1e-5; // absolute, scores of order one
+    struct Criterion { double relative, peak; }; // L2 error / L2 norm, largest error / RMS; per token
+    constexpr Criterion criteria[] = {{1e-5, 1e-4}, {1e-3, 1e-2}}; // FP32, tensor cores (binary16)
+    const int rows = first_count + tokens - 1;
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    const auto filled = [&](std::size_t count, float scale) {
+        std::vector<float> values(count);
+        for (float& value : values) { value = scale * normal(rng); }
+        return values;
+    };
+    const auto cache = [&](int dim) {
+        Int8Rows made(dim, rows + kForeignRows);
+        for (int r = 0; r < rows; ++r) {
+            made.set(r, filled(dim, r == 5 ? 0.0F : 0.5F * static_cast<float>(1 + r % 3)).data());
+        }
+        std::fill(made.bytes.begin() + rows * made.stride(), made.bytes.end(), static_cast<signed char>(-1));
+        return made;
+    };
+    const Int8Rows keys = cache(key_dim), values = cache(value_dim);
+    Int8Rows index_keys = cache(index_dim);
+    const auto queries  = filled(std::size_t(tokens) * heads * key_dim, 0.6F);
+    auto index_queries  = filled(std::size_t(tokens) * index_heads * index_dim, 1.0F);
+    auto index_weights  = filled(std::size_t(tokens) * index_heads, 1.0F);
+    if (ties) {
+        // One direction at five magnitudes; head 0 looks along it, so the five scores are far apart.
+        const auto base = filled(index_dim, 1.0F);
+        for (int r = 0; r < rows; ++r) {
+            auto row = base;
+            for (float& value : row) { value *= 0.2F * static_cast<float>(1 + r % 5); }
+            index_keys.set(r, row.data());
+        }
+        for (float& weight : index_weights) { weight = std::abs(weight); }
+        for (int t = 0; t < tokens; ++t) {
+            index_weights[std::size_t(t) * index_heads] = 1.0F;
+            for (int d = 0; d < index_dim; ++d) {
+                index_queries[std::size_t(t) * index_heads * index_dim + d] = 0.25F * base[d];
+            }
+        }
+    }
+    const DeviceBytes dk(keys.bytes.data(), keys.bytes.size()), dv(values.bytes.data(), values.bytes.size());
+    const DeviceBytes di(index_keys.bytes.data(), index_keys.bytes.size());
+    const DeviceBytes dq(queries.data(), queries.size() * 4), diq(index_queries.data(), index_queries.size() * 4);
+    const DeviceBytes dw(index_weights.data(), index_weights.size() * 4);
+    kernels::AttentionBatch batch;
+    batch.keys = dk.p, batch.values = dv.p, batch.index_keys = di.p, batch.int8 = true;
+    batch.queries = dq.floats(), batch.index_queries = diq.floats(), batch.index_weights = dw.floats();
+    batch.heads = heads, batch.key_dim = key_dim, batch.value_dim = value_dim;
+    batch.index_heads = index_heads, batch.index_dim = index_dim, batch.top_k = top_k;
+    batch.first_count = first_count, batch.tokens = tokens;
+    batch.scale = 1.0F / 16.0F, batch.index_scale = 1.0F / 32.0F, batch.index_pitch = rows;
+
+    // FP64 index scores of the tokens that select.
+    std::vector<std::vector<double>> want_scores(tokens);
+    for (int t = 0; t < tokens; ++t) {
+        const int count = first_count + t;
+        if (count <= top_k) { continue; }
+        want_scores[t].resize(count);
+        for (int r = 0; r < count; ++r) {
+            double score = 0;
+            for (int h = 0; h < index_heads; ++h) {
+                const std::size_t at = std::size_t(t) * index_heads + h;
+                score += std::max(0.0, index_keys.dot(index_queries.data() + at * index_dim, r)) * index_weights[at];
+            }
+            want_scores[t][r] = score * batch.index_scale;
+        }
+    }
+    // FP64 softmax attention of one token over the given rows: [heads][value_dim].
+    const auto attend = [&](int t, const std::int32_t* picks, int used) {
+        std::vector<double> out(std::size_t(heads) * value_dim), logits(used);
+        for (int h = 0; h < heads; ++h) {
+            const float* query = queries.data() + (std::size_t(t) * heads + h) * key_dim;
+            for (int i = 0; i < used; ++i) { logits[i] = keys.dot(query, picks[i]) * batch.scale; }
+            const double top  = *std::max_element(logits.begin(), logits.end());
+            double* sum       = out.data() + std::size_t(h) * value_dim;
+            double total      = 0;
+            for (int i = 0; i < used; ++i) {
+                const double weight = std::exp(logits[i] - top), scaled = weight * values.scale(picks[i]);
+                const signed char* code = values.codes(picks[i]);
+                total += weight;
+                for (int d = 0; d < value_dim; ++d) { sum[d] += scaled * code[d]; }
+            }
+            for (int d = 0; d < value_dim; ++d) { sum[d] /= total; }
+        }
+        return out;
+    };
+
+    bool ok = true;
+    std::vector<std::vector<std::int32_t>> known_picks(tokens);
+    std::vector<std::vector<double>> known(tokens);
+    for (const bool tensor : {false, true}) {
+        const DeviceBytes scores(std::size_t(tokens) * rows * 4), picked(std::size_t(tokens) * top_k * 4);
+        const DeviceBytes scratch(std::size_t(tokens) * heads * top_k * 4), out(std::size_t(tokens) * heads * value_dim * 4);
+        batch.tensor       = tensor;
+        batch.index_scores = scores.floats(), batch.scores = scratch.floats(), batch.out = out.floats();
+        batch.selected     = static_cast<std::int32_t*>(picked.p);
+        kernels::attention_tokens(batch, nullptr);
+        std::vector<float> got_scores(std::size_t(tokens) * rows), got(std::size_t(tokens) * heads * value_dim);
+        std::vector<std::int32_t> selected(std::size_t(tokens) * top_k);
+        CUDA_CHECK(cudaMemcpy(got_scores.data(), scores.p, got_scores.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(selected.data(), picked.p, selected.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got.data(), out.p, got.size() * 4, cudaMemcpyDeviceToHost));
+
+        std::size_t wrong_scores = 0, wrong_picks = 0, nonfinite = 0;
+        double score_error = 0, relative = 0, peak = 0; // worst token
+        for (int t = 0; t < tokens; ++t) {
+            const int count = first_count + t, used = std::min(count, top_k);
+            const std::int32_t* picks = selected.data() + std::size_t(t) * top_k;
+            // Distinct, ascending, causal rows; without an index, all of them.
+            std::size_t invalid = 0;
+            for (int i = 0; i < used; ++i) {
+                invalid += picks[i] < 0 || picks[i] >= count || (i && picks[i] <= picks[i - 1]) || (count <= top_k && picks[i] != i);
+            }
+            if (invalid) {
+                wrong_picks += invalid;
+                continue; // no oracle for rows that do not exist
+            }
+            if (count > top_k) {
+                const auto& want = want_scores[t];
+                for (int r = 0; r < count; ++r) {
+                    const double error = std::abs(got_scores[std::size_t(t) * rows + r] - want[r]);
+                    wrong_scores += !(error <= kIndexError);
+                    score_error = std::max(score_error, error);
+                }
+                if (ties) {
+                    std::vector<std::int32_t> order(count);
+                    std::iota(order.begin(), order.end(), 0);
+                    std::stable_sort(order.begin(), order.end(), [&](std::int32_t l, std::int32_t r) { return want[l] > want[r]; });
+                    order.resize(top_k);
+                    std::sort(order.begin(), order.end());
+                    for (int i = 0; i < top_k; ++i) { wrong_picks += picks[i] != order[i]; }
+                } else {
+                    // Two scores within the index error of the oracle may swap, no others.
+                    double lowest = std::numeric_limits<double>::infinity();
+                    for (int i = 0; i < top_k; ++i) { lowest = std::min(lowest, want[picks[i]]); }
+                    for (int r = 0, i = 0; r < count; ++r) {
+                        if (i < top_k && picks[i] == r) { ++i; }
+                        else { wrong_picks += want[r] > lowest + 2 * kIndexError; }
+                    }
+                }
+            }
+            // The output is judged over the rows the kernel picked, which passed or failed above.
+            if (known_picks[t].empty() || !std::equal(known_picks[t].begin(), known_picks[t].end(), picks)) {
+                known_picks[t].assign(picks, picks + used);
+                known[t] = attend(t, picks, used);
+            }
+            double error = 0, norm = 0, largest = 0;
+            for (std::size_t i = 0; i < known[t].size(); ++i) {
+                const float value = got[std::size_t(t) * heads * value_dim + i];
+                if (!std::isfinite(value)) { ++nonfinite; continue; }
+                const double difference = std::abs(value - known[t][i]);
+                error += difference * difference, norm += known[t][i] * known[t][i];
+                largest = std::max(largest, difference);
+            }
+            if (norm > 0) {
+                relative = std::max(relative, std::sqrt(error / norm));
+                peak     = std::max(peak, largest / std::sqrt(norm / static_cast<double>(known[t].size())));
+            }
+        }
+        const Criterion& limit = criteria[tensor];
+        const bool pass = !wrong_scores && !wrong_picks && !nonfinite && relative <= limit.relative && peak <= limit.peak;
+        std::cout << "attention INT8 " << (tensor ? "tensor" : "FP32") << (ties ? " ties" : "") << ", rows " << first_count
+                  << "+" << tokens << ": index scores off " << wrong_scores << " (largest error " << score_error
+                  << "), wrong picks " << wrong_picks << ", non-finite outputs " << nonfinite << ", worst token relative L2 "
+                  << relative << ", largest error / RMS " << peak << (pass ? "" : " FAIL") << '\n';
+        ok = pass && ok;
+    }
+    return ok;
+}
+
+bool check_int8_caches(std::mt19937_64& rng) {
+    bool ok = true;
+    for (const int dim : {128, 256}) {
+        for (const int rows : {1, 71}) { ok = check_int8_codec(dim, rows, rng) && ok; }
+    }
+    // One row, partial tiles, both sides of the index threshold, a batch across it, long context.
+    const int shapes[][2] = {{1, 1}, {1, 70}, {2047, 1}, {2048, 1}, {2049, 1}, {2049, 9}, {2040, 20}, {30000, 64}};
+    for (const auto& shape : shapes) { ok = check_attention_int8(shape[0], shape[1], rng) && ok; }
+    return check_attention_int8(4099, 3, rng, true) && ok;
+}
+
 bool check_conv_history(int tokens, int kernel, std::mt19937_64& rng) {
     constexpr int channels = 259;
     const int history_size = (kernel - 1) * channels;
@@ -568,6 +874,15 @@ int main(int argc, char** argv) try {
     const Format q2k{"Q2_K", QType::GGUF_Q2_K, 256, 84, {80, 82}, kernels::matvec_q2_k};
     std::mt19937_64 rng(20261219);
     bool ok = true;
+    std::mt19937_64 int8_rng(20261221); // its own stream: the other checks keep their data
+    const std::string only = argc > 2 ? argv[2] : "";
+    if (only == "int8" || only == "int8-long") {
+        // int8-long: the last rows of Flash's full context.
+        ok = only == "int8" ? check_int8_caches(int8_rng) : check_attention_int8(262141, 4, int8_rng);
+        std::cout << (ok ? "PASS" : "FAIL") << ": Mistral 5 INT8 caches\n";
+        return ok ? 0 : 1;
+    }
+    ok = check_int8_caches(int8_rng) && ok;
     // Flash: square projections, mixer keys, hidden up/down, latent maps, a slice of the head,
     // and an odd block count (falls back to one warp per row).
     const int shapes[][2] = {{5632, 5632}, {768, 5632}, {7168, 5632}, {5632, 7168}, {1536, 5632},

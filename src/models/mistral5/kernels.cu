@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 
 namespace infernix::models::mistral5::kernels {
 namespace {
@@ -223,6 +224,39 @@ __global__ void gdp_update_kernel(GdpGeometry g, float* state, const float* q, c
 
 __device__ inline float as_float(float value) { return value; }
 __device__ inline float as_float(__half value) { return __half2float(value); }
+__device__ inline float as_float(signed char value) { return static_cast<float>(value); }
+
+// INT8 cache rows hold `dim` codes and then the row's FP32 scale: value d is code[d] * scale.
+// The batched kernels sum over the codes and apply the scale once per row.
+template <typename T>
+inline constexpr bool kInt8Rows = std::is_same_v<T, signed char>;
+// Elements of T from one cache row to the next.
+template <typename T>
+__device__ __forceinline__ long long row_stride(int dim) {
+    return kInt8Rows<T> ? dim + static_cast<int>(sizeof(float)) : dim;
+}
+__device__ __forceinline__ float row_scale(const signed char* row, int dim) {
+    return *reinterpret_cast<const float*>(row + dim);
+}
+
+// One block per row: scale = max |x| / 127, codes = x / scale to nearest (ties to even). A row with
+// a NaN or an infinity gets zero codes and a NaN scale: as a key or value it reads as NaN, and its
+// index score is 0, the ReLU's answer to a NaN in the other formats too.
+__global__ void store_int8_kernel(const float* x, signed char* out, int dim) {
+    __shared__ double shared[kThreads];
+    const int d       = threadIdx.x;
+    const float value = d < dim ? x[static_cast<long long>(blockIdx.x) * dim + d] : 0.0F;
+    const float size  = fabsf(value);
+    const double most = block_max(shared, size < INFINITY ? size : INFINITY); // NaN compares false
+    const bool finite = most < INFINITY;
+    const float scale = finite ? static_cast<float>(most / 127.0) : __uint_as_float(0x7FC00000U);
+    signed char* row  = out + static_cast<long long>(blockIdx.x) * row_stride<signed char>(dim);
+    if (d == 0) { *reinterpret_cast<float*>(row + dim) = scale; }
+    if (d < dim) {
+        const int code = finite && scale > 0.0F ? __float2int_rn(value / scale) : 0;
+        row[d]         = static_cast<signed char>(max(-127, min(127, code)));
+    }
+}
 
 __global__ void store_half_kernel(const float* x, __half* out, int count) {
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1365,6 +1399,14 @@ void store_half(const float* x, void* out, int count, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+void store_int8(const float* x, void* out, int dim, int rows, cudaStream_t stream) {
+    if ((dim != 128 && dim != 256) || rows < 1 || reinterpret_cast<std::uintptr_t>(out) % alignof(float)) {
+        throw std::invalid_argument("mistral5 store_int8: rows of 128 or 256 values, 4-byte aligned output");
+    }
+    store_int8_kernel<<<rows, kThreads, 0, stream>>>(x, static_cast<signed char*>(out), dim);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 namespace {
 
 constexpr int kMaxBatchHeads = 32;
@@ -1389,12 +1431,16 @@ __global__ void index_scores_batch_kernel(const float* queries, const T* keys, c
     __syncthreads();
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= count) { return; }
-    const T* key = keys + static_cast<long long>(row) * dim;
+    const T* key = keys + row * row_stride<T>(dim);
     float dot[kMaxBatchHeads];
     for (int head = 0; head < heads; ++head) { dot[head] = 0.0F; }
     for (int d = 0; d < dim; ++d) {
         const float value = as_float(key[d]);
         for (int head = 0; head < heads; ++head) { dot[head] += q[head * dim + d] * value; }
+    }
+    if constexpr (kInt8Rows<T>) {
+        const float unit = row_scale(key, dim);
+        for (int head = 0; head < heads; ++head) { dot[head] *= unit; }
     }
     float score = 0.0F;
     for (int head = 0; head < heads; ++head) {
@@ -1494,12 +1540,16 @@ __global__ void attention_scores_batch_kernel(const float* queries, const T* key
     __syncthreads();
     const int index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= used) { return; }
-    const T* key = keys + static_cast<long long>(selected[static_cast<long long>(token) * top_k + index]) * key_dim;
+    const T* key = keys + selected[static_cast<long long>(token) * top_k + index] * row_stride<T>(key_dim);
     float dot[kMaxBatchHeads];
     for (int head = 0; head < heads; ++head) { dot[head] = 0.0F; }
     for (int d = 0; d < key_dim; ++d) {
         const float value = as_float(key[d]);
         for (int head = 0; head < heads; ++head) { dot[head] += q[head * key_dim + d] * value; }
+    }
+    if constexpr (kInt8Rows<T>) {
+        const float unit = row_scale(key, key_dim);
+        for (int head = 0; head < heads; ++head) { dot[head] *= unit; }
     }
     for (int head = 0; head < heads; ++head) {
         scores[(static_cast<long long>(token) * heads + head) * top_k + index] = dot[head] * scale;
@@ -1543,12 +1593,15 @@ __global__ void attention_mix_batch_kernel(const float* weights, const T* values
         for (int i = threadIdx.x; i < heads * kTile; i += blockDim.x) {
             const int head = i / kTile, r = i % kTile;
             w[i] = r < tile ? weight[static_cast<long long>(head) * top_k + base + r] : 0.0F;
+            if constexpr (kInt8Rows<T>) { // the row's scale joins its weight: the sums below run over codes
+                if (r < tile) { w[i] *= row_scale(values + pick[base + r] * row_stride<T>(value_dim), value_dim); }
+            }
         }
         if (static_cast<int>(threadIdx.x) < kTile) { rows[threadIdx.x] = threadIdx.x < tile ? pick[base + threadIdx.x] : 0; }
         __syncthreads();
         if (d < value_dim) {
             for (int r = 0; r < tile; ++r) {
-                const float value = as_float(values[static_cast<long long>(rows[r]) * value_dim + d]);
+                const float value = as_float(values[rows[r] * row_stride<T>(value_dim) + d]);
                 for (int head = 0; head < heads; ++head) { sum[head] += w[head * kTile + r] * value; }
             }
         }
@@ -1577,6 +1630,15 @@ __device__ __forceinline__ void load_half32(const float* p, bool ok, uint4 (&out
         const float4 v = ok ? __ldg(reinterpret_cast<const float4*>(p) + 2 * i + 1) : make_float4(0.F, 0.F, 0.F, 0.F);
         out[i] = make_uint4(h2_bits(__floats2half2_rn(u.x, u.y)), h2_bits(__floats2half2_rn(u.z, u.w)),
                             h2_bits(__floats2half2_rn(v.x, v.y)), h2_bits(__floats2half2_rn(v.z, v.w)));
+    }
+}
+// 32 INT8 codes, exact in binary16 and without their row's scale. p is 4-byte aligned.
+__device__ __forceinline__ void load_half32(const signed char* p, bool ok, uint4 (&out)[4]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint2 u = i8x4_h(ok ? __ldg(reinterpret_cast<const unsigned*>(p) + 2 * i) : 0U);
+        const uint2 v = i8x4_h(ok ? __ldg(reinterpret_cast<const unsigned*>(p) + 2 * i + 1) : 0U);
+        out[i]        = make_uint4(u.x, u.y, v.x, v.y);
     }
 }
 __device__ __forceinline__ float cache_value(const __half* p) { return __half2float(*p); }
@@ -1691,14 +1753,18 @@ __global__ void __launch_bounds__(128) attention_scores_tc_kernel(const float* q
                                                                   float* scores) {
     __shared__ __align__(16) __half sa[64 * kQ8Ld];
     __shared__ __align__(16) __half sb[32 * kQ8Ld];
+    __shared__ float units[64]; // INT8 rows only: the scale of each row of the tile
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 1, wn = warp & 1;
     const int token = blockIdx.y, used = min(first_count + token, top_k), r0 = blockIdx.x * 64;
     if (r0 >= used) { return; }
     const int lr = tid >> 1, lh = tid & 1;
     const bool row_ok = r0 + lr < used, col_ok = lr < heads;
     const long long key_row = row_ok ? selected[static_cast<long long>(token) * top_k + r0 + lr] : 0;
-    const T* krow           = keys + key_row * key_dim + lh * 32;
+    const T* krow           = keys + key_row * row_stride<T>(key_dim) + lh * 32;
     const float* qrow       = queries + (static_cast<long long>(token) * heads + (col_ok ? lr : 0)) * key_dim + lh * 32;
+    if constexpr (kInt8Rows<T>) { // read after the barriers of the loop below
+        if (lh == 0) { units[lr] = row_ok ? row_scale(krow, key_dim) : 0.0F; }
+    }
     float acc[2][2][4];
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
@@ -1742,7 +1808,9 @@ __global__ void __launch_bounds__(128) attention_scores_tc_kernel(const float* q
             for (int e = 0; e < 4; ++e) {
                 const int row = r0 + wm * 32 + mi * 16 + gq + (e >= 2 ? 8 : 0), head = wn * 16 + ni * 8 + 2 * tq + (e & 1);
                 if (row < used && head < heads) {
-                    scores[(static_cast<long long>(token) * heads + head) * top_k + row] = acc[mi][ni][e] * scale;
+                    float dot = acc[mi][ni][e];
+                    if constexpr (kInt8Rows<T>) { dot *= units[row - r0]; }
+                    scores[(static_cast<long long>(token) * heads + head) * top_k + row] = dot * scale;
                 }
             }
         }
@@ -1785,9 +1853,20 @@ __global__ void __launch_bounds__(128) attention_mix_tc_kernel(const float* weig
                 target[i] = __floats2half2_rn(u, v);
             }
             const bool ok = k0 + r < used;
-            const T* row  = values + static_cast<long long>(ok ? pick[k0 + r] : 0) * value_dim;
-            for (int d = part * 128; d < part * 128 + 128; ++d) {
-                sb[d * kQ8Ld + r] = __float2half_rn(ok && d < value_dim ? cache_value(row + d) : 0.0F);
+            const T* row  = values + (ok ? pick[k0 + r] : 0) * row_stride<T>(value_dim);
+            if constexpr (kInt8Rows<T>) { // value_dim == 256: code * scale, rounded once to binary16
+                const float unit = ok ? row_scale(row, value_dim) : 0.0F;
+                for (int d = part * 128; d < part * 128 + 128; d += 4) {
+                    const unsigned codes = ok ? __ldg(reinterpret_cast<const unsigned*>(row + d)) : 0U;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        sb[(d + i) * kQ8Ld + r] = __float2half_rn(sbyte_exact(codes, i) * unit);
+                    }
+                }
+            } else {
+                for (int d = part * 128; d < part * 128 + 128; ++d) {
+                    sb[d * kQ8Ld + r] = __float2half_rn(ok && d < value_dim ? cache_value(row + d) : 0.0F);
+                }
             }
         }
         __syncthreads();
@@ -1830,12 +1909,17 @@ __global__ void __launch_bounds__(128) attention_mix_tc_kernel(const float* weig
 } // namespace
 
 void attention_tokens(const AttentionBatch& a, cudaStream_t stream) {
+    if (a.int8 && (a.half || a.heads != 32 || a.key_dim != 256 || a.value_dim != 256 || a.index_heads != 8 ||
+                   a.index_dim != 128)) {
+        throw std::invalid_argument("mistral5 attention: INT8 caches need Flash's geometry and exclude FP16 ones");
+    }
     if (a.heads > kMaxBatchHeads || a.index_heads > kMaxBatchHeads) {
         throw std::runtime_error("mistral5 attention: more heads than the batched kernels hold");
     }
     const int last = a.first_count + a.tokens - 1;
     const bool tensor = a.tensor && a.key_dim % 64 == 0 && a.value_dim <= 256 && a.top_k % 4 == 0;
-    // The tensor index needs FP16 caches: rounding FP32 keys would move picks.
+    // The tensor index needs FP16 caches: rounding FP32 keys would move picks. INT8 caches keep the
+    // FP32 index kernel, whose top-k is the one of the decoded rows in FP32 sums.
     if (last > a.top_k && tensor && a.half && a.index_heads == 8 && a.index_dim % 64 == 0) {
         const dim3 grid((last + 63) / 64, (a.tokens + 7) / 8);
         if (a.half) {
@@ -1851,7 +1935,11 @@ void attention_tokens(const AttentionBatch& a, cudaStream_t stream) {
     } else if (last > a.top_k) {
         const dim3 grid(blocks_for(last), a.tokens);
         const std::size_t shared = static_cast<std::size_t>(a.index_heads) * (a.index_dim + 1) * sizeof(float);
-        if (a.half) {
+        if (a.int8) {
+            index_scores_batch_kernel<signed char><<<grid, kThreads, shared, stream>>>(
+                a.index_queries, static_cast<const signed char*>(a.index_keys), a.index_weights, a.index_heads,
+                a.index_dim, a.first_count, a.index_scale, a.index_scores, a.index_pitch);
+        } else if (a.half) {
             index_scores_batch_kernel<__half><<<grid, kThreads, shared, stream>>>(
                 a.index_queries, static_cast<const __half*>(a.index_keys), a.index_weights, a.index_heads, a.index_dim,
                 a.first_count, a.index_scale, a.index_scores, a.index_pitch);
@@ -1867,7 +1955,11 @@ void attention_tokens(const AttentionBatch& a, cudaStream_t stream) {
     const int used = last < a.top_k ? last : a.top_k;
     if (tensor) {
         const dim3 tiles((used + 63) / 64, a.tokens);
-        if (a.half) {
+        if (a.int8) {
+            attention_scores_tc_kernel<signed char><<<tiles, 128, 0, stream>>>(
+                a.queries, static_cast<const signed char*>(a.keys), a.selected, a.top_k, a.first_count, a.heads,
+                a.key_dim, a.scale, a.scores);
+        } else if (a.half) {
             attention_scores_tc_kernel<__half><<<tiles, 128, 0, stream>>>(
                 a.queries, static_cast<const __half*>(a.keys), a.selected, a.top_k, a.first_count, a.heads, a.key_dim,
                 a.scale, a.scores);
@@ -1880,7 +1972,11 @@ void attention_tokens(const AttentionBatch& a, cudaStream_t stream) {
         attention_normalize_kernel<<<dim3(a.heads, a.tokens), kThreads, 0, stream>>>(a.scores, a.top_k, a.first_count,
                                                                                     a.heads);
         CUDA_CHECK(cudaGetLastError());
-        if (a.half) {
+        if (a.int8) {
+            attention_mix_tc_kernel<signed char><<<a.tokens, 128, 0, stream>>>(
+                a.scores, static_cast<const signed char*>(a.values), a.selected, a.top_k, a.first_count, a.heads,
+                a.value_dim, a.out);
+        } else if (a.half) {
             attention_mix_tc_kernel<__half><<<a.tokens, 128, 0, stream>>>(
                 a.scores, static_cast<const __half*>(a.values), a.selected, a.top_k, a.first_count, a.heads, a.value_dim,
                 a.out);
@@ -1894,7 +1990,11 @@ void attention_tokens(const AttentionBatch& a, cudaStream_t stream) {
     }
     const dim3 score_grid(blocks_for(used), a.tokens);
     const std::size_t shared = static_cast<std::size_t>(a.heads) * a.key_dim * sizeof(float);
-    if (a.half) {
+    if (a.int8) {
+        attention_scores_batch_kernel<signed char><<<score_grid, kThreads, shared, stream>>>(
+            a.queries, static_cast<const signed char*>(a.keys), a.selected, a.top_k, a.first_count, a.heads, a.key_dim,
+            a.scale, a.scores);
+    } else if (a.half) {
         attention_scores_batch_kernel<__half><<<score_grid, kThreads, shared, stream>>>(
             a.queries, static_cast<const __half*>(a.keys), a.selected, a.top_k, a.first_count, a.heads, a.key_dim,
             a.scale, a.scores);
@@ -1907,7 +2007,11 @@ void attention_tokens(const AttentionBatch& a, cudaStream_t stream) {
     attention_normalize_kernel<<<dim3(a.heads, a.tokens), kThreads, 0, stream>>>(a.scores, a.top_k, a.first_count, a.heads);
     CUDA_CHECK(cudaGetLastError());
     const dim3 mix_grid(blocks_for(a.value_dim), a.tokens);
-    if (a.half) {
+    if (a.int8) {
+        attention_mix_batch_kernel<signed char><<<mix_grid, kThreads, 0, stream>>>(
+            a.scores, static_cast<const signed char*>(a.values), a.selected, a.top_k, a.first_count, a.heads,
+            a.value_dim, a.out);
+    } else if (a.half) {
         attention_mix_batch_kernel<__half><<<mix_grid, kThreads, 0, stream>>>(
             a.scores, static_cast<const __half*>(a.values), a.selected, a.top_k, a.first_count, a.heads, a.value_dim, a.out);
     } else {

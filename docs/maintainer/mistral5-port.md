@@ -1306,3 +1306,22 @@ Even pricing a wide verification at one average serial step gives only
 measurement or a bound on learned drafts. Defer a history-only wide
 verifier. A 40 tok/s result at the same per-pass cost would require
 over 3.06 tokens per pass, or a substantial reduction in pass latency.
+
+### Optional INT8 caches and temporary expert slots
+
+The Flash runner accepts `--int8-caches` instead of `--half-caches`.
+Each cache row stores signed bytes and one FP32 scale. This is a lossy
+choice and is off by default. `--kv-experts N` permits up to N extra
+GPU experts per device in unused contiguous KV rows. Enable the host tier and disable per-token exchanges
+with `--host-experts --warm 0`. Host copies remain available.
+The placement is ranked at load and retirement is monotonic. Reserve
+the complete comparison interval before comparing speculative trials.
+Reset and prefix restore do not refill retired slots.
+
+On the two-device Windows test machine the kernel test modes `int8` and
+`int8-long` passed on both devices, including the last four rows at
+262144 capacity. On device 1 the long tensor test measured worst
+relative L2 0.000357 against FP64 on the decoded rows, with no incorrect
+index selections. Program test mode `kv` passed on both mini fixtures,
+including parallel prefill and context overflow. The full 422B checkpoint
+has not been timed or quality-qualified with these options.

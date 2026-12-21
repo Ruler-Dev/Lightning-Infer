@@ -2,7 +2,8 @@
 //   infernix_mistral5_run <model.infernix> --user TEXT [--system TEXT] [--effort none|low|high|max]
 //       [--max-tokens N] [--raw] [--split BLOCK] [--context N] [--cache-gib G0[,G1]]
 //       [--check FILE] [--cpu-experts] [--cpu-workers N] [--host-experts]
-//       [--user-file PATH] [--routes-out FILE] [--placement FILE] [--half-caches]
+//       [--user-file PATH] [--routes-out FILE] [--placement FILE] [--half-caches | --int8-caches]
+//       [--kv-experts N]
 // --bench-span N (repeatable): interleave --repeat trials per span before the ordinary run.
 // --decode-mode M (repeatable, default 27 for --host-experts, 0 otherwise): mask 1 overlap CPU, 2 pinned router and partial sort,
 // 4 four-row Q8 tiles, 8 overlap first-segment promotions, 16 grouped device experts. Multiple modes alternate order with fixed expert placement.
@@ -14,6 +15,11 @@
 // in place of colder ones.
 // --prefill-tokens N: the prompt is advanced N tokens per pass (batched prefill) instead of one.
 // --half-caches keeps the attention caches as FP16 rows (half the device memory per context row).
+// --int8-caches keeps keys, values and index keys as INT8 rows with one scale each (about a quarter).
+// --kv-experts N: with --host-experts and --warm 0, up to N more experts per device in attention cache
+// rows the context has not reached. Once it does, they run from RAM for the rest of the process, also
+// after a reset. Repeated trials (--repeat, --bench-span, --decode-repeat) first give up the slots of
+// their whole turn, so every trial of a prompt has the same placement.
 // --user and --user-file may repeat: the prompts run one after another from an empty context.
 // --host-experts: static residency (devices + process RAM). --placement names a route-count file
 // whose most routed experts go on the devices; --routes-out adds this run's counts to a file
@@ -63,7 +69,8 @@ int main(int argc, char** argv) try {
     std::string system, check, routes_out, placement;
     ReasoningEffort effort = ReasoningEffort::None;
     int max_tokens = 32;
-    bool half_caches = false;
+    bool half_caches = false, int8_caches = false;
+    std::uint32_t kv_experts = 0;
     bool raw = false, cpu_experts = false, profile = false, generic = false, prefetch = false, host = false, serial_segments = false;
     double pin_gib = 0;
     int repeat = 1, decode_repeat = 1;
@@ -96,6 +103,15 @@ int main(int argc, char** argv) try {
         else if (flag == "--max-tokens") { max_tokens = std::stoi(value()); }
         else if (flag == "--raw") { raw = true; }
         else if (flag == "--half-caches") { half_caches = true; }
+        else if (flag == "--int8-caches") { int8_caches = true; }
+        else if (flag == "--kv-experts") {
+            const std::string text = value();
+            // stoull would accept a sign and wrap it into a huge limit.
+            if (text.empty() || text.size() > 9 || text.find_first_not_of("0123456789") != std::string::npos) {
+                throw std::invalid_argument("--kv-experts needs a slot count per device, 0 to 999999999");
+            }
+            kv_experts = static_cast<std::uint32_t>(std::stoul(text));
+        }
         else if (flag == "--warm") { warm = static_cast<unsigned>(std::stoul(value())); }
         else if (flag == "--prefill-tokens") { batch = static_cast<unsigned>(std::stoul(value())); }
         else if (flag == "--exact-prefill") { exact_prefill = true; }
@@ -126,6 +142,9 @@ int main(int argc, char** argv) try {
                    : name == "max" ? ReasoningEffort::Max : ReasoningEffort::High;
         } else { throw std::runtime_error("unknown option " + flag); }
     }
+    // Program checks these too, but only after the dense weights are loaded.
+    if (half_caches && int8_caches) { throw std::invalid_argument("--half-caches and --int8-caches exclude each other"); }
+    if (kv_experts && (!host || warm)) { throw std::invalid_argument("--kv-experts requires --host-experts and --warm 0"); }
     // Explicit mode 0 keeps the serial CPU/router path for comparisons.
     if (modes.empty()) { modes.push_back(host ? 27 : 0); }
     if (std::any_of(modes.begin(), modes.end(), [](int mode) { return mode < 0 || mode > 1023; }) ||
@@ -176,6 +195,8 @@ int main(int argc, char** argv) try {
                   << static_cast<double>(free_bytes) / (1ULL << 30) << " GiB free\n";
     }
     options.half_caches = half_caches;
+    options.int8_caches = int8_caches;
+    options.kv_expert_slots = kv_experts;
     options.expert_swaps_per_token = warm;
     options.prefill_tokens = batch;
     options.tensor_prefill = !exact_prefill;
@@ -202,8 +223,12 @@ int main(int argc, char** argv) try {
         options.expert_priority = std::move(keys);
     }
     Program program(model, devices, options);
-    std::cerr << "context " << context << " rows (" << (half_caches ? "FP16" : "FP32") << " caches), expert cache "
+    std::cerr << "context " << context << " rows (" << (int8_caches ? "INT8" : half_caches ? "FP16" : "FP32") << " caches), expert cache "
               << static_cast<double>(program.counters().device_cache_bytes) / (1ULL << 30) << " GiB on the devices\n";
+    if (kv_experts) {
+        std::cerr << "KV expert slots: " << program.counters().borrowed_slots << " borrowed in all, at most " << kv_experts
+                  << " per device (part of the expert cache above)\n";
+    }
     if (host) {
         const auto& made = program.counters();
         std::cerr << "expert residency: " << static_cast<double>(made.device_expert_bytes) / (1ULL << 30)
@@ -280,6 +305,19 @@ int main(int argc, char** argv) try {
             add(ChatRole::User, user);
             prompt = frontend::render_chat(tekken, chat, {.reasoning_effort = effort}).ids;
         }
+        // Retired KV slots are not lent again, so without this the first trial alone would run with
+        // them. The turn writes the prompt and at most max_tokens - 1 generated rows. A turn past
+        // the context still fails in the forward that needs the missing row, not here.
+        const bool trials_compared = repeat > 1 || decode_repeat > 1;
+        const std::size_t borrowed_before = program.counters().borrowed_slots;
+        if (kv_experts && trials_compared) {
+            const std::size_t turn = prompt.size() + static_cast<std::size_t>(std::max(max_tokens, 1)) - 1;
+            const std::size_t rows = std::min<std::size_t>(turn, context);
+            program.reserve_rows(rows);
+            std::cerr << "KV expert slots: " << rows << " rows reserved for the trials, borrowed " << borrowed_before
+                      << " -> " << program.counters().borrowed_slots << '\n';
+        }
+        const std::size_t borrowed_reserved = program.counters().borrowed_slots;
         if (!bench_spans.empty()) {
             std::vector<std::vector<double>> rates(bench_spans.size());
             for (int run = 0; run < repeat; ++run) {
@@ -399,6 +437,13 @@ int main(int argc, char** argv) try {
             else if (generated != first_generation) { identical = false; }
         }
         std::cout << tekken.decode(first_generation, false) << '\n';
+        if (kv_experts) {
+            const std::size_t borrowed = program.counters().borrowed_slots;
+            std::cerr << "KV expert slots: borrowed " << borrowed_before << " before this prompt, " << borrowed << " after\n";
+            if (trials_compared && borrowed != borrowed_reserved) {
+                throw std::logic_error("KV expert slots were taken back between compared trials");
+            }
+        }
         for (std::size_t i = 0; decode_repeat > 1 && i < modes.size(); ++i) {
             auto& rates = trials[i];
             std::sort(rates.begin(), rates.end());

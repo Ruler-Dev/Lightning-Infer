@@ -7,6 +7,7 @@
 #endif
 
 #include "core/device_guard.h"
+#include "core/kv_expert_slots.h"
 #include "core/read_only_file.h"
 #include "models/mistral5/cpu/expert.h"
 #include "models/mistral5/kernels.h"
@@ -223,13 +224,17 @@ struct Program::Impl {
         DeviceBuffer gather;                                           // token starts, then pair lists
         DeviceBuffer transient;                                        // host experts uploaded for one block
         std::vector<ResidentExpert> transient_entries;
-        DeviceBuffer row_key, row_value, row_index; // one cache row in FP32, before it is stored as FP16
+        DeviceBuffer row_key, row_value, row_index; // new cache rows in FP32, before they are stored as FP16 or INT8
         DeviceBuffer scores, scratch, selected, logits;
         std::list<std::pair<std::uint64_t, ResidentExpert>> cache; // most recent first
         std::map<std::uint64_t, std::list<std::pair<std::uint64_t, ResidentExpert>>::iterator> cached;
         std::uint64_t cache_bytes = 0, cache_budget = 0;
         // One allocation cut into equal expert slots: per-expert cudaMalloc wastes VRAM.
         DeviceBuffer pool;
+        // Slots [0, permanent_slots) lie in the pool. Slot permanent_slots + i is kv_slots[i], in
+        // attention cache rows that hold no context yet; its expert keeps a copy in host RAM.
+        std::size_t permanent_slots = 0;
+        std::vector<KvExpertSlot> kv_slots;
         std::vector<std::size_t> free_slots;
         // Static residency: the expert each slot holds ((block << 32) | id) and the slot's weights.
         std::vector<std::uint64_t> slot_owner;
@@ -247,8 +252,9 @@ struct Program::Impl {
     std::vector<ReadOnlyFile> files;
     // Static residency: every routed expert is either in a device slot of its block's segment
     // (place[block][expert] = slot >= 0) or in a host frame in process RAM (place = -1 - frame;
-    // a frame holds the up matrix then the down matrix as stored). Device slots and host frames
-    // together hold each expert exactly once, so warming an expert is an exchange.
+    // a frame holds the up matrix then the down matrix as stored). Permanent device slots and host
+    // frames together hold each expert exactly once, so warming an expert is an exchange. An
+    // expert in a borrowed KV slot also owns the host frame it falls back to (KvExpertSlot::backup).
     static constexpr std::uint32_t kFramesPerChunk = 128;
     static constexpr std::size_t kTransientFrames  = 64;
     std::vector<std::byte*> host_chunks;
@@ -291,6 +297,7 @@ struct Program::Impl {
         return host_chunks[frame / kFramesPerChunk] + std::uint64_t{frame % kFramesPerChunk} * (frame_up + frame_down);
     }
     std::byte* slot_base(const Segment& s, std::size_t slot) const {
+        if (slot >= s.permanent_slots) { return s.kv_slots.at(slot - s.permanent_slots).address; }
         return static_cast<std::byte*>(s.pool.p) + slot * slot_bytes();
     }
 
@@ -361,6 +368,13 @@ struct Program::Impl {
                 }
             }
         }
+        for (Segment& s : segments) {
+            for (std::size_t index = 0; index < s.kv_slots.size(); ++index) {
+                if (s.slot_owner[s.permanent_slots + index] != ~0ULL) {
+                    s.kv_slots[index].backup = -1 - static_cast<std::int32_t>(frames++);
+                }
+            }
+        }
         if (frames && !cpu_ok) {
             throw std::runtime_error("Mistral 5 Program: experts the CPU cannot read do not fit the device cache");
         }
@@ -401,11 +415,15 @@ struct Program::Impl {
                     const StoredMatrix stored = matrix(id);
                     const std::byte* source   = temp + (stored.offset - begin);
                     const std::int32_t at     = place[job.block][id];
+                    std::int32_t host         = at;
                     if (at >= 0) {
-                        CUDA_CHECK(cudaMemcpy(slot_base(s, static_cast<std::size_t>(at)) + (job.which ? up_bytes() : 0),
+                        const auto slot = static_cast<std::size_t>(at);
+                        CUDA_CHECK(cudaMemcpy(slot_base(s, slot) + (job.which ? up_bytes() : 0),
                                               source, stored.bytes, cudaMemcpyHostToDevice));
-                    } else {
-                        std::memcpy(host_frame(at) + (job.which ? frame_up : 0), source, stored.bytes);
+                        if (slot >= s.permanent_slots) { host = s.kv_slots[slot - s.permanent_slots].backup; }
+                    }
+                    if (host < 0) {
+                        std::memcpy(host_frame(host) + (job.which ? frame_up : 0), source, stored.bytes);
                     }
                 }
             }
@@ -416,6 +434,12 @@ struct Program::Impl {
         work();
         for (auto& thread : pool) { thread.join(); }
         if (failed) { throw std::runtime_error("Mistral 5 Program: short read of an expert stack"); }
+        // A copy from pageable memory may return before its DMA ends: none may land in a KV row later.
+        for (Segment& s : segments) {
+            if (s.kv_slots.empty()) { continue; }
+            const DeviceGuard guard(s.device);
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
         // Every expert has the same storage, so a slot's weights describe whichever expert it holds.
         for (Segment& s : segments) {
             for (std::size_t slot = 0; slot < s.entries.size(); ++slot) {
@@ -476,7 +500,8 @@ struct Program::Impl {
                 if (place[b][id] < 0 && heat[b * experts + id] > 2.0F) { incoming.push_back((b << 32) | id); }
             }
         }
-        for (std::size_t slot = 0; slot < s.slot_owner.size(); ++slot) {
+        // Borrowed KV slots take no part: their experts must match their host backups.
+        for (std::size_t slot = 0; slot < s.permanent_slots; ++slot) {
             if (s.slot_owner[slot] != ~0ULL) { outgoing.push_back(slot); }
         }
         const auto score = [&](std::uint64_t key) { return heat[(key >> 32) * experts + std::uint32_t(key)]; };
@@ -544,7 +569,7 @@ struct Program::Impl {
             }
             if (best == ~0ULL) { return; }
             std::size_t coldest = s.slot_owner.size();
-            for (std::size_t slot = 0; slot < s.slot_owner.size(); ++slot) {
+            for (std::size_t slot = 0; slot < s.permanent_slots; ++slot) { // never a borrowed KV slot
                 if (s.slot_owner[slot] == ~0ULL) { continue; }
                 if (coldest == s.slot_owner.size() || heat_of(s.slot_owner[slot]) < heat_of(s.slot_owner[coldest])) {
                     coldest = slot;
@@ -581,6 +606,13 @@ struct Program::Impl {
     Impl(const Model& model_, std::span<DeviceContext* const> devices, ProgramOptions options_)
         : model(model_), c(model_.config()), options(options_), capacity(std::max<std::uint32_t>(1, options_.prefill_tokens)) {
         span_cap = std::max<std::size_t>(capacity, options.span_tokens);
+        if (options.kv_expert_slots && (!options.host_experts || options.expert_swaps_per_token)) {
+            throw std::invalid_argument("KV expert slots require host_experts without per-token expert swaps");
+        }
+        if (options.int8_caches && (options.half_caches || c.attention.heads != 32 || c.attention.key_length != 256 ||
+                                    c.attention.value_length != 256 || c.index.heads != 8 || c.index.head_dim != 128)) {
+            throw std::invalid_argument("INT8 caches require Flash's attention geometry and exclude half_caches");
+        }
         if (devices.size() != model.segments().size()) {
             throw std::invalid_argument("Mistral 5 Program: one device context per model segment");
         }
@@ -655,12 +687,12 @@ struct Program::Impl {
                         b.after_first = DeviceBuffer(b.state.bytes + b.query_history.bytes + b.key_history.bytes + b.value_history.bytes);
                     }
                 } else if (c.blocks[block].mixer == Mixer::Attention) {
-                    // Rows are FP32, or FP16 (half the bytes) with half_caches.
-                    const std::size_t rows = options.half_caches ? (std::size_t{options.max_context} + 1) / 2
-                                                                 : options.max_context;
-                    b.keys       = zeroed(rows * c.attention.key_length);
-                    b.values     = zeroed(rows * c.attention.value_length);
-                    b.index_keys = zeroed(rows * c.index.head_dim);
+                    const auto cache = [&](std::size_t length) {
+                        return zeroed((options.max_context * cache_stride(length) + sizeof(float) - 1) / sizeof(float));
+                    };
+                    b.keys       = cache(c.attention.key_length);
+                    b.values     = cache(c.attention.value_length);
+                    b.index_keys = cache(c.index.head_dim);
                 }
             }
             // The expert cache comes last, so "all free" sees what the context already took.
@@ -704,6 +736,24 @@ struct Program::Impl {
                     slots = options.fixed_slots[index];
                 }
                 if (slots) { s.pool = DeviceBuffer(slots * slot_bytes()); }
+                s.permanent_slots = slots;
+                if (options.kv_expert_slots) {
+                    for (std::uint32_t block = range.begin; block < range.end; ++block) {
+                        BlockState& b = blocks[block];
+                        if (!b.keys.p) { continue; }
+                        const auto lend = [&](DeviceBuffer& cache, std::size_t length) {
+                            append_kv_slots(s.kv_slots, static_cast<std::byte*>(cache.p), cache.bytes,
+                                            cache_stride(length), slot_bytes());
+                        };
+                        lend(b.keys, c.attention.key_length);
+                        lend(b.values, c.attention.value_length);
+                        lend(b.index_keys, c.index.head_dim);
+                    }
+                    // The longest-lived ranges come first and, after the pool, take the most wanted experts.
+                    rank_kv_slots(s.kv_slots, options.kv_expert_slots);
+                    slots += s.kv_slots.size();
+                    P().counters.borrowed_slots += s.kv_slots.size();
+                }
                 for (std::size_t slot = slots; slot-- > 0;) { s.free_slots.push_back(slot); }
                 P().counters.device_cache_bytes += slots * slot_bytes();
             }
@@ -726,6 +776,35 @@ struct Program::Impl {
     std::uint64_t heat_tokens = 0, prefix_heat_tokens = 0;
     bool prefix_valid = false;
     std::uint32_t prefix_position = 0;
+
+    // Bytes of one attention cache row: FP32, FP16, or signed bytes followed by an FP32 scale.
+    std::size_t cache_stride(std::size_t length) const {
+        if (options.int8_caches) { return length + sizeof(float); }
+        return length * (options.half_caches ? 2 : sizeof(float));
+    }
+
+    // Takes back the borrowed slots that reach into rows [0, rows). Runs on the calling thread
+    // between forwards: no other thread is reading `place`, `entries` or the CPU lane's views.
+    void reserve_rows(std::size_t rows) {
+        if (rows > options.max_context) { throw std::out_of_range("Mistral 5 Program: reservation exceeds the context"); }
+        for (Segment& s : segments) {
+            if (s.kv_slots.empty() || rows <= s.kv_slots.back().safe_rows) { continue; }
+            const DeviceGuard guard(s.device);
+            // Kernels queued earlier (also by a forward that threw) may still read these experts.
+            CUDA_CHECK(cudaStreamSynchronize(s.stream));
+            reserve_kv_rows(s.kv_slots, rows, [&](const KvExpertSlot& slot) {
+                const std::uint64_t key = s.slot_owner.back();
+                if (key != ~0ULL) {
+                    place[key >> 32][static_cast<std::uint32_t>(key)] = slot.backup;
+                    scratch0.counters.device_expert_bytes -= frame_up + frame_down;
+                }
+                s.slot_owner.pop_back();
+                s.entries.pop_back();
+                scratch0.counters.device_cache_bytes -= slot_bytes();
+                --scratch0.counters.borrowed_slots;
+            });
+        }
+    }
 
     void transfer_prefix(bool restore) {
         if (options.expert_swaps_per_token || !options.host_experts || (restore && !prefix_valid)) {
@@ -914,18 +993,20 @@ struct Program::Impl {
         const std::string p = base + "attention/";
         BlockState& b       = blocks[block];
         const std::size_t row = P().position;
-        const bool half = options.half_caches;
-        // The T new cache rows are written directly in FP32, or through FP32 scratch rows as FP16.
+        const bool half = options.half_caches, int8 = options.int8_caches;
+        // The T new cache rows are written directly in FP32, or through FP32 scratch rows as FP16 or INT8.
         const auto row_of = [&](DeviceBuffer& cache, std::size_t length) {
-            return static_cast<std::byte*>(cache.p) + row * length * (half ? 2 : 4);
+            return static_cast<std::byte*>(cache.p) + row * cache_stride(length);
         };
         const auto keep = [&](DeviceBuffer& scratch, DeviceBuffer& cache, std::size_t length) {
-            if (half) {
+            if (int8) {
+                kernels::store_int8(floats(scratch), row_of(cache, length), static_cast<int>(length), P().T, s.stream);
+            } else if (half) {
                 kernels::store_half(floats(scratch), row_of(cache, length), static_cast<int>(length) * P().T, s.stream);
             }
         };
         const auto target = [&](DeviceBuffer& scratch, DeviceBuffer& cache, std::size_t length) {
-            return half ? floats(scratch) : reinterpret_cast<float*>(row_of(cache, length));
+            return half || int8 ? floats(scratch) : reinterpret_cast<float*>(row_of(cache, length));
         };
         project(s, p + "query", floats(s.x), floats(s.attention_query));
         project(s, p + "key", floats(s.x), target(s.row_key, b.keys, a.key_length));
@@ -945,6 +1026,7 @@ struct Program::Impl {
         // Each token attends to the rows up to its own; a few launches serve a chunk of tokens.
         kernels::AttentionBatch batch;
         batch.keys = b.keys.p, batch.values = b.values.p, batch.index_keys = b.index_keys.p, batch.half = half;
+        batch.int8 = int8;
         batch.tensor = options.tensor_prefill && P().T >= 4 && (tc_parts & 4);
         batch.heads = static_cast<int>(a.heads), batch.key_dim = static_cast<int>(a.key_length);
         batch.value_dim = static_cast<int>(a.value_length), batch.index_heads = static_cast<int>(x.heads);
@@ -1987,6 +2069,8 @@ struct Program::Impl {
             throw std::invalid_argument("Mistral 5 Program: a forward takes 1 to span_tokens tokens");
         }
         if (context_position + tokens.size() > options.max_context) { throw std::runtime_error("Mistral 5 Program: context is full"); }
+        // Both rows of a verified pair are written, even when the second is then rejected.
+        reserve_rows(context_position + tokens.size());
         if (helper_pending) { helper_pending = false, choose_helper(); }
         Handoff& pass = handoffs[0];
         pass.first    = context_position;
@@ -2018,6 +2102,10 @@ struct Program::Impl {
     void prefill(std::span<const std::int32_t> tokens, std::size_t limit) {
         if (limit > span_cap) { throw std::invalid_argument("prefill span exceeds allocated capacity"); }
         if (!limit) { limit = span_cap; }
+        if (tokens.size() > options.max_context - context_position)
+            throw std::runtime_error("Mistral 5 Program: context is full");
+        // Validate the entire prompt before retiring slots or mutating any prefix.
+        reserve_rows(context_position + tokens.size());
         if (!options.parallel_segments || segments.size() != 2 || tokens.size() <= limit) {
             while (!tokens.empty()) {
                 const std::size_t count = std::min<std::size_t>(tokens.size(), limit);
@@ -2026,7 +2114,6 @@ struct Program::Impl {
             }
             return;
         }
-        if (context_position + tokens.size() > options.max_context) { throw std::runtime_error("Mistral 5 Program: context is full"); }
         if (helper_pending) { helper_pending = false, choose_helper(); }
         const std::size_t total = tokens.size();
         std::uint32_t first     = context_position;
@@ -2236,6 +2323,7 @@ std::vector<std::size_t> Program::resident_slots() const {
     for (const auto& segment : impl_->segments) { result.push_back(segment.slot_owner.size()); }
     return result;
 }
+void Program::reserve_rows(std::size_t rows) { impl_->reserve_rows(rows); }
 void Program::reset() { impl_->reset(); }
 std::uint32_t Program::position() const noexcept { return impl_->context_position; }
 const ProgramCounters& Program::counters() const noexcept { return impl_->scratch0.counters; }

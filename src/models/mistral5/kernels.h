@@ -122,9 +122,14 @@ void gdp_update_reference(const GdpGeometry& geometry, float* state, const float
                 const float* v, const float* decay, const float* beta, const float* a_log,
                 const float* dt_bias, float* out, int tokens, cudaStream_t stream);
 
-// The attention caches (keys, values, index keys) hold FP32 rows, or FP16 rows when `half`.
+// The attention caches (keys, values, index keys) hold FP32 rows, FP16 rows when `half`, or INT8
+// rows when `int8`.
 // out[d] = fp16(x[d])
 void store_half(const float* x, void* out, int count, cudaStream_t stream);
+// INT8 rows of dim + 4 bytes: dim signed codes in [-127, 127], then the row's FP32 scale
+// max |x| / 127; value d is code[d] * scale. x is [rows][dim], dim 128 or 256, `out` 4-byte aligned.
+// A zero row has scale 0; a row with a NaN or an infinity has scale NaN and zero codes.
+void store_int8(const float* x, void* out, int dim, int rows, cudaStream_t stream);
 // scores[j] = sum_h relu(q[h] . keys[j]) * weights[h] * scale, j < rows.
 // One launch set for `tokens` consecutive tokens: token t attends to rows [0, first_count + t) of
 // the caches (its own row included), through its top_k best index rows once it has more than
@@ -132,12 +137,13 @@ void store_half(const float* x, void* out, int count, cudaStream_t stream);
 // only past top_k rows), selected [tokens][top_k], scores [tokens][heads][top_k].
 struct AttentionBatch {
     const float* queries = nullptr;       // [tokens][heads][key_dim]
-    const void* keys = nullptr;           // [rows][key_dim], FP32 or FP16
+    const void* keys = nullptr;           // [rows][key_dim], FP32, FP16 or INT8
     const void* values = nullptr;         // [rows][value_dim]
     const float* index_queries = nullptr; // [tokens][index_heads][index_dim]
     const void* index_keys = nullptr;     // [rows][index_dim]
     const float* index_weights = nullptr; // [tokens][index_heads]
     bool half = false;
+    bool int8 = false; // rows as store_int8 writes them; Flash's geometry only, excludes `half`
     bool tensor = false; // tensor-core products on binary16 operands where the shapes allow
     int heads = 0, key_dim = 0, value_dim = 0, index_heads = 0, index_dim = 0, top_k = 0;
     int first_count = 0, tokens = 0;

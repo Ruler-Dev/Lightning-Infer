@@ -70,6 +70,9 @@ struct ProgramOptions {
     // Attention keys, values and index keys kept as FP16 rows instead of FP32: 15.4 KB instead
     // of 30.7 KB of device memory per context row on Flash.
     bool half_caches = false;
+    // The same rows as signed bytes with one FP32 scale per row: 7.8 KB per context row. Flash's
+    // attention geometry only; excludes half_caches.
+    bool int8_caches = false;
     // Host-RAM tier: once a segment's device cache is full, further experts are computed on the
     // CPU straight from the mapped GGUF (AVX2 lane) instead of evicting and uploading.
     // Synchronise around every projection and report time per kind (slow; diagnosis only).
@@ -90,6 +93,11 @@ struct ProgramOptions {
     // on the CPU and are used more than the segment's coldest device experts change places with
     // them (0 = the placement never changes).
     std::uint32_t expert_swaps_per_token = 0;
+    // Static residency: up to this many extra experts per device in attention cache rows that hold
+    // no context yet (0: none). They keep a copy in host RAM and run on the CPU once the context
+    // needs their rows. An upper bound: a short context may lend no slot. Excludes
+    // expert_swaps_per_token.
+    std::uint32_t kv_expert_slots = 0;
 };
 
 struct ProgramCounters {
@@ -101,7 +109,8 @@ struct ProgramCounters {
     std::uint64_t direct_uploads = 0;                      // subset sent directly from registered RAM
     double upload_seconds = 0;
     std::uint64_t expert_swaps = 0;                        // warming exchanges
-    std::uint64_t device_cache_bytes = 0;                  // expert slots allocated on the devices
+    std::uint64_t device_cache_bytes = 0;                  // usable expert slots, borrowed ones included
+    std::size_t borrowed_slots = 0;                        // of them, still in unused attention cache rows
     double residency_seconds = 0;
     std::uint64_t grouped_experts = 0, expert_groups = 0;
     double warm_async_seconds = 0; // first segment background promotion work
@@ -131,8 +140,14 @@ public:
     // prefix stays resident. reset() invalidates the checkpoint.
     void save_prefix();
     void restore_prefix();
+    // Expert slots per segment, borrowed ones included (ProgramOptions::fixed_slots excludes them).
     std::vector<std::size_t> resident_slots() const;
-    // Promote from committed routing history between turns. Invalidates the prefix.
+    // Takes back borrowed expert slots that overlap the first `rows` context rows. Every forward
+    // does this for the rows it writes; reserving a whole turn first keeps the placement fixed
+    // while it is generated. Slots are not lent again, not even after reset or restore_prefix.
+    void reserve_rows(std::size_t rows);
+    // Promote from committed routing history between turns, into permanent slots only.
+    // Invalidates the prefix.
     std::uint64_t warm_turn(std::uint32_t swaps_per_segment);
     void reset();
     // Reads every routed expert of the mapped GGUF into RAM with large sequential reads (the
