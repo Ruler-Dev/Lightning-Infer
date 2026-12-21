@@ -48,6 +48,7 @@ struct DecodeExperts {
     const void* down[limit];
     float scale[limit];
     int count;
+    bool nano = false; // Both projections are packed NVFP4_MUL instead of IQ2_XXS up and Q2_K down.
 };
 void decode_experts(DecodeExperts jobs, int latent, int width, float clamp, const float* x, float* hidden,
                     float* rows, float* sum, cudaStream_t stream);
@@ -57,7 +58,8 @@ void decode_experts(DecodeExperts jobs, int latent, int width, float clamp, cons
 
 // out[t][r] = sum_c W[r][c] x[xr][c] with xr = x_rows ? x_rows[t] : t. Formats: FP32 (any shape),
 // GGUF_Q8_0 (cols a multiple of 32), GGUF_IQ2_XXS and GGUF_Q2_K (cols a multiple of 256). The
-// weights are read once per 32 tokens.
+// Nano NVFP4_MUL format uses row-major codes, contiguous scales and a trailing FP32 multiplier,
+// with rows x cols of 4096 x 768 or 768 x 4096.
 void matmat(QType format, const void* weight, int rows, int cols, const float* x, long long x_pitch,
             const std::int32_t* x_rows, float* out, long long out_pitch, int tokens, cudaStream_t stream, bool tensor = false);
 // `tensor` (matmat, matmat_slices): tensor cores, 64 x 64 tiles, weights and activations rounded to

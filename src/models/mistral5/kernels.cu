@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "ops/linear/gguf/blocks_cuda.cuh"
+#include "ops/linear/nvfp4/nvfp4_codec.cuh"
 
 #include <cuda_fp16.h>
 #include <cstdlib>
@@ -438,24 +439,88 @@ __global__ void matvec_q2_k_kernel(const unsigned char* weight, int rows, int bl
     if (lane == 0) { out[row] = sum; }
 }
 
+void check_nano_shape(int rows, int cols) {
+    if (!((rows == 4096 && cols == 768) || (rows == 768 && cols == 4096))) {
+        throw std::invalid_argument("Mistral 5 NVFP4_MUL: invalid Nano projection shape");
+    }
+}
+
+// Both Nano projections have the same number of elements. Scale bytes are row-major.
+struct DecodeNano {
+    static constexpr int elements = 4096 * 768;
+
+    __device__ static float factor(const unsigned char* w) {
+        const auto* p = w + elements * 9 / 16;
+        return __uint_as_float(p[0] | (p[1] << 8) | (p[2] << 16) | (unsigned(p[3]) << 24));
+    }
+
+    __device__ static float scale(const unsigned char* w, int group) {
+        return ops::detail::decode_nvfp4_e4m3(w[elements / 2 + group]);
+    }
+
+    __device__ static void half16(const unsigned char* w, int row, int cb, int blocks, int part, __half* out) {
+        const int group = (row * blocks + cb) * 2 + part;
+        const float gain = scale(w, group) * factor(w);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float2 pair = ops::detail::decode_nvfp4_e2m1x2(w[group * 8 + i]);
+            reinterpret_cast<__half2*>(out)[i] = __floats2half2_rn(pair.x * gain, pair.y * gain);
+        }
+    }
+
+    __device__ static float dot(const unsigned char* w, int row, int cb, int blocks, int, const float* x) {
+        float sum = 0;
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const int group = (row * blocks + cb) * 2 + part;
+            float acc = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float2 pair = ops::detail::decode_nvfp4_e2m1x2(w[group * 8 + i]);
+                acc += pair.x * x[part * 16 + 2 * i] + pair.y * x[part * 16 + 2 * i + 1];
+            }
+            sum += scale(w, group) * acc;
+        }
+        return sum * factor(w);
+    }
+
+    // Same pair order and warp reduction as nano_gemv.
+    __device__ static float gemv(const void* weight, int row, int cols, const float* x) {
+        const auto* w = static_cast<const unsigned char*>(weight);
+        float sum = 0;
+        for (int col = 2 * (threadIdx.x & 31); col < cols; col += 64) {
+            const int index = row * cols + col;
+            const float2 pair = ops::detail::decode_nvfp4_e2m1x2(w[index / 2]);
+            sum = fmaf(scale(w, index / 16), fmaf(pair.x, x[col], pair.y * x[col + 1]), sum);
+        }
+        for (int delta = 16; delta; delta /= 2) { sum += __shfl_down_sync(0xffffffffU, sum, delta); }
+        return factor(w) * sum;
+    }
+};
+
 // The grid's second dimension selects a resident expert. Keep each dot's warp
 // reduction and the final router-order FP32 FMA chain identical to serial decode.
+template<bool Nano>
 __global__ void experts_up(DecodeExperts jobs, int latent, int width, float clamp, const float* x, float* hidden) {
     const int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (row >= width) { return; }
     const int e = blockIdx.y;
-    float v = dot_iq2_xxs(static_cast<const unsigned short*>(jobs.up[e]), row, latent / 256, x);
+    float v = Nano ? DecodeNano::gemv(jobs.up[e], row, latent, x)
+                   : dot_iq2_xxs(static_cast<const unsigned short*>(jobs.up[e]), row, latent / 256, x);
     if ((threadIdx.x & 31) == 0) {
         if (clamp > 0) { v = clamp * tanhf(v / clamp); }
         hidden[e * width + row] = v > 0 ? v * v : 0.0F;
     }
 }
 
+template<bool Nano>
 __global__ void experts_down(DecodeExperts jobs, int latent, int width, const float* hidden, float* rows) {
     const int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (row >= latent) { return; }
     const int e = blockIdx.y;
-    const float v = dot_q2_k(static_cast<const unsigned char*>(jobs.down[e]), row, width / 256, hidden + e * width);
+    const float* x = hidden + e * width;
+    const float v = Nano ? DecodeNano::gemv(jobs.down[e], row, width, x)
+                         : dot_q2_k(static_cast<const unsigned char*>(jobs.down[e]), row, width / 256, x);
     if ((threadIdx.x & 31) == 0) { rows[e * latent + row] = v; }
 }
 
@@ -852,7 +917,17 @@ void matvec_fp32(const float* weight, int rows, int cols, const float* x, float*
 
 void decode_experts(DecodeExperts jobs, int latent, int width, float clamp, const float* x, float* hidden,
                     float* rows, float* sum, cudaStream_t stream) {
-    experts_up<<<dim3((width + 7) / 8, jobs.count), kThreads, 0, stream>>>(jobs, latent, width, clamp, x, hidden);
+    if (jobs.nano) {
+        check_nano_shape(width, latent);
+        experts_up<true><<<dim3(width / 8, jobs.count), kThreads, 0, stream>>>(jobs, latent, width, clamp, x, hidden);
+        CUDA_CHECK(cudaGetLastError());
+        experts_down<true><<<dim3(latent / 8, jobs.count), kThreads, 0, stream>>>(jobs, latent, width, hidden, rows);
+        CUDA_CHECK(cudaGetLastError());
+        experts_sum<<<blocks_for(latent), kThreads, 0, stream>>>(jobs, latent, rows, sum);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    experts_up<false><<<dim3((width + 7) / 8, jobs.count), kThreads, 0, stream>>>(jobs, latent, width, clamp, x, hidden);
     CUDA_CHECK(cudaGetLastError());
     static const int wide = [] {
         const auto* value = std::getenv("INFERNIX_M5_Q2_WIDE");
@@ -870,7 +945,7 @@ void decode_experts(DecodeExperts jobs, int latent, int width, float clamp, cons
             experts_down_packed<2><<<dim3(latent*16/threads, jobs.count), threads, 0, stream>>>(jobs, latent, width, hidden, rows);
         }
     } else {
-        experts_down<<<dim3((latent + 7) / 8, jobs.count), kThreads, 0, stream>>>(jobs, latent, width, hidden, rows);
+        experts_down<false><<<dim3((latent + 7) / 8, jobs.count), kThreads, 0, stream>>>(jobs, latent, width, hidden, rows);
     }
     CUDA_CHECK(cudaGetLastError());
     experts_sum<<<blocks_for(latent), kThreads, 0, stream>>>(jobs, latent, rows, sum);
@@ -1056,6 +1131,9 @@ __global__ void __launch_bounds__(128) q8_tc_kernel(const unsigned* weight, int 
 void launch_matmat(QType format, const void* weight, bool aligned, int rows, int cols, const float* x,
                    long long x_pitch, const std::int32_t* x_rows, float* out, long long out_pitch, int tokens,
                    const MatmatSlice* slices, int slice_count, int base, bool tensor, cudaStream_t stream) {
+    if (format == QType::NVFP4_MUL) {
+        check_nano_shape(rows, cols);
+    }
     const auto* w        = static_cast<const unsigned char*>(weight);
     const int col_blocks = (cols + 31) / 32;
     if (tensor && format == QType::GGUF_Q8_0 && aligned && !slices && !x_rows && base == 0 && cols % 64 == 0 &&
@@ -1072,6 +1150,7 @@ void launch_matmat(QType format, const void* weight, bool aligned, int rows, int
                                                    tokens, slices, base)
         switch (format) {
         case QType::GGUF_Q8_0: INFERNIX_M5_TC(DecodeQ8Bytes); break;
+        case QType::NVFP4_MUL: INFERNIX_M5_TC(DecodeNano); break;
         case QType::FP32: INFERNIX_M5_TC(DecodeFp32); break;
         case QType::GGUF_IQ2_XXS:
             if (cols % 256) { throw std::invalid_argument("Mistral 5 matmat: 256-value blocks need whole blocks"); }
@@ -1102,6 +1181,7 @@ void launch_matmat(QType format, const void* weight, bool aligned, int rows, int
             INFERNIX_M5_MATMAT(DecodeQ8Bytes);
         }
         break;
+    case QType::NVFP4_MUL: INFERNIX_M5_MATMAT(DecodeNano); break;
     case QType::FP32: INFERNIX_M5_MATMAT(DecodeFp32); break;
     case QType::GGUF_IQ2_XXS:
     case QType::GGUF_Q2_K:

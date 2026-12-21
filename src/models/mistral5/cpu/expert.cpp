@@ -17,7 +17,7 @@ namespace team = infernix::models::deepseek_v41::cpu::detail;
 
 constexpr std::size_t kUpRows = 32, kDownRows = 32, kQ8K = INFERNIX_GGML_Q8_K_BLOCK_BYTES;
 
-bool quantized(QType format) { return format != QType::FP32; }
+bool uses_q8(QType format) { return format == QType::GGUF_IQ2_XXS || format == QType::GGUF_Q2_K; }
 
 struct Round {
     std::span<const ExpertView> experts;
@@ -44,7 +44,7 @@ void up_item(const void* context, std::size_t item) noexcept {
 void quantize_item(const void* context, std::size_t item) noexcept {
     const Round& r           = *static_cast<const Round*>(context);
     const std::size_t blocks = r.width / 256, row = item / blocks, block = item % blocks;
-    if (!quantized(r.experts[row].down_format)) { return; }
+    if (!uses_q8(r.experts[row].down_format)) { return; }
     infernix_ggml_quantize_row_q8_K(r.hidden + row * r.width + block * 256,
                                     r.q_hidden + (row * blocks + block) * kQ8K, 256);
 }
@@ -77,22 +77,28 @@ void pair_item(const void* context, std::size_t item) noexcept {
         const auto& left = a.experts[group[0]];
         const auto& right = b.experts[group[1]];
         const auto format = Up ? left.up_format : left.down_format;
-        if (quantized(format) && format == (Up ? right.up_format : right.down_format)) {
+        if (format != QType::FP32 && format == (Up ? right.up_format : right.down_format)) {
             const auto* matrix = Up ? left.up : left.down;
             const auto columns = Up ? a.latent : a.width;
             const auto rows = Up ? a.width : a.latent;
             const auto step = Up ? kUpRows : kDownRows;
             const auto first = tile * step, last = std::min(first + step, rows);
-            const auto bytes = detail::row_bytes(format, columns);
-            const auto qbytes = columns / 256 * kQ8K;
-            const auto* qa = Up ? a.q_latent : a.q_hidden + group[0] * qbytes;
-            const auto* qb = Up ? b.q_latent : b.q_hidden + group[1] * qbytes;
             auto* ya = (Up ? a.hidden : a.out) + group[0] * rows;
             auto* yb = (Up ? b.hidden : b.out) + group[1] * rows;
-            const auto dot = format == QType::GGUF_IQ2_XXS ? (detail::iq2_mode()==2 ? infernix_iq2_simd_pair : detail::iq2_mode()==1 ? infernix_iq2_gather_pair : infernix_ggml_vec_dot_iq2_xxs_q8_K_pair)
-                                                           : infernix_ggml_vec_dot_q2_K_q8_K_pair;
-            for (auto r = first; r < last; ++r) {
-                dot(static_cast<int>(columns), matrix + r * bytes, qa, qb, ya + r, yb + r);
+            if (format == QType::NVFP4_MUL) {
+                const auto* xa = Up ? a.x : a.hidden + group[0] * columns;
+                const auto* xb = Up ? b.x : b.hidden + group[1] * columns;
+                detail::nano_rows(matrix, columns, first, last, xa, ya + first, xb, yb + first);
+            } else {
+                const auto bytes = detail::row_bytes(format, columns);
+                const auto qbytes = columns / 256 * kQ8K;
+                const auto* qa = Up ? a.q_latent : a.q_hidden + group[0] * qbytes;
+                const auto* qb = Up ? b.q_latent : b.q_hidden + group[1] * qbytes;
+                const auto dot = format == QType::GGUF_IQ2_XXS ? (detail::iq2_mode()==2 ? infernix_iq2_simd_pair : detail::iq2_mode()==1 ? infernix_iq2_gather_pair : infernix_ggml_vec_dot_iq2_xxs_q8_K_pair)
+                                                               : infernix_ggml_vec_dot_q2_K_q8_K_pair;
+                for (auto r = first; r < last; ++r) {
+                    dot(static_cast<int>(columns), matrix + r * bytes, qa, qb, ya + r, yb + r);
+                }
             }
             if constexpr (Up) {
                 detail::sqrelu(ya + first, last - first, a.clamp);
@@ -189,8 +195,12 @@ void ExpertLane::run_batch(std::span<const ExpertView> first, std::span<const Ex
             if (!expert_format(expert.up_format) || !expert_format(expert.down_format) || !expert.up || !expert.down) {
                 throw std::invalid_argument("Mistral 5 CPU experts: unsupported expert storage");
             }
-            any_up   = any_up || quantized(expert.up_format);
-            any_down = any_down || quantized(expert.down_format);
+            if ((expert.up_format == QType::NVFP4_MUL || expert.down_format == QType::NVFP4_MUL) &&
+                (latent_ != 768 || width_ != 4096)) {
+                throw std::invalid_argument("Mistral 5 CPU experts: invalid Nano shape");
+            }
+            any_up   = any_up || uses_q8(expert.up_format);
+            any_down = any_down || uses_q8(expert.down_format);
         }
     }
     if ((any_up && latent_ % 256) || (any_down && width_ % 256)) {

@@ -1,6 +1,6 @@
 // Mistral 5 CPU expert lane against an FP64 reference over exactly decoded weights.
-// Random valid IQ2_XXS (up) and Q2_K (down) blocks at the real Flash expert shape, plus FP32.
-// The lane quantizes activations to Q8_K, so it is compared within a tolerance; the worker count
+// Random valid IQ2_XXS (up) and Q2_K (down) blocks at the real Flash expert shape, plus FP32 and Nano NVFP4.
+// The GGUF path quantizes activations to Q8_K, so it is compared within a tolerance; the worker count
 // must not change a single bit. Also times one decode-sized round (10 experts).
 #include "models/mistral5/cpu/expert.h"
 #include "ops/linear/gguf/blocks_cpu.h"
@@ -23,6 +23,17 @@ namespace {
 constexpr std::uint16_t kHalves[] = {0x2000, 0x2400, 0x1C00, 0x2200}; // small positive FP16 scales
 
 std::vector<std::byte> random_matrix(QType format, std::size_t rows, std::size_t columns, std::mt19937_64& rng) {
+    if (format == QType::NVFP4_MUL) {
+        const auto n = rows * columns;
+        std::vector<std::byte> packed(n / 2 + n / 16 + sizeof(float));
+        for (std::size_t i = 0; i < n / 2; ++i) { packed[i] = static_cast<std::byte>(rng() & 255); }
+        for (std::size_t i = 0; i < n / 16; ++i) {
+            packed[n / 2 + i] = static_cast<std::byte>(rng() % 127);
+        }
+        const float multiplier = rows == 4096 ? 0.000123F : 0.000071F;
+        std::memcpy(packed.data() + n / 2 + n / 16, &multiplier, sizeof(float));
+        return packed;
+    }
     std::vector<std::byte> bytes(rows * cpu::detail::row_bytes(format, columns));
     if (format == QType::FP32) {
         std::normal_distribution<float> normal(0.0F, 0.02F);
@@ -52,6 +63,16 @@ std::vector<float> decoded(QType format, const std::vector<std::byte>& bytes, st
     std::vector<float> values(elements);
     if (format == QType::FP32) {
         std::memcpy(values.data(), bytes.data(), elements * 4);
+    } else if (format == QType::NVFP4_MUL) {
+        constexpr float magnitude[] = {0, 0.5F, 1, 1.5F, 2, 3, 4, 6};
+        for (std::size_t i = 0; i < elements; ++i) {
+            const int code = (std::to_integer<int>(bytes[i / 2]) >> (4 * (i % 2))) & 15;
+            const int scale = std::to_integer<int>(bytes[elements / 2 + i / 16]);
+            const int exponent = scale >> 3;
+            const float factor = std::ldexp(float((scale & 7) + (exponent ? 8 : 0)),
+                                            std::max(1, exponent) - 10);
+            values[i] = (code & 8 ? -1 : 1) * magnitude[code & 7] * factor;
+        }
     } else {
         ops::gguf::decode_blocks(format, bytes, values);
     }
@@ -59,7 +80,8 @@ std::vector<float> decoded(QType format, const std::vector<std::byte>& bytes, st
 }
 
 bool check(QType up_format, QType down_format, double tolerance) {
-    constexpr std::size_t latent = 1536, width = 7168, count = 10;
+    const bool nano = up_format == QType::NVFP4_MUL;
+    const std::size_t latent = nano ? 768 : 1536, width = nano ? 4096 : 7168, count = 10;
     constexpr float clamp = 16.0F;
     std::mt19937_64 rng(1234 + static_cast<int>(up_format) * 7 + static_cast<int>(down_format));
     std::vector<std::vector<std::byte>> up(count), down(count);
@@ -73,21 +95,29 @@ bool check(QType up_format, QType down_format, double tolerance) {
     std::normal_distribution<float> normal(0.0F, 1.0F);
     for (float& value : inputs) { value = normal(rng); }
 
+    const auto projection_scale = [](QType format, const std::vector<std::byte>& bytes) {
+        float value = 1;
+        if (format == QType::NVFP4_MUL) {
+            std::memcpy(&value, bytes.data() + bytes.size() - sizeof(float), sizeof(float));
+        }
+        return static_cast<double>(value);
+    };
     std::vector<double> want(2 * latent, 0.0);
     for (std::size_t e = 0; e < count; ++e) {
         const auto u = decoded(up_format, up[e], width * latent), d = decoded(down_format, down[e], latent * width);
+        const double up_scale = projection_scale(up_format, up[e]), down_scale = projection_scale(down_format, down[e]);
         for (std::size_t offset : {std::size_t{0}, latent}) {
             std::vector<double> hidden(width);
             for (std::size_t r = 0; r < width; ++r) {
                 double sum = 0;
                 for (std::size_t c = 0; c < latent; ++c) { sum += static_cast<double>(u[r * latent + c]) * inputs[offset + c]; }
-                const double v = clamp * std::tanh(sum / clamp);
+                const double v = clamp * std::tanh(sum * up_scale / clamp);
                 hidden[r]      = v > 0 ? v * v : 0;
             }
             for (std::size_t r = 0; r < latent; ++r) {
                 double sum = 0;
                 for (std::size_t c = 0; c < width; ++c) { sum += static_cast<double>(d[r * width + c]) * hidden[c]; }
-                want[offset + r] += static_cast<double>(experts[e].weight) * sum;
+                want[offset + r] += static_cast<double>(experts[e].weight) * (sum * down_scale);
             }
         }
     }
@@ -98,7 +128,7 @@ bool check(QType up_format, QType down_format, double tolerance) {
     const bool stable = std::memcmp(one.data(), many.data(), latent * 4) == 0;
     std::vector<float> both(2 * latent);
     lane.run_pair(experts, experts, inputs.data(), both.data(), 11);
-    if (up_format != QType::FP32) {
+    if (up_format == QType::GGUF_IQ2_XXS) {
         if (const char* dump = std::getenv("M5_CPU_RESULT")) {
             std::ofstream out(dump, std::ios::binary);
             out.write(reinterpret_cast<const char*>(both.data()), both.size()*sizeof(float));
@@ -186,6 +216,7 @@ int main() try {
     }
     bool ok = check(QType::FP32, QType::FP32, 1e-5);
     ok      = check(QType::GGUF_IQ2_XXS, QType::GGUF_Q2_K, 3e-2) && ok;
+    ok      = check(QType::NVFP4_MUL, QType::NVFP4_MUL, 1e-5) && ok;
     if (!ok) {
         std::cerr << "FAIL: Mistral 5 CPU expert lane\n";
         return 1;

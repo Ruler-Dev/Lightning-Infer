@@ -2,7 +2,8 @@
 //
 // accumulated = sum_e weight_e * down_e(sqrelu(up_e(latent)))
 //
-// Weights are read exactly as stored in the GGUF (no repacking). For IQ2_XXS and Q2_K matrices the
+// Nano NVFP4_MUL projections store E2M1 pairs, then one E4M3 scale per 16 weights, then a
+// float multiplier. Activations stay FP32. For GGUF IQ2_XXS and Q2_K matrices the
 // activation is quantized once to Q8_K and every row is an integer dot product (the llama.cpp AVX2
 // kernels of third_party/ggml-cpu-kernels), so the result is close to, not bitwise equal to, the
 // GPU path, exactly like DwarfStar's and llama.cpp's CPU inference. FP32 matrices (synthetic test
@@ -26,7 +27,7 @@ struct ExpertView {
 };
 
 [[nodiscard]] constexpr bool expert_format(QType format) noexcept {
-    return format == QType::GGUF_IQ2_XXS || format == QType::GGUF_Q2_K || format == QType::FP32;
+    return format == QType::NVFP4_MUL || format == QType::GGUF_IQ2_XXS || format == QType::GGUF_Q2_K || format == QType::FP32;
 }
 [[nodiscard]] bool available() noexcept; // AVX2, FMA3, F16C
 // Wakes parked workers ahead of a run (cheap, never changes results).
@@ -59,6 +60,9 @@ private:
 
 namespace detail {
 int iq2_mode() noexcept;
+// Optional second input shares the decoded weights. Outputs begin at the first requested row.
+void nano_rows(const std::byte* matrix, std::size_t columns, std::size_t first, std::size_t last,
+               const float* x, float* out, const float* x2 = nullptr, float* out2 = nullptr) noexcept;
 // out[r - first] = dot(row r, x) for r in [first, last); q is the Q8_K activation (unused for FP32).
 void rows(QType format, const std::byte* matrix, std::size_t columns, const float* x,
           const std::byte* q, std::size_t first, std::size_t last, float* out) noexcept;
