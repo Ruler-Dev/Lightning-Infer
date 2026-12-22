@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 namespace infernix::models::deepseek_v41::prefill {
@@ -26,15 +28,15 @@ __device__ __forceinline__ float activation(Input value) {
     }
 }
 
-// Four groups of 64 lanes. Trading rows for tokens keeps 64 accumulators
-// per lane and doubles Q5_K reuse without changing any lane chain.
+// Four groups of 64 lanes. Smaller tiles leave some threads idle only
+// during the final stores. The 64-lane arithmetic per output is unchanged.
 template <class Input, int Rows = kRows, int Tokens = kTokens, bool Q5 = false>
 __global__ void __launch_bounds__(kThreads)
     gemm_kernel(QType format, const unsigned char* __restrict__ encoded, const Input* __restrict__ input,
                 float* __restrict__ out, int rows, int columns, int tokens, int bytes,
                 int elements) {
     constexpr int rows_per_group = Rows / 4;
-    static_assert(Rows * Tokens == kThreads && Rows % 4 == 0);
+    static_assert(Rows * Tokens <= kThreads && Rows % 4 == 0);
     const int block_elements = Q5 ? 256 : elements;
     const int block_bytes = Q5 ? int(sizeof(block_q5_K)) : bytes;
     // Each z slice owns contiguous weight rows and a slice of each token.
@@ -115,9 +117,9 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
-void launch_q5(const Tensor& input, const Weight& weight, Tensor& out, int groups,
-               cudaStream_t stream) {
-    constexpr int rows = 8, tokens = 32;
+template <int rows, int tokens>
+void launch_q5_tile(const Tensor& input, const Weight& weight, Tensor& out, int groups,
+                    cudaStream_t stream) {
     const int n = weight.n / groups;
     const dim3 grid((n - 1) / rows + 1, (input.ne[1] - 1) / tokens + 1, groups);
     gemm_kernel<__nv_bfloat16, rows, tokens, true><<<grid, kThreads, 0, stream>>>(
@@ -125,6 +127,23 @@ void launch_q5(const Tensor& input, const Weight& weight, Tensor& out, int group
         static_cast<const __nv_bfloat16*>(input.data), static_cast<float*>(out.data),
         n, weight.k, input.ne[1], sizeof(block_q5_K), 256);
     CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_q5(const Tensor& input, const Weight& weight, Tensor& out, int groups,
+               cudaStream_t stream) {
+    // Process-wide benchmark selection. Keep the original 8x32 as control.
+    enum class Tile { r8t32, r8t16, r16t16 };
+    static const Tile tile = [] {
+        const char* value = std::getenv("INFERNIX_DEEPSEEK_PREFILL_Q5_TILE");
+        if (value && std::strcmp(value, "8x16") == 0) { return Tile::r8t16; }
+        if (value && std::strcmp(value, "16x16") == 0) { return Tile::r16t16; }
+        return Tile::r8t32;
+    }();
+    switch (tile) {
+    case Tile::r8t16: return launch_q5_tile<8, 16>(input, weight, out, groups, stream);
+    case Tile::r16t16: return launch_q5_tile<16, 16>(input, weight, out, groups, stream);
+    case Tile::r8t32: return launch_q5_tile<8, 32>(input, weight, out, groups, stream);
+    }
 }
 
 } // namespace

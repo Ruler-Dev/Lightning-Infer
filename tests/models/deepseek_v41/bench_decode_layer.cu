@@ -1561,6 +1561,12 @@ int main(int argc, char** argv) {
                 if (!prefill::grouped_output_a(x, w.o_a, got, bench.stream)) {
                     throw std::runtime_error("grouped output_a not served");
                 }
+                // Time all eight groups together, excluding reference pack/scatter.
+                check(cudaEventRecord(e0, bench.stream), "grouped start");
+                for (int rep = 0; rep < 5; ++rep) {
+                    (void)prefill::grouped_output_a(x, w.o_a, got, bench.stream);
+                }
+                check(cudaEventRecord(e1, bench.stream), "grouped stop");
                 for (int g = 0; g < kOGroups; ++g) {
                     auto slice = oa;
                     slice.qdata = static_cast<const std::byte*>(w.o_a.qdata) +
@@ -1580,6 +1586,10 @@ int main(int argc, char** argv) {
                 if (std::memcmp(a.data(), b.data(), a.size() * 4)) {
                     throw std::runtime_error("grouped output_a bit mismatch");
                 }
+                float grouped_ms = 0;
+                check(cudaEventElapsedTime(&grouped_ms, e0, e1), "grouped timing");
+                std::printf("gemm o_a(all)    N=%6d K=%6d T=%d  differ=0  gemm %.3f ms (%.1f us/col)\n",
+                            rows, oa.k, T, grouped_ms / 5, grouped_ms * 200 / T);
             }
             // exact multi-column native FP32-weight projection vs the direct kernel; the input is
             // FP32 or BF16 with pitched columns (as the prompt slices)
