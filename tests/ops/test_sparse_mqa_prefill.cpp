@@ -19,12 +19,14 @@ struct ArithmeticProfile {
     ops::SparseMqaPrecision precision;
     bool fp64_partitioned;
     const char* name;
+    bool mma = false;
 };
 
 constexpr ArithmeticProfile arithmetic_profiles[] = {
     {ops::SparseMqaPrecision::fp64, false, "fp64"},
     {ops::SparseMqaPrecision::fp32, false, "fp32"},
     {ops::SparseMqaPrecision::fp64, true, "fp64-partitioned"},
+    {ops::SparseMqaPrecision::fp32, false, "mma", true},
 };
 
 void require(bool condition, const char* message) {
@@ -349,6 +351,8 @@ void attention(const Case& config) {
     const auto chunk_bits = bits(chunk);
     for (const auto& profile : arithmetic_profiles) {
         const auto precision = profile.precision;
+        if (profile.mma && (width != 512 || heads % 16)) { continue; }
+        const auto tile = profile.mma ? ops::sparse_mqa_prefill_tile_mma : ops::sparse_mqa_prefill_tile;
         if (config.extreme && precision == ops::SparseMqaPrecision::fp32) { continue; }
         const auto elements = std::size_t(output_pitch) * tokens;
         GuardedDeviceBuffer device_out(elements * 2), device_reference(elements * 2);
@@ -356,11 +360,11 @@ void attention(const Case& config) {
         Tensor output(device_out.data(), DType::BF16, {width, heads, tokens});
         output.nb[2] = std::int64_t(output_pitch) * 2;
         const auto launch = [&](cudaStream_t stream) {
-            ops::sparse_mqa_prefill(input, old_window, rows, config.begin, sink_values,
+            tile(input, old_window, rows, config.begin, 0, sink_values,
                                    config.window, config.slots ? &bank : nullptr,
                                    config.slots ? &list : nullptr,
                                    config.counts ? &lengths : nullptr, scale, output, stream,
-                                   precision, profile.fp64_partitioned);
+                                   precision, profile.fp64_partitioned, nullptr);
         };
         launch(nullptr);
         cuda_synchronize();
@@ -379,7 +383,7 @@ void attention(const Case& config) {
                 if (!std::isfinite(value) || ratio > 1) {
                     throw std::runtime_error("prefill disagrees with independent FP64 oracle: D=" +
                         std::to_string(width) + " T=" + std::to_string(tokens) +
-                        " token=" + std::to_string(token) + " ratio=" + std::to_string(ratio));
+                        " token=" + std::to_string(token) + " ratio=" + std::to_string(ratio) + " profile=" + profile.name);
                 }
             }
         }
@@ -407,7 +411,7 @@ void attention(const Case& config) {
                     false, column, decode_ring, position, sequence, sink_values, config.window,
                     counts[token] ? &bank : nullptr, counts[token] ? &decode_list : nullptr,
                     scale, reference, nullptr, false, false, false, true);
-            } else {
+            } else if (!profile.mma) {
                 ops::sparse_mqa(column, decode_ring, position, sequence, sink_values, config.window,
                                 counts[token] ? &bank : nullptr,
                                 counts[token] ? &decode_list : nullptr,
@@ -424,15 +428,15 @@ void attention(const Case& config) {
             Tensor single_output(static_cast<std::uint16_t*>(device_single.data()) +
                                      std::size_t(token) * output_pitch,
                                  DType::BF16, {width, heads, 1});
-            ops::sparse_mqa_prefill(column, decode_ring, single_rows, positions[token], sink_values,
+            tile(column, decode_ring, single_rows, positions[token], 0, sink_values,
                                    config.window, config.slots ? &bank : nullptr,
                                    config.slots ? &single_list : nullptr,
                                    config.counts ? &single_count : nullptr,
                                    scale, single_output, nullptr, precision,
-                                   profile.fp64_partitioned);
+                                   profile.fp64_partitioned, nullptr);
         }
         cuda_synchronize();
-        require(actual == from_device<std::uint16_t>(device_reference.data(), elements),
+        require(profile.mma || actual == from_device<std::uint16_t>(device_reference.data(), elements),
                 "prefill differs in raw BF16 bits from per-column decode of the same profile");
         require(actual == from_device<std::uint16_t>(device_single.data(), elements),
                 "prefill batch differs bitwise from one-column prefill calls");
@@ -491,14 +495,14 @@ void attention(const Case& config) {
                     auto prefix = rows.slice(1, 0, first + n);
                     auto selected = list.slice(1, first, n);
                     auto counts_view = lengths.slice(0, first, n);
-                    ops::sparse_mqa_prefill_tile(q, old_window, prefix, config.begin, first,
+                    tile(q, old_window, prefix, config.begin, first,
                         sink_values, config.window, config.slots ? &bank : nullptr,
                         config.slots ? &selected : nullptr, config.counts ? &counts_view : nullptr,
                         scale, result, stream, precision, false, &frequency);
                 }
             });
             require(rotated == from_device<std::uint16_t>(device_out.data(), elements),
-                    "paired prefill differs from FP32 prefill followed by inverse rotary tail");
+                    "fused inverse rotary differs from separate rotation of the same profile");
         }
         require(device_out.verify_guards("prefill") == 0 &&
                     device_reference.verify_guards("decode control") == 0 &&
@@ -531,6 +535,7 @@ void grid_stride() {
     Tensor ring(device_ring.p, DType::BF16, {1, 1, 1});
     Tensor sink(device_sinks.p, DType::FP32, {heads});
     for (const auto& profile : arithmetic_profiles) {
+        if (profile.mma) { continue; }
         GuardedDeviceBuffer device_output(std::size_t(tokens) * heads * 2);
         Tensor output(device_output.data(), DType::BF16, {1, heads, tokens});
         ops::sparse_mqa_prefill(input, ring, chunk, 0, sink, 1, nullptr, nullptr, nullptr,

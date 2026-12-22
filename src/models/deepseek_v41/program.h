@@ -237,11 +237,13 @@ struct ProgramToggles {
     // Pool complete groups and finish the compressed KV bank per prompt tile.
     bool prefill_compressor_batched = false;
     bool prefill_pair_mqa = false;
+    bool prefill_mma_mqa = false; // opt-in BF16 tensor cores, changes accumulation order
     bool prefill_q5 = false;
     bool prefill_early_engram = false;
     bool prefill_early_upload = false;
     bool prefill_balance = false;
     bool prefill_skip_carry = false;
+    bool prefill_prompt_skip = false; // truncate distant internal chunks after the last KV source
     // Use packed direct Engram rows in the batched prefill front only.
     bool prefill_engram_batched = false;
     // INFERNIX_DEEPSEEK_PREFILL_ATTENTION_TILED=1 (default 0; needs PREFILL_ATTENTION_BATCHED):

@@ -155,8 +155,8 @@ struct Ev {
 template <typename Run> float time_us(cudaStream_t s, int iterations, Run&& run) {
     for (int i = 0; i < 5; ++i) { run(i); }
     check(cudaStreamSynchronize(s), "warm");
-    float best = 1e30F;
-    for (int sample = 0; sample < 3; ++sample) {
+    std::vector<float> samples(5);
+    for (int sample = 0; sample < 5; ++sample) {
         Ev a, b;
         check(cudaEventRecord(a.e, s), "rec");
         for (int i = 0; i < iterations; ++i) { run(i * 7 + sample * 131 + 5); }
@@ -164,9 +164,10 @@ template <typename Run> float time_us(cudaStream_t s, int iterations, Run&& run)
         check(cudaEventSynchronize(b.e), "sync");
         float ms = 0;
         check(cudaEventElapsedTime(&ms, a.e, b.e), "elapsed");
-        best = std::min(best, ms * 1000.0F / iterations);
+        samples[sample] = ms * 1000.0F / iterations;
     }
-    return best;
+    std::sort(samples.begin(), samples.end());
+    return samples[2];
 }
 
 // Q2_K: direct kernel launch (no QType); mirrors ds4_routed_experts.
@@ -225,6 +226,8 @@ void run_combo(int gate_id, int down_id, std::size_t pool_bytes, int iterations,
         const float o = 1.0F;
         check(cudaMemcpy(one, &o, 4, cudaMemcpyHostToDevice), "one");
     }
+    // Pool replication and input copies were issued on the default stream.
+    check(cudaStreamSynchronize(nullptr), "fixture ready");
     const auto ids_for = [&](int tokens, bool shared, int iteration) {
         std::vector<int> ids(tokens * kTopK);
         const int span = tokens * kTopK;
@@ -295,10 +298,74 @@ void run_combo(int gate_id, int down_id, std::size_t pool_bytes, int iterations,
         }
     };
 
+    // Compare the public launch to both specializations in this process, before
+    // timing. Keep the weighted sum and the Engine's unweighted columns distinct.
+    const auto check_iq2 = [&]<bool Sum>(const std::vector<int>& ids, float* output) {
+        if (gate_id != int(QType::GGUF_IQ2_XXS) ||
+            (down_id != int(QType::GGUF_IQ2_XXS) && down_id != int(QType::GGUF_IQ1_M))) {
+            return;
+        }
+        const int tokens = int(ids.size()) / kTopK;
+        k::Assignments a{};
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            a.gate[i] = pool.gate[ids[i]].qdata;
+            a.up[i] = pool.up[ids[i]].qdata;
+            a.down[i] = pool.down[ids[i]].qdata;
+            if constexpr (!Sum) { a.out[i] = output + i * kHidden; }
+        }
+        const std::size_t x_bytes = tokens * (kHidden / 32) * sizeof(block_q8_1);
+        auto* mid = reinterpret_cast<block_q8_1*>(static_cast<std::byte*>(ws) +
+                                                  ((x_bytes + 255) & ~std::size_t(255)));
+        const auto mid_bytes = ids.size() * (kWidth / 32) * sizeof(block_q8_1);
+        const auto out_bytes = (Sum ? tokens : ids.size()) * kHidden * sizeof(float);
+        const auto snapshot = [&] {
+            std::vector<std::byte> bytes(mid_bytes + out_bytes);
+            check(cudaMemcpyAsync(bytes.data(), mid, mid_bytes, cudaMemcpyDeviceToHost, s), "IQ2 mid");
+            check(cudaMemcpyAsync(bytes.data() + mid_bytes, output, out_bytes,
+                                  cudaMemcpyDeviceToHost, s), "IQ2 output");
+            check(cudaStreamSynchronize(s), "IQ2 parity");
+            for (std::size_t offset = mid_bytes; offset < bytes.size(); offset += sizeof(float)) {
+                float value;
+                std::memcpy(&value, bytes.data() + offset, sizeof(value));
+                if (!std::isfinite(value)) { throw std::runtime_error("IQ2 nonfinite output"); }
+            }
+            return bytes;
+        };
+        const auto actual = snapshot();
+        const auto compare = [&]<bool PackedSigns>() {
+            check(cudaMemsetAsync(mid, 0xFF, mid_bytes, s), "IQ2 poison mid");
+            check(cudaMemsetAsync(output, 0xFF, out_bytes, s), "IQ2 poison out");
+            k::gate_up_mid_q8_1<k::Format::IQ2_XXS, PackedSigns>
+                <<<dim3(kWidth / 64, unsigned(ids.size())), 256, 0, s>>>(
+                    a, static_cast<block_q8_1*>(ws), Sum ? static_cast<float*>(weights) : nullptr,
+                    mid, nullptr, kHidden, kWidth, kTopK, kLimit);
+            const dim3 grid(kHidden / 8, tokens);
+            float* summed = Sum ? output : nullptr;
+            if (down_id == int(QType::GGUF_IQ2_XXS)) {
+                k::down_sum_q8_1<k::Format::IQ2_XXS, 1, Sum, PackedSigns>
+                    <<<grid, 128, 0, s>>>(a, mid, summed, kHidden, kWidth, kTopK);
+            } else {
+                k::down_sum_q8_1<k::Format::IQ1_M, 1, Sum>
+                    <<<grid, 128, 0, s>>>(a, mid, summed, kHidden, kWidth, kTopK);
+            }
+            check(cudaGetLastError(), "IQ2 parity launch");
+            if (snapshot() != actual) { throw std::runtime_error("IQ2 Q8_1/FP32 bit mismatch"); }
+        };
+        compare.template operator()<false>();
+        compare.template operator()<true>();
+    };
+
     struct Scenario { int tokens; bool shared; };
-    for (Scenario sc : {Scenario{1, false}, Scenario{4, false}, Scenario{4, true}, Scenario{6, false},
-                        Scenario{6, true}}) {
+    for (Scenario sc : {Scenario{1, false}, Scenario{2, false}, Scenario{3, false}, Scenario{4, false},
+                        Scenario{4, true}, Scenario{5, false}, Scenario{6, false}, Scenario{6, true}}) {
         const int T = sc.tokens;
+        const bool iq2 = gate_id == int(QType::GGUF_IQ2_XXS) && ours_ok;
+        if (!iq2 && (T == 2 || T == 3 || T == 5)) { continue; }
+        if (iq2) {
+            const auto ids = ids_for(T, sc.shared, 3);
+            ds4_call(T, ids);
+            check_iq2.template operator()<true>(ids, static_cast<float*>(ds4_out));
+        }
         const int assignments = T * kTopK;
         const int distinct = sc.shared ? kTopK : assignments;
         const double bytes = double(pool.expert_bytes()) * distinct;
@@ -371,8 +438,10 @@ void run_combo(int gate_id, int down_id, std::size_t pool_bytes, int iterations,
                 for (int i = 0; i < kTopK; ++i) { e[i] = {&pool.gate[ids[i]], &pool.up[ids[i]], &pool.down[ids[i]]}; }
                 if (!ds4_expert_columns(in, e, cols, kLimit, ws, ws_bytes, s)) { throw std::runtime_error("cols declined"); }
             };
-            cols_us = time_us(s, iterations, [&](int it) { columns_call(ids_for(1, false, it)); });
             const auto ids = ids_for(1, false, 3);
+            columns_call(ids);
+            check_iq2.template operator()<false>(ids, static_cast<float*>(routed));
+            cols_us = time_us(s, iterations, [&](int it) { columns_call(ids_for(1, false, it)); });
             columns_call(ids);
             std::vector<float> got(std::size_t(kHidden) * kTopK), ref(kHidden);
             check(cudaMemcpyAsync(got.data(), routed, got.size() * 4, cudaMemcpyDeviceToHost, s), "got");
@@ -437,6 +506,8 @@ int main(int argc, char** argv) {
         check(cudaGetDeviceProperties(&prop, device), "prop");
         std::printf("{\"device\":%d,\"name\":\"%s\",\"sms\":%d,\"l2_MB\":%.0f}\n", device, prop.name,
                     prop.multiProcessorCount, prop.l2CacheSize / 1048576.0);
+        std::printf("{\"ds4_iq2_packed_signs\":%d,\"timing\":\"median_5\"}\n",
+                    int(k::iq2_packed_signs_enabled()));
         const int IQ1M = int(QType::GGUF_IQ1_M), XXS = int(QType::GGUF_IQ2_XXS),
                   XS = int(QType::GGUF_IQ2_XS), Q8 = int(QType::GGUF_Q8_0);
         const int combos[][2] = {{XXS, IQ1M}, {XXS, XXS}, {IQ1M, IQ1M}, {XS, IQ1M}, {XS, XS}, {XXS, kQ2K}, {Q8, Q8}};

@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "ops/common/warp.cuh"
+#include "ops/common/mma.cuh"
 
 #include <cuda_bf16.h>
 #include <math_constants.h>
@@ -322,6 +323,142 @@ __global__ void attention_pair_inverse_kernel(Attention args, const float* frequ
     }
 }
 
+__device__ __forceinline__ unsigned pack_mqa(__nv_bfloat16 x, __nv_bfloat16 y) {
+    return __bfloat16_as_ushort(x) | (unsigned(__bfloat16_as_ushort(y)) << 16);
+}
+
+// Each warp owns 128 features of 16 heads. Share a 16-key tile across all
+// four warps and combine their QK partials before the online softmax.
+__global__ void attention_mma_kernel(Attention args, const float* frequency) {
+    __shared__ __align__(16) __nv_bfloat16 kv[16][520];
+    __shared__ float scores[4][8][32];
+    __shared__ int valid[16];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int g = lane / 4, t = lane % 4;
+    for (auto job = std::int64_t(blockIdx.x) * 16; job < args.jobs; job += 16 * gridDim.x) {
+        const auto token = job / args.heads, head = job % args.heads;
+        const auto position = std::int64_t(args.begin) + args.first + token;
+        const auto first = max(std::int64_t(0), position - args.window_size + 1);
+        const auto window = position - first + 1;
+        const auto count = window + (args.selected_counts ? args.selected_counts[token] : args.selected_count);
+        unsigned q[8][4];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const auto* p = args.query + token * args.query_pitch + (head + g + 8 * (i % 2)) * 512
+                                + warp * 128 + k * 16 + 8 * (i / 2) + 2 * t;
+                q[k][i] = pack_mqa(p[0], p[1]);
+            }
+        }
+        float acc[16][4]{};
+        float peak[2] = {args.sinks[head + g], args.sinks[head + g + 8]};
+        float mass[2] = {1, 1};
+        for (std::int64_t base = 0; base < count; base += 16) {
+#pragma unroll
+            for (int r = warp; r < 16; r += 4) {
+                const auto index = base + r;
+                const __nv_bfloat16* key = nullptr;
+                if (index < window) {
+                    key = window_row(args, first + index);
+                } else if (index < count) {
+                    const int row = args.selected[token * args.selected_pitch + index - window];
+                    if (row >= 0) { key = args.compressed + std::int64_t(row) * 512; }
+                }
+                if (!lane) { valid[r] = key != nullptr; }
+#pragma unroll
+                for (int d = lane; d < 512; d += 32) {
+                    kv[r][d] = key ? key[d] : __float2bfloat16_rn(0.0F);
+                }
+            }
+            __syncthreads();
+            float dot[2][4]{};
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    unsigned b0, b1;
+                    ldmatrix_x2(b0, b1, smem_addr(&kv[8 * j + lane % 8]
+                                [warp * 128 + 16 * k + 8 * ((lane / 8) % 2)]));
+                    mma_bf16(dot[j][0], dot[j][1], dot[j][2], dot[j][3],
+                             q[k][0], q[k][1], q[k][2], q[k][3], b0, b1);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { scores[warp][i][lane] = dot[i / 4][i % 4]; }
+            __syncthreads();
+            unsigned high[4], low[4];
+            float rescale[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                float p[4], maximum = peak[h];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int slot = 4 * (i / 2) + h * 2 + i % 2;
+                    float score = scores[0][slot][lane] + scores[1][slot][lane]
+                                + scores[2][slot][lane] + scores[3][slot][lane];
+                    p[i] = valid[8 * (i / 2) + 2 * t + i % 2] ? score * args.scale : -CUDART_INF_F;
+                    maximum = fmaxf(maximum, p[i]);
+                }
+                maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, 1));
+                maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, 2));
+                rescale[h] = expf(peak[h] - maximum);
+                peak[h] = maximum;
+                float sum = 0;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    p[i] = expf(p[i] - maximum);
+                    sum += p[i];
+                }
+                sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+                sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+                mass[h] = mass[h] * rescale[h] + sum;
+                // Keep the BF16 rounding residual as a second PV product.
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const auto a = __float2bfloat16_rn(p[2 * j]);
+                    const auto b = __float2bfloat16_rn(p[2 * j + 1]);
+                    high[2 * j + h] = pack_mqa(a, b);
+                    low[2 * j + h] = pack_mqa(__float2bfloat16_rn(p[2 * j] - __bfloat162float(a)),
+                                               __float2bfloat16_rn(p[2 * j + 1] - __bfloat162float(b)));
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                unsigned v0, v1;
+                ldmatrix_x2_t(v0, v1, smem_addr(&kv[lane % 16][warp * 128 + 8 * k]));
+                float a = 0, b = 0, c = 0, d = 0;
+                mma_bf16(a, b, c, d, high[0], high[1], high[2], high[3], v0, v1);
+                mma_bf16(a, b, c, d, low[0], low[1], low[2], low[3], v0, v1);
+                acc[k][0] = acc[k][0] * rescale[0] + a;
+                acc[k][1] = acc[k][1] * rescale[0] + b;
+                acc[k][2] = acc[k][2] * rescale[1] + c;
+                acc[k][3] = acc[k][3] * rescale[1] + d;
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const int feature = warp * 128 + k * 8 + 2 * t;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                auto a = __float2bfloat16_rn(acc[k][2 * h] / mass[h]);
+                auto b = __float2bfloat16_rn(acc[k][2 * h + 1] / mass[h]);
+                if (frequency && feature >= 448) {
+                    const float x = __bfloat162float(a), y = __bfloat162float(b);
+                    float sine, cosine;
+                    sincosf(-__fmul_rn(float(position), frequency[(feature - 448) / 2]), &sine, &cosine);
+                    a = __float2bfloat16_rn(fmaf(x, cosine, -y * sine));
+                    b = __float2bfloat16_rn(fmaf(x, sine, y * cosine));
+                }
+                auto* out = args.out + token * args.output_pitch + (head + g + 8 * h) * 512 + feature;
+                out[0] = a;
+                out[1] = b;
+            }
+        }
+    }
+}
+
 template <int Warps, typename Accumulation>
 __global__ void attention_partitioned_fp64_kernel(Attention args) {
     static_assert(std::is_same_v<Accumulation, double>);
@@ -426,13 +563,13 @@ void sparse_mqa_prefill(const Tensor& query, const Tensor& old_window, const Ten
                             fp64_partitioned);
 }
 
-void sparse_mqa_prefill_tile(const Tensor& query, const Tensor& old_window,
+static void prefill_tile_impl(const Tensor& query, const Tensor& old_window,
                              const Tensor& chunk_kv, std::int32_t begin, std::int32_t first,
                              const Tensor& sinks, std::int32_t window_size,
                              const Tensor* compressed, const Tensor* selected,
                              const Tensor* selected_counts, float scale, Tensor& out,
                              cudaStream_t stream, SparseMqaPrecision precision,
-                             bool fp64_partitioned, const Tensor* inverse_frequency) {
+                             bool fp64_partitioned, const Tensor* inverse_frequency, bool mma) {
     if (fp64_partitioned && precision != SparseMqaPrecision::fp64) {
         throw std::invalid_argument("sparse MQA prefill: partitioned FP64 requires FP64 precision");
     }
@@ -482,7 +619,15 @@ void sparse_mqa_prefill_tile(const Tensor& query, const Tensor& old_window,
                    selected == nullptr ? 0 : selected->ne[0],
                    scale,
                    first};
-    if (inverse_frequency != nullptr) {
+    if (mma) {
+        if (precision != SparseMqaPrecision::fp32 || width != 512 || heads % 16 != 0) {
+            throw std::invalid_argument("sparse MQA prefill: invalid MMA profile");
+        }
+        if (inverse_frequency) { vector(*inverse_frequency, DType::FP32, 32); }
+        const auto blocks = static_cast<int>(std::min<std::int64_t>(jobs / 16, 65535));
+        attention_mma_kernel<<<blocks, 128, 0, stream>>>(
+            args, inverse_frequency ? static_cast<const float*>(inverse_frequency->data) : nullptr);
+    } else if (inverse_frequency != nullptr) {
         if (precision != SparseMqaPrecision::fp32 || width != 512 || heads % 2 != 0) {
             throw std::invalid_argument("sparse MQA prefill: invalid inverse rotary profile");
         }
@@ -501,6 +646,30 @@ void sparse_mqa_prefill_tile(const Tensor& query, const Tensor& old_window,
         attention_fp64_kernel<<<blocks, 128, 0, stream>>>(args);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+void sparse_mqa_prefill_tile(const Tensor& query, const Tensor& old_window,
+                             const Tensor& chunk_kv, std::int32_t begin, std::int32_t first,
+                             const Tensor& sinks, std::int32_t window_size,
+                             const Tensor* compressed, const Tensor* selected,
+                             const Tensor* selected_counts, float scale, Tensor& out,
+                             cudaStream_t stream, SparseMqaPrecision precision,
+                             bool fp64_partitioned, const Tensor* inverse_frequency) {
+    prefill_tile_impl(query, old_window, chunk_kv, begin, first, sinks, window_size, compressed,
+                      selected, selected_counts, scale, out, stream, precision, fp64_partitioned,
+                      inverse_frequency, false);
+}
+
+void sparse_mqa_prefill_tile_mma(const Tensor& query, const Tensor& old_window,
+                             const Tensor& chunk_kv, std::int32_t begin, std::int32_t first,
+                             const Tensor& sinks, std::int32_t window_size,
+                             const Tensor* compressed, const Tensor* selected,
+                             const Tensor* selected_counts, float scale, Tensor& out,
+                             cudaStream_t stream, SparseMqaPrecision precision,
+                             bool fp64_partitioned, const Tensor* inverse_frequency) {
+    prefill_tile_impl(query, old_window, chunk_kv, begin, first, sinks, window_size, compressed,
+                      selected, selected_counts, scale, out, stream, precision, fp64_partitioned,
+                      inverse_frequency, true);
 }
 
 }

@@ -373,7 +373,12 @@ void sampling_and_contract() {
     environment["INFERNIX_DEEPSEEK_KV_TAIL_EXPERTS"]     = "1";
     environment["INFERNIX_DEEPSEEK_KV_TAIL_EXPERTS_0"]   = "0";
     environment["INFERNIX_DEEPSEEK_KV_TAIL_MAX_SLOTS_1"] = "23";
+    environment["INFERNIX_DEEPSEEK_EXPERT_PIN_LIMIT_BYTES_0"] = "0";
     const auto lending = runtime::deepseek_v41_native_options(engine, read);
+    require(lending.segment_experts.at(0).pin_limit_bytes == 0 &&
+                lending.segment_experts.at(1).pin_limit_bytes == UINT64_MAX,
+            "expert pin budget overrides must be local to the segment");
+    environment.erase("INFERNIX_DEEPSEEK_EXPERT_PIN_LIMIT_BYTES_0");
     require(lending.segment_experts.size() == 2 && !lending.segment_experts[0].kv_tail_experts &&
                 lending.segment_experts[1].kv_tail_experts &&
                 lending.segment_experts[1].kv_tail_max_slots == 23,

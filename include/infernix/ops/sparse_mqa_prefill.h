@@ -68,4 +68,18 @@ void sparse_mqa_prefill_tile(const Tensor& query, const Tensor& old_window,
                              bool fp64_partitioned = false,
                              const Tensor* inverse_frequency = nullptr);
 
+/** Experimental BF16 Tensor Core attention with FP32 softmax and accumulation.
+ * Requires FP32 profile, D=512 and a multiple of 16 heads. Same tile, masking and
+ * optional inverse rotation contract. Reduction order differs from scalar decode.
+ */
+void sparse_mqa_prefill_tile_mma(const Tensor& query, const Tensor& old_window,
+                             const Tensor& chunk_kv, std::int32_t begin, std::int32_t first,
+                             const Tensor& sinks, std::int32_t window_size,
+                             const Tensor* compressed, const Tensor* selected,
+                             const Tensor* selected_counts, float scale, Tensor& out,
+                             cudaStream_t stream,
+                             SparseMqaPrecision precision = SparseMqaPrecision::fp32,
+                             bool fp64_partitioned = false,
+                             const Tensor* inverse_frequency = nullptr);
+
 }

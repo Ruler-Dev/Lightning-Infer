@@ -81,6 +81,8 @@ struct ExpertCacheOptions {
     // needs a CPU kernel whose results equal the GPU's (not ggml). Not with
     // background_promotions. INFERNIX_DEEPSEEK_KV_TAIL_EXPERTS[_n].
     bool kv_tail_experts            = false;
+    // Per-segment expert pinning only. Leave room for mandatory CUDA transfer buffers.
+    std::uint64_t pin_limit_bytes = UINT64_MAX;
     std::uint32_t kv_tail_max_slots = 0; // _KV_TAIL_MAX_SLOTS[_n]; 0: no limit
 };
 

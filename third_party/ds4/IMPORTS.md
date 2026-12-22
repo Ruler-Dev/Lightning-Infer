@@ -17,6 +17,121 @@
 | `src/models/deepseek_v41/prefill_experts.{h,cu}` | host side modeled on the ds4 vec impls | New Infernix host API: grouped launches per (gate, down) format pair, column gather, route-order combine (`INFERNIX_DEEPSEEK_PREFILL_EXPERT_MAJOR`). |
 | `src/models/deepseek_v41/ds4_experts.{h,cu}` | host side modeled on `ds4_mmq_moe_gate_up_mid_vec_impl` / `ds4_mmq_moe_down_sum6_vec_impl` | New Infernix host API (Weight/Tensor validation, format dispatch, workspace layout, `INFERNIX_DEEPSEEK_DS4_EXPERTS` switch, `INFERNIX_DEEPSEEK_DS4_DOWN_ROWS` tuning). |
 
+### Infernix INT8 Tensor Core prefill on sm_120a
+
+`INFERNIX_DEEPSEEK_EM_IMMA=1` opts into the eight-token grouped kernels
+for IQ2_XXS, IQ2_XS and IQ1_M. The default is off. Start a fresh process
+for each setting. The switch is read once and only affects grouped
+prefill. The four-token kernels, Q8_0 and decode keep their existing
+dispatch. Gate/up and down select their implementations independently.
+IMMA always computes 32 output channels per CTA, so `PREFILL_EM_DOWN_ROWS`
+only tunes the dp4a route. A short tile aliases its first row for padding
+and writes only the requested rows.
+
+Use the same DSA1 combo profile, artifact, placement, staging, chunking,
+and resource limits in all three runs. Keep the existing DS4 selection
+and `INFERNIX_DEEPSEEK_PREFILL_EXPERT_MAJOR=1`. The profile must already
+use grouped DS4 experts (`PREFILL_EM_KERNEL=ds4` or `auto` with
+`DS4_EXPERTS=1`). Keep the exact KV profile separate. The following
+settings all take the `INFERNIX_DEEPSEEK_` prefix.
+
+| Setting | Competitive control | Tile control | Candidate |
+|---|---:|---:|---:|
+| `PREFILL_EM_TILE` | 4 | 8 | 8 |
+| `PREFILL_EM_DOWN_ROWS` | 1 | 1 | 1 |
+| `EM_FULL_DOT` | 3 | 3 | 3 |
+| `DS4_IQ2_PACKED_SIGNS` | 0 | 0 | 0 |
+| `EM_IMMA` | 0 | 0 | 1 |
+
+The eight-token control isolates the MMA change. The four-token control
+is the performance baseline. `EM_FULL_DOT` affects only tile 4. For the
+integrated gate, compare the sum of `moe_ms` across all internal chunks
+of the 8192-ID prompt, without prefix reuse or prime. The target is 19 s,
+from the reported roughly 60 s MoE component of DSA1 combo. Record
+`wall_ms`, `attention_ms`, `sync_ms`, per-device GPU and upload times,
+grouped/exact counts and remote rows. Some counters overlap. Validate
+logits and state bitwise and report the 32 generated IDs. Repeat in ABBA
+order against each control. Report wall throughput separately. These
+are qualification instructions, with no measured IMMA speedup yet.
+
+#### Arithmetic and isolated checks
+
+Each warp computes one K32 group in alternating 256-element blocks for
+two original half-warp lanes. IQ2_XXS uses the existing `ops::mma_s8`
+K32 wrapper. IQ2_XS and IQ1_M use two K16 integer MMAs to retain their
+distinct half scales. IQ1_M encodes each coefficient in signed eighths
+(-9 to 9) and restores the factor 1/8 before applying the FP16 scales.
+Only integer products are combined by MMA. Each K32 group starts at zero.
+The FP32 lane chains, reduction offsets 8/4/2/1, clamp, SwiGLU, Q8_1
+rounding and ordered output sum retain DS4 semantics. Gate/up uses 16 KiB
+and down 8 KiB of shared memory per CTA. No device workspace is added.
+See NVIDIA's [MMA fragment layouts](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#warp-level-matrix-fragment-mma-16832)
+and the existing `src/ops/common/mma.cuh` implementation.
+
+On each device run `infernix_deepseek_v41_prefill_experts_gpu_test --device N`
+with `EM_IMMA` at 0 and 1 in separate processes. The test directly checks
+both implementations even with the flag off. It compares Q8_1 intermediates
+and FP32 outputs bitwise and checks both projection lengths against scalar
+FP64 references with independent decoding and explicit truncation bounds.
+
+Add `--bench-stages` for individual gate/up and down CUDA-event medians
+plus the dispatched pair. The tool constructs both tile sizes internally.
+Keep `EM_FULL_DOT=3` so the dispatched tile-4 pair matches the isolated
+`dp4a4full` measurement. The isolated routes use one down row for dp4a.
+Compare `dp4a8` and `imma8` at T=8, 16, 24 and 32 per expert, and report
+short and ragged cases as well. Stage medians are independent measurements
+and need not sum to the pair median. Check register spills and occupancy
+if performance is below target.
+
+### IQ2_XXS packed signs on sm_120a
+
+The first candidate used ggml's `ksigns64` sign table. It passed the
+correctness checks, but the reported comparisons against the original
+DS4 kernels showed 4-10% slower decode and up to 4% slower prefill.
+The table candidate was removed. These results apply to the first
+candidate only. The arithmetic variant still needs separate measurement.
+
+Set `INFERNIX_DEEPSEEK_DS4_IQ2_PACKED_SIGNS=1` before launch to select
+arithmetic sign expansion in DS4 routed and grouped gate/up and down
+projections. The first use caches the option. All other values select
+the original sign expansion. This option leaves the choice of DS4 to
+the caller. Keep DS4 off in the exact KV profile.
+
+The arithmetic variant keeps the unsigned IQ2_XXS grid and expands signs
+in registers. Multiplying the seven sign bits by `0x00204081` creates four
+nonoverlapping copies seven bits apart. The low bit of the population
+count supplies parity at bit 28. Extracting bits 0 and 4 of each byte
+gives two words of four 0/1 flags. Multiplication by 255 gives the XOR
+masks. Adding the flags after XOR cannot carry between bytes because
+the magnitudes are 8, 25 and 43. The signed dp4a operations, integer
+truncation, FP32 reductions, Q8_1 boundaries and slot order stay in place.
+
+Qualification on each device, with the switch at 0 and 1 in separate processes:
+
+- `infernix_deepseek_v41_prefill_experts_gpu_test --device N --bench` checks
+  both decoders against a scalar oracle for every octet, both adjacent
+  bit values and zero or set upper fields. It checks FP64 projections at
+  K=5120 and 2304 and Q8_1 and FP32 parity. Repeat with
+  `INFERNIX_DEEPSEEK_EM_FULL_DOT` at 0 and 3. Tile 4 covers both dot
+  modes and tile 8 uses the regular dot.
+- `infernix_deepseek_v41_ds4_experts_bench --device N --combo C`, with C=0
+  (XXS/IQ1_M) and C=1 (XXS/XXS), compares both kernel variants against the
+  selected DS4 launch for weighted T=1..6 and per-slot T=1. Use
+  `INFERNIX_DEEPSEEK_DS4_EXPERTS=0` for this standalone benchmark so the
+  separate ExpertBlock comparison stays independent. The benchmark calls
+  DS4 directly. Compare `cols_us` and `ds4_us` across sign settings.
+- Both tools report medians of five CUDA-event samples after warmup.
+  Alternate process order for at least five pairs. Report geometric mean
+  time ratios per device, worst shape and any regressions. Target at least
+  3% lower time and no repeatable slowdown above 2% on the main shapes.
+  For m13 Engine comparisons keep DS4 enabled, hold placement and residency
+  fixed and vary only the sign switch. Validate logits and state before
+  timing. Use ABBA with 8192 prompt IDs, prefix reuse disabled and prime
+  excluded. Pool computed tokens over elapsed prefill time and report
+  decode separately.
+
+### Existing switches
+
 Grouped prefill only, startup setting `INFERNIX_DEEPSEEK_EM_FULL_DOT`
 (default 0, bit 0 gate/up, bit 1 down). For four-token IQ tiles, compute
 the padded rows using the existing aliases of the first row and discard

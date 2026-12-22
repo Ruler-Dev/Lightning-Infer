@@ -25,7 +25,7 @@ std::optional<k::Format> format_of(QType type) {
 template <typename Fn> void dispatch(k::Format f, Fn&& fn) {
     switch (f) {
     case k::Format::IQ1_M: fn.template operator()<k::Format::IQ1_M>(); return;
-    case k::Format::IQ2_XXS: fn.template operator()<k::Format::IQ2_XXS>(); return;
+    case k::Format::IQ2_XXS: k::dispatch_iq2_xxs(fn); return;
     case k::Format::IQ2_XS: fn.template operator()<k::Format::IQ2_XS>(); return;
     case k::Format::Q8_0: fn.template operator()<k::Format::Q8_0>(); return;
     default: throw std::logic_error("DeepSeek prefill grouped experts: format");
@@ -40,21 +40,21 @@ void check_launch(const char* what) {
     }
 }
 
-template <k::Format F, int NC, bool FullDot = false>
+template <k::Format F, bool PackedSigns, int NC, bool FullDot = false>
 void launch_gate_up(const k::GroupedArgs& a, int tiles, const block_q8_1* xq, block_q8_1* midq,
                     int hidden, int width, float limit, cudaStream_t s) {
     const dim3 grid(width / 64, unsigned(tiles));
-    k::gate_up_grouped<F, NC, FullDot><<<grid, 256, 0, s>>>(a, xq, midq, hidden, width, limit);
+    k::gate_up_grouped<F, NC, FullDot, PackedSigns><<<grid, 256, 0, s>>>(a, xq, midq, hidden, width, limit);
 }
 
-template <k::Format F, int NC, bool FullDot = false>
+template <k::Format F, bool PackedSigns, int NC, bool FullDot = false>
 void launch_down(const k::GroupedArgs& a, int tiles, const block_q8_1* midq, float* out,
                  int hidden, int width, int rows, cudaStream_t s) {
     const dim3 grid((hidden + 8 * rows - 1) / (8 * rows), unsigned(tiles));
     switch (rows) {
-    case 1: k::down_grouped<F, 1, NC, FullDot><<<grid, 128, 0, s>>>(a, midq, out, hidden, width); break;
-    case 2: k::down_grouped<F, 2, NC, FullDot><<<grid, 128, 0, s>>>(a, midq, out, hidden, width); break;
-    default: k::down_grouped<F, 4, NC, FullDot><<<grid, 128, 0, s>>>(a, midq, out, hidden, width); break;
+    case 1: k::down_grouped<F, 1, NC, FullDot, PackedSigns><<<grid, 128, 0, s>>>(a, midq, out, hidden, width); break;
+    case 2: k::down_grouped<F, 2, NC, FullDot, PackedSigns><<<grid, 128, 0, s>>>(a, midq, out, hidden, width); break;
+    default: k::down_grouped<F, 4, NC, FullDot, PackedSigns><<<grid, 128, 0, s>>>(a, midq, out, hidden, width); break;
     }
 }
 
@@ -146,30 +146,43 @@ void prefill_grouped_experts(const PrefillGroupedLaunch& launch, const void* xq,
         const char* v = std::getenv("INFERNIX_DEEPSEEK_EM_FULL_DOT");
         return v && v[0] >= '1' && v[0] <= '3' && !v[1] ? v[0] - '0' : 0;
     }();
-    dispatch(*fg, [&]<k::Format F>() {
+    const bool imma = tile_tokens == 8 && k::imma_enabled();
+    dispatch(*fg, [&]<k::Format F, bool PackedSigns = false>() {
         if constexpr (F != k::Format::Q8_0) {
+            if (imma) {
+                k::imma_grouped<F, true, PackedSigns>
+                    <<<dim3(width / 32, launch.tiles), 256, 0, stream>>>(
+                        a, q, midq, nullptr, hidden, width, limit);
+                return;
+            }
             if (tile_tokens == 4 && (full_dot & 1)) {
-                launch_gate_up<F, 4, true>(a, launch.tiles, q, midq, hidden, width, limit, stream);
+                launch_gate_up<F, PackedSigns, 4, true>(a, launch.tiles, q, midq, hidden, width, limit, stream);
                 return;
             }
         }
         if (tile_tokens == 4) {
-            launch_gate_up<F, 4>(a, launch.tiles, q, midq, hidden, width, limit, stream);
+            launch_gate_up<F, PackedSigns, 4>(a, launch.tiles, q, midq, hidden, width, limit, stream);
         } else {
-            launch_gate_up<F, 8>(a, launch.tiles, q, midq, hidden, width, limit, stream);
+            launch_gate_up<F, PackedSigns, 8>(a, launch.tiles, q, midq, hidden, width, limit, stream);
         }
     });
-    dispatch(*fd, [&]<k::Format F>() {
+    dispatch(*fd, [&]<k::Format F, bool PackedSigns = false>() {
         if constexpr (F != k::Format::Q8_0) {
+            if (imma) {
+                k::imma_grouped<F, false, PackedSigns>
+                    <<<dim3(hidden / 32, launch.tiles), 256, 0, stream>>>(
+                        a, midq, nullptr, out, width, hidden, 0.0F);
+                return;
+            }
             if (tile_tokens == 4 && (full_dot & 2)) {
-                launch_down<F, 4, true>(a, launch.tiles, midq, out, hidden, width, down_rows, stream);
+                launch_down<F, PackedSigns, 4, true>(a, launch.tiles, midq, out, hidden, width, down_rows, stream);
                 return;
             }
         }
         if (tile_tokens == 4) {
-            launch_down<F, 4>(a, launch.tiles, midq, out, hidden, width, down_rows, stream);
+            launch_down<F, PackedSigns, 4>(a, launch.tiles, midq, out, hidden, width, down_rows, stream);
         } else {
-            launch_down<F, 8>(a, launch.tiles, midq, out, hidden, width, down_rows, stream);
+            launch_down<F, PackedSigns, 8>(a, launch.tiles, midq, out, hidden, width, down_rows, stream);
         }
     });
     check_launch("grouped experts");

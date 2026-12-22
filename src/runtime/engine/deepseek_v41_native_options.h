@@ -360,6 +360,8 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
             throw std::invalid_argument("DeepSeek background promotion option outside its domain");
         }
         // Experts in the unwritten tails of the compressed KV banks (construction only).
+        target.pin_limit_bytes = unsigned_value(
+            "INFERNIX_DEEPSEEK_EXPERT_PIN_LIMIT_BYTES" + suffix, target.pin_limit_bytes);
         target.kv_tail_experts =
             flag("INFERNIX_DEEPSEEK_KV_TAIL_EXPERTS" + suffix, target.kv_tail_experts);
         const auto tail_slots = unsigned_value("INFERNIX_DEEPSEEK_KV_TAIL_MAX_SLOTS" + suffix,
@@ -583,12 +585,14 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
         toggles.head_gemv_v2     = flag("INFERNIX_DEEPSEEK_HEAD_GEMV_V2", false);
         toggles.prefill_engram_batched =
             flag("INFERNIX_DEEPSEEK_PREFILL_ENGRAM_BATCHED", false);
+        toggles.prefill_mma_mqa = flag("INFERNIX_DEEPSEEK_PREFILL_MMA_MQA", false);
         toggles.prefill_pair_mqa = flag("INFERNIX_DEEPSEEK_PREFILL_PAIR_MQA", false);
         toggles.prefill_q5 = flag("INFERNIX_DEEPSEEK_PREFILL_Q5", false);
         toggles.prefill_early_engram = flag("INFERNIX_DEEPSEEK_PREFILL_EARLY_ENGRAM", false);
         toggles.prefill_early_upload = flag("INFERNIX_DEEPSEEK_PREFILL_EARLY_UPLOAD", false);
         toggles.prefill_balance = flag("INFERNIX_DEEPSEEK_PREFILL_BALANCE", false);
         toggles.prefill_skip_carry = flag("INFERNIX_DEEPSEEK_PREFILL_SKIP_CARRY", false);
+        toggles.prefill_prompt_skip = flag("INFERNIX_DEEPSEEK_PREFILL_PROMPT_SKIP", false);
         toggles.prefill_compressor_batched =
             flag("INFERNIX_DEEPSEEK_PREFILL_COMPRESSOR_BATCHED", false);
         toggles.prefill_direct_columns =
@@ -667,7 +671,7 @@ deepseek_v41_native_options(const EngineOptions& engine, const DeepSeekEnvironme
               "PROMOTION_COUNT", "PROMOTION_MARGIN", "TRANSACTIONAL_EXCHANGE",
               "BACKGROUND_PROMOTIONS", "BACKGROUND_CHUNK_BYTES", "BACKGROUND_LINK_SECONDS",
               "BACKGROUND_MARGIN", "BACKGROUND_BYTES", "KV_TAIL_EXPERTS",
-              "KV_TAIL_MAX_SLOTS"}) {
+              "KV_TAIL_MAX_SLOTS", "EXPERT_PIN_LIMIT_BYTES"}) {
             if (environment("INFERNIX_DEEPSEEK_" + std::string(field) + suffix)) {
                 segment_budgets = true;
             }
@@ -719,7 +723,8 @@ inline bool deepseek_v41_runtime_switchable(std::string_view key) {
         "PREFILL_EM_GPU_ROW_US", "PREFILL_EM_LINK_GBPS"};
     if (std::find(global.begin(), global.end(), key) != global.end()) { return true; }
     // WP3 exact schedule switches (ProgramToggles, copied by update_runtime_options).
-    static constexpr std::array<std::string_view, 67> schedule{
+    static constexpr std::array<std::string_view, 68> schedule{
+        "PREFILL_PROMPT_SKIP",
         "DECODE_PIPELINE", "EVENT_PROFILE", "STEP_PROFILE",     "DEVICE_FINITE_CHECK",
         "ASYNC_ROUTING",   "CPU_LANE_IO",   "CPU_LANE_OVERLAP", "PREFILL_LOCAL_MOE",
         "DSPARK_VERIFY_CPU_EXPERTS", "CPU_BATCH_REUSE", "ATTENTION_BATCH_FP64", "LEAN_DECODE",

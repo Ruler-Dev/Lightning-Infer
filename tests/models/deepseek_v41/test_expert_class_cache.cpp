@@ -51,6 +51,8 @@ void host_block_fallback() {
         require(pinned.pinned() && pinned.size() == 256 && pinned.data(), "pinned host owner");
         ExpertHostBlock moved(std::move(pinned));
         require(moved.pinned() && moved.data(), "pinned host move lost bytes");
+        ExpertHostBlock limited(256, pin, unpin, 255);
+        require(!limited.pinned() && limited.data(), "pin budget exceeded");
         ExpertHostBlock pageable(512, unavailable, unpin);
         require(!pageable.pinned() && pageable.size() == 512 && pageable.data(),
                 "pageable fallback was not allocated");

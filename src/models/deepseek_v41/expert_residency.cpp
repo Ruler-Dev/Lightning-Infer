@@ -469,7 +469,8 @@ struct ExpertResidency::Impl {
                     }
                     CUDA_CHECK(status);
                     return pointer;
-                }, [](std::byte* pointer) { (void)cudaFreeHost(pointer); });
+                }, [](std::byte* pointer) { (void)cudaFreeHost(pointer); },
+                options.pin_limit_bytes - counters.host_pinned_bytes);
             const auto& allocated = host.back();
             if (allocated.pinned()) { counters.host_pinned_bytes += bytes; }
             else { counters.host_pageable_bytes += bytes; }

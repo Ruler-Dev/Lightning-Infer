@@ -27,6 +27,30 @@ void rejects(Function&& function) {
 
 int main() {
     try {
+        // A prefill call can publish its own prefix, independently of any later calls.
+        std::vector<std::uint32_t> ratios(40, 1);
+        std::fill_n(ratios.begin(), 20, 2);
+        std::vector<bool> sources(40);
+        sources[2] = sources[20] = true;
+        std::array<std::uint32_t, 2> engram{1, 14};
+        const auto limit = [&](std::uint32_t remaining) {
+            return prompt_layer_limit(ratios, sources, engram, 128, remaining);
+        };
+        constexpr auto warm = 19 * 127 + 128;
+        require(limit(warm - 1) == 40 && limit(warm) == 21 && limit(warm + 1) == 21);
+        require(limit(8191 - 4915) == 21 && limit(8191 - 6553) == 40 && limit(0) == 40);
+        engram[1] = 21;
+        require(limit(8192) == 40);
+        engram[1] = 14;
+        ratios[39] = 2;
+        require(limit(8192) == 40);
+        ratios[39] = 1;
+        sources[39] = true;
+        require(limit(8192) == 40);
+        sources[39] = false;
+        sources[20] = false;
+        require(limit(8192) == 40);
+
         ExpertPromotionBudget bytes(40000000, 0.013);
         for (int index = 0; index < 3; ++index) {
             require(bytes.admits(10229760));

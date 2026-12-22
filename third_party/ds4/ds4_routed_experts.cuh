@@ -28,6 +28,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 #ifndef GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_DECL_CUDA
@@ -68,6 +69,45 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     return s * 0x01010101;
 }
 
+// Host dispatch only. The option never enables DS4 or changes the stored format.
+inline bool iq2_packed_signs_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("INFERNIX_DEEPSEEK_DS4_IQ2_PACKED_SIGNS");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return enabled;
+}
+
+template <typename Fn> inline void dispatch_iq2_xxs(Fn& fn) {
+    if (iq2_packed_signs_enabled()) {
+        fn.template operator()<Format::IQ2_XXS, true>();
+    } else {
+        fn.template operator()<Format::IQ2_XXS, false>();
+    }
+}
+
+template <bool PackedSigns>
+static __device__ __forceinline__ int2 iq2_signed_grid(uint2 grid, unsigned field) {
+    if constexpr (PackedSigns) {
+        // Replicate the seven signs at offsets 0, 7, 14 and 21. Bits 0,8,16,24
+        // select signs 0..3. Bits 4,12,20 select 4..6 and bit 28 holds parity.
+        const unsigned seven = field & 127U;
+        const unsigned spread = (seven * 0x00204081U) | (unsigned(__popc(seven)) << 28);
+        const unsigned lo = spread & 0x01010101U;
+        const unsigned hi = (spread >> 4) & 0x01010101U;
+        // Each 0/1 byte expands to 0/255. The nonzero IQ2_XXS magnitudes
+        // (8, 25, 43) prevent carries when adding one to complemented bytes.
+        return make_int2(int((grid.x ^ (lo * 255U)) + lo),
+                         int((grid.y ^ (hi * 255U)) + hi));
+    } else {
+        const uint32_t signs = unpack_ksigns(field);
+        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+        return make_int2(__vsub4(grid.x ^ signs0, signs0), __vsub4(grid.y ^ signs1, signs1));
+    }
+}
+
+template <bool PackedSigns>
 static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(const void* __restrict__ vbq,
                                                             const block_q8_1* __restrict__ bq8_1,
                                                             const int& kbx, const int& iqs) {
@@ -79,13 +119,11 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(const void* __restr
 #pragma unroll
     for (int k0 = 0; k0 < 8; k0 += 2) {
         const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[aux8[k0 / 2]];
-        const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
-        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-        const int grid0 = __vsub4(grid_pos.x ^ signs0, signs0);
+        const int2 signed_grid = iq2_signed_grid<PackedSigns>(grid_pos, aux32 >> (7 * k0 / 2));
+        const int grid0 = signed_grid.x;
         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, k0 + 0);
         sumi = __dp4a(grid0, u0, sumi);
-        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-        const int grid1 = __vsub4(grid_pos.y ^ signs1, signs1);
+        const int grid1 = signed_grid.y;
         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, k0 + 1);
         sumi = __dp4a(grid1, u1, sumi);
     }
@@ -200,11 +238,11 @@ static __device__ __forceinline__ float vec_dot_q8_0_q8_1(const void* __restrict
     return __half2float(bq8_0->d) * __low2float(bq8_1->ds) * (float)sumi;
 }
 
-template <Format F> struct Traits;
-template <> struct Traits<Format::IQ2_XXS> {
+template <Format F, bool PackedSigns = false> struct Traits;
+template <bool PackedSigns> struct Traits<Format::IQ2_XXS, PackedSigns> {
     static constexpr int qk = QK_K, qi = QI2_XXS, vdr = 2;
     static __device__ __forceinline__ float dot(const void* w, const block_q8_1* y, int kbx, int iqs) {
-        return vec_dot_iq2_xxs_q8_1(w, y, kbx, iqs);
+        return vec_dot_iq2_xxs_q8_1<PackedSigns>(w, y, kbx, iqs);
     }
 };
 template <> struct Traits<Format::IQ2_XS> {
@@ -264,12 +302,12 @@ static __device__ __forceinline__ float half_warp_sum(float v) {
 // ---- gate + up + clamped SwiGLU (* router weight) -> Q8_1 mid --------------------------------
 // ds4_mmq_moe_gate_up_mid_q8_1_qwarp32_kernel with per-assignment pointers and an in-CTA Q8_1
 // epilogue. 256 threads: 16 half-warps x 4 rows = 64 rows per CTA. grid (width / 64, assignments).
-template <Format F>
+template <Format F, bool PackedSigns = false>
 static __global__ void __launch_bounds__(256)
     gate_up_mid_q8_1(const Assignments a, const block_q8_1* __restrict__ xq,
                      const float* __restrict__ weights, block_q8_1* __restrict__ midq,
                      float* __restrict__ mid_f32, int hidden, int width, int top_k, float clamp) {
-    using T = Traits<F>;
+    using T = Traits<F, PackedSigns>;
     constexpr int lanes_per_k = T::qi / T::vdr;
     constexpr int blocks_per_iter = T::vdr * 16 / T::qi;
     const int lane = threadIdx.x & 15, row_lane = threadIdx.x >> 4;
@@ -328,11 +366,11 @@ static __global__ void __launch_bounds__(256)
 // ds4_mmq_moe_down_sum6_q8_1_qwarp32_kernel with per-assignment pointers and runtime top_k.
 // SUM = false (Infernix): each slot's result goes to its own a.out[assignment] column.
 // 128 threads: 8 half-warps x ROWS rows. grid (ceil(hidden / (8 * ROWS)), tokens).
-template <Format F, int ROWS, bool SUM = true>
+template <Format F, int ROWS, bool SUM = true, bool PackedSigns = false>
 static __global__ void __launch_bounds__(128)
     down_sum_q8_1(const Assignments a, const block_q8_1* __restrict__ midq, float* __restrict__ out,
                   int hidden, int width, int top_k) {
-    using T = Traits<F>;
+    using T = Traits<F, PackedSigns>;
     constexpr int lanes_per_k = T::qi / T::vdr;
     constexpr int blocks_per_iter = T::vdr * 16 / T::qi;
     const int lane = threadIdx.x & 15, row_lane = threadIdx.x >> 4;

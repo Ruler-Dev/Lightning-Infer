@@ -24,14 +24,14 @@ std::optional<k::Format> format_of(QType type) {
 
 std::size_t align256(std::size_t value) { return (value + 255) & ~std::size_t(255); }
 
-template <k::Format F>
+template <k::Format F, bool PackedSigns>
 void launch_gate_up(dim3 grid, const k::Assignments& a, const block_q8_1* xq, const float* weights,
                     block_q8_1* midq, int hidden, int width, int top_k, float limit, cudaStream_t s) {
-    k::gate_up_mid_q8_1<F><<<grid, 256, 0, s>>>(a, xq, weights, midq, nullptr, hidden, width, top_k,
-                                                 limit);
+    k::gate_up_mid_q8_1<F, PackedSigns><<<grid, 256, 0, s>>>(
+        a, xq, weights, midq, nullptr, hidden, width, top_k, limit);
 }
 
-template <k::Format F, bool SUM>
+template <k::Format F, bool SUM, bool PackedSigns>
 void launch_down(int tokens, const k::Assignments& a, const block_q8_1* midq, float* out, int hidden,
                  int width, int top_k, cudaStream_t s) {
     // ds4 uses 8 rows per half-warp (64 rows per CTA); with few tokens that is only
@@ -45,17 +45,17 @@ void launch_down(int tokens, const k::Assignments& a, const block_q8_1* midq, fl
     const int r = rows ? rows : 1; // measured best on both GPUs for T = 1..6
     const dim3 grid((hidden + 8 * r - 1) / (8 * r), tokens);
     switch (r) {
-    case 1: k::down_sum_q8_1<F, 1, SUM><<<grid, 128, 0, s>>>(a, midq, out, hidden, width, top_k); break;
-    case 2: k::down_sum_q8_1<F, 2, SUM><<<grid, 128, 0, s>>>(a, midq, out, hidden, width, top_k); break;
-    case 4: k::down_sum_q8_1<F, 4, SUM><<<grid, 128, 0, s>>>(a, midq, out, hidden, width, top_k); break;
-    default: k::down_sum_q8_1<F, 8, SUM><<<grid, 128, 0, s>>>(a, midq, out, hidden, width, top_k); break;
+    case 1: k::down_sum_q8_1<F, 1, SUM, PackedSigns><<<grid, 128, 0, s>>>(a, midq, out, hidden, width, top_k); break;
+    case 2: k::down_sum_q8_1<F, 2, SUM, PackedSigns><<<grid, 128, 0, s>>>(a, midq, out, hidden, width, top_k); break;
+    case 4: k::down_sum_q8_1<F, 4, SUM, PackedSigns><<<grid, 128, 0, s>>>(a, midq, out, hidden, width, top_k); break;
+    default: k::down_sum_q8_1<F, 8, SUM, PackedSigns><<<grid, 128, 0, s>>>(a, midq, out, hidden, width, top_k); break;
     }
 }
 
 template <typename Fn> bool dispatch(k::Format f, Fn&& fn) {
     switch (f) {
     case k::Format::IQ1_M: fn.template operator()<k::Format::IQ1_M>(); return true;
-    case k::Format::IQ2_XXS: fn.template operator()<k::Format::IQ2_XXS>(); return true;
+    case k::Format::IQ2_XXS: k::dispatch_iq2_xxs(fn); return true;
     case k::Format::IQ2_XS: fn.template operator()<k::Format::IQ2_XS>(); return true;
     case k::Format::Q2_K: fn.template operator()<k::Format::Q2_K>(); return true;
     case k::Format::Q8_0: fn.template operator()<k::Format::Q8_0>(); return true;
@@ -135,15 +135,15 @@ bool run(const Tensor& input, std::span<const Ds4ExpertWeights> experts, int top
     k::quantize_bf16_q8_1<<<dim3((hidden + 255) / 256, tokens), 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(input.data), xq, hidden);
     const dim3 grid(width / 64, unsigned(experts.size()));
-    dispatch(*fg, [&]<k::Format F>() {
-        launch_gate_up<F>(grid, a, xq, weights, midq, hidden, width, top_k, limit, stream);
+    dispatch(*fg, [&]<k::Format F, bool PackedSigns = false>() {
+        launch_gate_up<F, PackedSigns>(grid, a, xq, weights, midq, hidden, width, top_k, limit, stream);
     });
-    dispatch(*fd, [&]<k::Format F>() {
+    dispatch(*fd, [&]<k::Format F, bool PackedSigns = false>() {
         if (output) {
-            launch_down<F, true>(tokens, a, midq, static_cast<float*>(output->data), hidden, width,
-                                 top_k, stream);
+            launch_down<F, true, PackedSigns>(tokens, a, midq, static_cast<float*>(output->data),
+                                          hidden, width, top_k, stream);
         } else {
-            launch_down<F, false>(tokens, a, midq, nullptr, hidden, width, top_k, stream);
+            launch_down<F, false, PackedSigns>(tokens, a, midq, nullptr, hidden, width, top_k, stream);
         }
     });
     const auto err = cudaGetLastError();

@@ -8,6 +8,30 @@
 
 namespace infernix::models::deepseek_v41 {
 
+// Exclusive layer limit for one complete internal chunk. Run the first ratio-one
+// source in full, including its compressor. Later indexers only select from this
+// bank for their current column. Each skipped layer expands a dependency by W-1.
+// Retain another W full columns so every ring is valid at this call's checkpoint.
+inline std::uint32_t prompt_layer_limit(std::span<const std::uint32_t> ratios,
+                                        const std::vector<bool>& kv_source,
+                                        std::span<const std::uint32_t> engram,
+                                        std::uint32_t window, std::uint32_t remaining) {
+    const auto layers = static_cast<std::uint32_t>(ratios.size());
+    if (!window || kv_source.size() != layers) { return layers; }
+    std::uint32_t source = 0;
+    while (source < layers && ratios[source] != 1) { ++source; }
+    if (!source || source == layers || !kv_source[source]) { return layers; }
+    const auto limit = source + 1;
+    for (auto layer = limit; layer < layers; ++layer) {
+        if (ratios[layer] != 1 || kv_source[layer]) { return layers; }
+    }
+    for (auto layer : engram) {
+        if (layer >= limit) { return layers; }
+    }
+    const auto required = std::uint64_t(layers - limit) * (window - 1) + window;
+    return remaining >= required ? limit : layers;
+}
+
 struct ExpertRoute {
     std::uint32_t column, rank;
     bool operator==(const ExpertRoute&) const = default;
