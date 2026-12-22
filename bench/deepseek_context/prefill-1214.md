@@ -62,3 +62,43 @@ INFERNIX_DEEPSEEK_PREFILL_ENGRAM_BATCHED=1
 Both devices passed sparse MQA FP64 oracle checks, grouped expert tests and Q5 projection comparisons. Packed sign extraction on IQ2 reduced synthetic decode times slightly (throughput geometric means +1.4% to +7.7% across devices and format pairs). Prefill gains varied across shapes and runs. Keep it experimental. The FP64 oracle for IMMA compares the quantized operation, not an unquantized model.
 
 On 128 sampled IQ4_NL Engram rows the symmetric 3-bit and 2-bit experiments had relative L2 errors of 20.21% and 46.18%. These are row-level errors, not an end-to-end accuracy metric. No table was requantized. Fewer bits alone cannot remove the minimum page cost of independent random SSD reads.
+
+## Basalt long-context follow-up
+
+Basalt 0.10.0, text-only conversion of the same seven shards, 5080 first
+and PRO 4000 second, PCI bus order. Settings for the local stdin protocol:
+
+```text
+basalt.exe --serve --model PACK --gpu 1,0 --gpu-mode peer --spec 0 --max-context 262144 --prompt-cache 0 --conversation-cache-mib 0 --ple-io direct --pool-workers 8 --ram-reserve-mib 7168 --vram-reserve-mib 1024
+```
+
+Change only the GPU mode to split for the other arm. The engine reported FP8+FP4 KV.
+The large run first used the descending order with split then peer,
+then ascending with peer then split. Each of the four fresh processes ran
+four independent greedy requests. No prefix tokens were reused. The OS
+page cache was not flushed. Input was a truncated archive of Python
+standard library excerpts, asking for an embedded six-digit assignment,
+an extraction function, tests and a failure-handling explanation. For
+the final comparison the assignments started at offsets 3935, 783, 71034
+and 2136 in ascending input size, between source blocks. An earlier
+generator could split a quoted string and is excluded from this table.
+
+| Input tokens | Peer prefill | Split prefill | Peer decode | Split decode |
+|---:|---:|---:|---:|---:|
+| 8192 | 700.1 | 350.8 | 14.61 | 20.12 |
+| 32768 | 900.3 | 833.4 | 15.81 | 23.68 |
+| 131072 | 1535.6 | 1127.7 | 15.82 | 22.79 |
+| 260000 | 1201.4 | 1171.0 | 15.38 | 10.72 |
+| Total tokens / total phase time | 1234.9 | 1077.5 | 15.32 | 17.58 |
+
+Each cell combines two runs. Times come from DONE. Decode counts generated
+tokens less one per request. Excludes load time. All 16 outputs stopped
+before 1536 generated tokens and recovered the correct number. For each
+of 16 implementations the extracted function passed basic assignment,
+ignored comment with trailing inline comment, whitespace after unrelated
+text, and extraction from the actual full input. These 64 checks are
+narrow tests, not general code quality or numerical equivalence. Generated
+lengths differed (4961 tokens on peer, 5637 on split). At 260000 input
+tokens split varied from 8.85 to 13.67 decode intervals/s, peer from 14.83
+to 16.10. A separate 261632-token input correctly retrieved a value near
+the start. These are single-request results, not concurrency measurements.
