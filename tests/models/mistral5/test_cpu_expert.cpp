@@ -3,9 +3,11 @@
 // The lane quantizes activations to Q8_K, so it is compared within a tolerance; the worker count
 // must not change a single bit. Also times one decode-sized round (10 experts).
 #include "models/mistral5/cpu/expert.h"
+#include "models/deepseek_v41/cpu/ggml_expert.h"
 #include "ops/linear/gguf/blocks_cpu.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -13,12 +15,40 @@
 #include <cstdlib>
 #include <iostream>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 using namespace infernix;
 using namespace infernix::models::mistral5;
 
 namespace {
+
+void check_q8_blocks() {
+    namespace avx = infernix::models::deepseek_v41::cpu::detail;
+    for (const int sign : {0, 1, -1}) {
+        std::array<float, 256> input{};
+        // The first absolute maximum sets the sign, even across SIMD lanes.
+        input[15] = 127.0F * sign;
+        input[16] = -input[15];
+        input[255] = 2.5F * sign;
+        alignas(32) std::array<std::byte, avx::ggml_q8_k_block_bytes> block;
+        block.fill(std::byte{0x55});
+        avx::ggml_quantize_block_avx2(input.data(), block.data(), nullptr);
+        const float scale = static_cast<float>(-sign);
+        std::array<std::int8_t, 256> codes{};
+        std::array<std::int16_t, 16> sums{};
+        if (sign) {
+            sums[0] = codes[15] = -127;
+            sums[1] = codes[16] = 127;
+            sums[15] = codes[255] = -2; // ties round to even
+        }
+        if (std::memcmp(block.data(), &scale, sizeof(scale)) ||
+            std::memcmp(block.data() + sizeof(scale), codes.data(), sizeof(codes)) ||
+            std::memcmp(block.data() + sizeof(scale) + sizeof(codes), sums.data(), sizeof(sums))) {
+            throw std::runtime_error("AVX2 Q8_K scale, codes or block sums differ");
+        }
+    }
+}
 
 constexpr std::uint16_t kHalves[] = {0x2000, 0x2400, 0x1C00, 0x2200}; // small positive FP16 scales
 
@@ -99,6 +129,21 @@ bool check(QType up_format, QType down_format, double tolerance) {
     std::vector<float> both(2 * latent);
     lane.run_pair(experts, experts, inputs.data(), both.data(), 11);
     if (up_format != QType::FP32) {
+        // Compare separate processes so each can select its own startup-only CPU flags.
+        if (const char* path = std::getenv("M5_CPU_REFERENCE")) {
+            std::ifstream in(path, std::ios::binary);
+            for (const auto* result : {&both, &one}) {
+                std::vector<float> expected(result->size());
+                const auto bytes = expected.size() * sizeof(float);
+                if (!in.read(reinterpret_cast<char*>(expected.data()), static_cast<std::streamsize>(bytes)) ||
+                    std::memcmp(result->data(), expected.data(), bytes) != 0) {
+                    throw std::runtime_error("missing, truncated or mismatched CPU reference");
+                }
+            }
+            if (in.peek() != std::char_traits<char>::eof()) {
+                throw std::runtime_error("trailing data in CPU reference");
+            }
+        }
         if (const char* dump = std::getenv("M5_CPU_RESULT")) {
             std::ofstream out(dump, std::ios::binary);
             out.write(reinterpret_cast<const char*>(both.data()), both.size()*sizeof(float));
@@ -184,6 +229,7 @@ int main() try {
         std::cout << "SKIP: no AVX2/FMA/F16C\n";
         return 77;
     }
+    check_q8_blocks();
     bool ok = check(QType::FP32, QType::FP32, 1e-5);
     ok      = check(QType::GGUF_IQ2_XXS, QType::GGUF_Q2_K, 3e-2) && ok;
     if (!ok) {

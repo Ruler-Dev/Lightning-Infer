@@ -1325,3 +1325,35 @@ relative L2 0.000357 against FP64 on the decoded rows, with no incorrect
 index selections. Program test mode `kv` passed on both mini fixtures,
 including parallel prefill and context overflow. The full 422B checkpoint
 has not been timed or quality-qualified with these options.
+
+## Parallel route ranking and forced decode replay
+
+The 422B Windows test used a PRO 4000 Blackwell followed by a 5080, split at
+36, 40960 capacity, half caches, frequency placement, 48 GiB pinned and a
+10868-token prompt. Four processes ran control, parallel, parallel, control.
+Each interleaved two spans for four passes apiece. Excluding the first pass
+per span per process, median prefill over six samples was 499.73 vs 504.60
+tok/s at span 8192 and 497.24 vs 509.85 at span 10867. All spans produced
+top-1 ID 34 and all four 64-token outputs matched byte for byte. Set
+`INFERNIX_M5_PARALLEL_ROUTE=1` to rank independent token rows when the pool
+is idle. Serial weighting and token-order bookkeeping are retained.
+
+A separate serial replay fed identical sequences of 882, 1536 and 1536
+tokens at 262144 capacity with INT8 caches and fixed expert slots. Record
+one array of token IDs per turn in `replay_ids` and use `--live serial`.
+Compare `predicted_ids` separately from `fed_ids`. These are teacher-forced
+measurements and do not measure speculative acceptance or free generation.
+
+| Configuration | Combined tok/s | Predictions differing from control |
+|---|---:|---:|
+| Control | 12.233 | 0 |
+| PAIR_LOAD=8, PARALLEL_WARM=1, CPU_Q8_AVX2=1 | 12.307 | 0 |
+| 300 borrowed KV slots | 12.317 | 72 |
+
+All three environment names above take the INFERNIX_M5_ prefix. The paired
+projection check passed on both GPUs. Single-run differences below one
+percent are inconclusive. The borrowed-slot path changed 7, 22 and 43
+predictions respectively. A separate live hybrid run measured 14.78 vs
+14.33 tok/s with different generated sequences. Do not select lending
+by default from these results. These runs do not establish full-window
+quality or equivalence to unquantized caches.

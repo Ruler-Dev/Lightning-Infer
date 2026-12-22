@@ -110,6 +110,7 @@ struct ProgramCounters {
     double upload_seconds = 0;
     std::uint64_t expert_swaps = 0;                        // warming exchanges
     std::uint64_t device_cache_bytes = 0;                  // usable expert slots, borrowed ones included
+    std::uint64_t parallel_route_rows = 0; // token-layer rows actually ranked on the worker pool
     std::size_t borrowed_slots = 0;                        // of them, still in unused attention cache rows
     double residency_seconds = 0;
     std::uint64_t grouped_experts = 0, expert_groups = 0;

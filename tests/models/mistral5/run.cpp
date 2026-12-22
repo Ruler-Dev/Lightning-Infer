@@ -333,6 +333,9 @@ int main(int argc, char** argv) try {
                     if (run) { rates[index].push_back(rate); }
                     program.step(prompt.back(), nullptr, &logits);
                     const auto top = std::max_element(logits.begin(), logits.end()) - logits.begin();
+                    std::cerr << "prefill first token s " << seconds(start)
+                              << " parallel route rows " << after.parallel_route_rows - before.parallel_route_rows
+                              << '\n';
                     std::cerr << "span " << bench_spans[index] << " run " << run + 1 << ": " << rate
                               << " tok/s, uploads " << after.uploaded_experts - before.uploaded_experts
                               << ", direct " << after.direct_uploads - before.direct_uploads
@@ -399,6 +402,7 @@ int main(int argc, char** argv) try {
                 generated.push_back(token);
             }
             const double decode = seconds(start);
+            std::cerr << "parallel route rows " << program.counters().parallel_route_rows << std::endl;
             std::cerr << "prompt " << prompt.size() << " tokens: prefill " << prompt.size() - 1 << " in " << prefill
                       << " s (" << (prompt.size() - 1) / std::max(prefill, 1e-9) << " tok/s), decode "
                       << generated.size() << " in " << decode << " s (" << generated.size() / std::max(decode, 1e-9)

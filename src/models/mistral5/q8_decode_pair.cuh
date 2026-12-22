@@ -120,7 +120,7 @@ __global__ void __launch_bounds__(256) q8_pair_kernel(const unsigned char* weigh
 void matvec_q8_0_pair(const void* weight, int rows, int cols, const float* x, float* out, cudaStream_t stream) {
     static const int mode = [] {
         const auto* value = std::getenv("INFERNIX_M5_PAIR_LOAD");
-        return value && *value >= '1' && *value <= '6' ? *value-'0' : 0;
+        return value && *value >= '1' && *value <= '8' ? *value-'0' : 0;
     }();
     matvec_q8_0_pair_variant(weight,rows,cols,x,out,stream,mode);
 }
@@ -132,6 +132,12 @@ void matvec_q8_0_pair_variant(const void* weight, int rows, int cols, const floa
         matvec_q8_0(weight, rows, cols, x, out, stream);
         matvec_q8_0(weight, rows, cols, x + cols, out + rows, stream);
         return;
+    }
+    // On both SM120 devices 12 rows win on these common dense projections.
+    // Keep eight rows for short outputs and unmeasured shapes.
+    if (variant == 8) {
+        variant = ((cols == 5632 && (rows == 5632 || rows == 7168)) ||
+                   (cols == 7168 && rows == 5632)) ? 7 : 1;
     }
     const int warps = groups < 8 ? groups : 8;
     // Three 16-byte reads stay inside each row when it has a whole
@@ -147,6 +153,7 @@ void matvec_q8_0_pair_variant(const void* weight, int rows, int cols, const floa
     case 4: q8_pair_kernel<false,3,4><<<(rows+3)/4, warps*32, 0, stream>>>(src,rows,blocks,x,out); break;
     case 5: q8_pair_kernel<false,3,12><<<(rows+11)/12, warps*32, 0, stream>>>(src,rows,blocks,x,out); break;
     case 6: q8_pair_kernel<false,3,16><<<(rows+15)/16, warps*32, 0, stream>>>(src,rows,blocks,x,out); break;
+    case 7: q8_pair_kernel<false,1,12><<<(rows+11)/12, warps*32, 0, stream>>>(src,rows,blocks,x,out); break;
     default: q8_pair_kernel<false><<<(rows+7)/8, warps*32, 0, stream>>>(src,rows,blocks,x,out); break;
     }
     CUDA_CHECK(cudaGetLastError());

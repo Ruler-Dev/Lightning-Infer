@@ -19,6 +19,22 @@ constexpr std::size_t kUpRows = 32, kDownRows = 32, kQ8K = INFERNIX_GGML_Q8_K_BL
 
 bool quantized(QType format) { return format != QType::FP32; }
 
+void quantize_q8(const float* input, std::byte* output, std::size_t count) noexcept {
+    static_assert(kQ8K == team::ggml_q8_k_block_bytes);
+    static const bool avx2 = [] {
+        const char* value = std::getenv("INFERNIX_M5_CPU_Q8_AVX2");
+        return value && value[0] == '1' && !value[1];
+    }();
+    if (!avx2) {
+        infernix_ggml_quantize_row_q8_K(input, output, static_cast<std::int64_t>(count));
+        return;
+    }
+    // Both latent and hidden widths are validated as complete Q8_K blocks.
+    for (std::size_t i = 0; i < count; i += 256, output += kQ8K) {
+        team::ggml_quantize_block_avx2(input + i, output, nullptr);
+    }
+}
+
 struct Round {
     std::span<const ExpertView> experts;
     std::size_t latent, width;
@@ -45,8 +61,8 @@ void quantize_item(const void* context, std::size_t item) noexcept {
     const Round& r           = *static_cast<const Round*>(context);
     const std::size_t blocks = r.width / 256, row = item / blocks, block = item % blocks;
     if (!quantized(r.experts[row].down_format)) { return; }
-    infernix_ggml_quantize_row_q8_K(r.hidden + row * r.width + block * 256,
-                                    r.q_hidden + (row * blocks + block) * kQ8K, 256);
+    quantize_q8(r.hidden + row * r.width + block * 256,
+                r.q_hidden + (row * blocks + block) * kQ8K, 256);
 }
 
 void down_item(const void* context, std::size_t item) noexcept {
@@ -209,7 +225,7 @@ void ExpertLane::run_batch(std::span<const ExpertView> first, std::span<const Ex
         row = {lists[t], latent_, width_, clamp_, latent + t * latent_, q_latent_.data() + t * qx,
                q_hidden_.data() + base * qh, hidden_.data() + base * width_, out_.data() + base * latent_, up, down};
         if (any_up && !lists[t].empty()) {
-            infernix_ggml_quantize_row_q8_K(row.x, q_latent_.data() + t * qx, static_cast<std::int64_t>(latent_));
+            quantize_q8(row.x, q_latent_.data() + t * qx, latent_);
         }
     }
     const bool paired = tokens == 2;

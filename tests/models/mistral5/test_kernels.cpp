@@ -1,6 +1,6 @@
 // Mistral 5 one-token matrix-vector kernels against an FP64 product over exactly decoded weights
 // (random valid Q8_0, IQ2_XXS and Q2_K blocks at Flash shapes), with timings.
-//   infernix_mistral5_kernels_test [device [int8 | int8-long]]
+//   infernix_mistral5_kernels_test [device [int8 | int8-long | pair-only]]
 #include "core/device.h"
 #include "models/mistral5/kernels.h"
 #include "ops/linear/gguf/blocks_cpu.h"
@@ -14,6 +14,7 @@
 #include <iterator>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -32,7 +33,7 @@ struct Format {
     void (*run)(const void*, int, int, const float*, float*, cudaStream_t);
 };
 
-bool check(const Format& f, int rows, int cols, std::mt19937_64& rng) {
+bool check(const Format& f, int rows, int cols, std::mt19937_64& rng, bool pair_only = false) {
     const std::size_t bytes = std::size_t(rows) * cols / f.block_values * f.block_bytes;
     std::vector<std::byte> host(bytes);
     for (std::size_t at = 0; at + 8 <= bytes; at += 8) {
@@ -107,10 +108,12 @@ bool check(const Format& f, int rows, int cols, std::mt19937_64& rng) {
     }
     if (f.run == kernels::matvec_q8_0_pair && cols%256==0) {
         std::vector<float> trial(got.size());
-        for (int mode=0; mode<=6; ++mode) {
+        for (int mode = 0; mode <= 8; ++mode) {
+            if (pair_only && mode != 1 && mode != 7 && mode != 8) { continue; }
             const auto run = [&] {
                 kernels::matvec_q8_0_pair_variant(weight,rows,cols,static_cast<float*>(dx),static_cast<float*>(dout),nullptr,mode);
             };
+            CUDA_CHECK(cudaMemset(dout, 0xff, trial.size() * sizeof(float)));
             run();
             CUDA_CHECK(cudaMemcpy(trial.data(),dout,trial.size()*sizeof(float),cudaMemcpyDeviceToHost));
             if (std::memcmp(trial.data(),got.data(),trial.size()*sizeof(float))) {
@@ -191,6 +194,7 @@ bool check_decode_experts(int count, int latent, int width, float clamp) {
         }
         return out;
     };
+    std::vector<float> serial_hidden(count * width), serial_rows(count * latent);
     for (int e = 0; e < count; ++e) {
         jobs.scale[e] = 0.75F / (e + 1);
         auto h = product(true, width, input, jobs.up[e]);
@@ -204,10 +208,22 @@ bool check_decode_experts(int count, int latent, int width, float clamp) {
         kernels::sqrelu(hidden, width, clamp, nullptr);
         kernels::matvec_q2_k(jobs.down[e], latent, width, hidden, rows, nullptr);
         kernels::axpy(sum, rows, jobs.scale[e], latent, nullptr);
+        CUDA_CHECK(cudaMemcpy(serial_hidden.data() + e * width, hidden, width * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(serial_rows.data() + e * latent, rows, latent * sizeof(float), cudaMemcpyDeviceToHost));
     }
     CUDA_CHECK(cudaMemcpy(serial.data(), sum, latent * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemset(hidden, 0xff, serial_hidden.size() * sizeof(float)));
+    CUDA_CHECK(cudaMemset(rows, 0xff, serial_rows.size() * sizeof(float)));
     kernels::decode_experts(jobs, latent, width, clamp, dx, hidden, rows, sum, nullptr);
     CUDA_CHECK(cudaMemcpy(got.data(), sum, latent * sizeof(float), cudaMemcpyDeviceToHost));
+    const auto matches = [](const std::vector<float>& expected, const float* device) {
+        std::vector<float> actual(expected.size());
+        const auto bytes = expected.size() * sizeof(float);
+        CUDA_CHECK(cudaMemcpy(actual.data(), device, bytes, cudaMemcpyDeviceToHost));
+        return std::memcmp(expected.data(), actual.data(), bytes) == 0;
+    };
+    const bool hidden_equal = matches(serial_hidden, hidden);
+    const bool rows_equal = matches(serial_rows, rows);
     if (width == 7168) {
         cudaEvent_t start, stop;
         CUDA_CHECK(cudaEventCreate(&start));
@@ -233,8 +249,9 @@ bool check_decode_experts(int count, int latent, int width, float clamp) {
     }
     const double relative = std::sqrt(err / norm);
     const bool equal = std::memcmp(serial.data(), got.data(), latent * sizeof(float)) == 0;
-    std::cout << "grouped experts " << count << " relative L2 " << relative << " serial equal " << equal << '\n';
-    return relative < 1e-5 && equal;
+    std::cout << "grouped experts " << count << " relative L2 " << relative << " serial equal " << equal
+              << " hidden equal " << hidden_equal << " rows equal " << rows_equal << '\n';
+    return relative < 1e-5 && equal && hidden_equal && rows_equal;
 }
 
 // The batched attention at Flash's geometry: tensor-core forms against the FP32 ones, and the
@@ -863,7 +880,15 @@ bool check_tokens(const Format& f, int rows, int cols, int tokens, std::mt19937_
 } // namespace
 
 int main(int argc, char** argv) try {
-    CUDA_CHECK(cudaSetDevice(argc > 1 ? std::stoi(argv[1]) : 0));
+    const std::string only = argc > 2 ? argv[2] : "";
+    const bool pair_only = only == "pair-only";
+    std::size_t parsed = 0;
+    const int device = argc > 1 ? std::stoi(argv[1], &parsed) : 0;
+    if (argc > 3 || (argc > 1 && (parsed != std::strlen(argv[1]) || device < 0)) ||
+        (argc > 2 && !pair_only && only != "int8" && only != "int8-long")) {
+        throw std::invalid_argument("usage: infernix_mistral5_kernels_test [device [int8 | int8-long | pair-only]]");
+    }
+    CUDA_CHECK(cudaSetDevice(device));
     const Format wide{"Q8_0", QType::GGUF_Q8_0, 32, 34, {0}, kernels::matvec_q8_0};
     const Format planes{"Q8_0 planes", QType::GGUF_Q8_0, 32, 34, {0}, kernels::matvec_q8_0_pair_planes};
     const Format pair{"Q8_0 pair", QType::GGUF_Q8_0, 32, 34, {0}, kernels::matvec_q8_0_pair};
@@ -875,19 +900,22 @@ int main(int argc, char** argv) try {
     std::mt19937_64 rng(20261219);
     bool ok = true;
     std::mt19937_64 int8_rng(20261221); // its own stream: the other checks keep their data
-    const std::string only = argc > 2 ? argv[2] : "";
     if (only == "int8" || only == "int8-long") {
         // int8-long: the last rows of Flash's full context.
         ok = only == "int8" ? check_int8_caches(int8_rng) : check_attention_int8(262141, 4, int8_rng);
         std::cout << (ok ? "PASS" : "FAIL") << ": Mistral 5 INT8 caches\n";
         return ok ? 0 : 1;
     }
-    ok = check_int8_caches(int8_rng) && ok;
+    if (!pair_only) { ok = check_int8_caches(int8_rng) && ok; }
     // Flash: square projections, mixer keys, hidden up/down, latent maps, a slice of the head,
     // and an odd block count (falls back to one warp per row).
     const int shapes[][2] = {{5632, 5632}, {768, 5632}, {7168, 5632}, {5632, 7168}, {1536, 5632},
                              {5632, 1536}, {128, 5632}, {32768, 5632}, {512, 96}};
     for (const auto& shape : shapes) {
+        if (pair_only) {
+            ok = check(pair, shape[0], shape[1], rng, true) && ok;
+            continue;
+        }
         auto planar = rng;
         if (shape[1] % 64 == 0) { ok = check(planes, shape[0], shape[1], planar) && ok; }
         auto paired = rng;
@@ -900,8 +928,12 @@ int main(int argc, char** argv) try {
         ok = check(narrow, shape[0], shape[1], rng) && ok;
     }
     auto extra = rng;
-    ok = check(pair, 769, 1536, extra) && ok;   // partial output tile
-    ok = check(pair, 5632, 22528, extra) && ok; // several logical groups per warp
+    ok = check(pair, 769, 1536, extra, pair_only) && ok;   // partial output tile
+    ok = check(pair, 5632, 22528, extra, pair_only) && ok; // several logical groups per warp
+    if (pair_only) {
+        std::cout << (ok ? "PASS" : "FAIL") << ": Mistral 5 Q8 pair\n";
+        return ok ? 0 : 1;
+    }
     ok = check(candidate, 71, 5632, rng) && ok;
     ok = check(iq2, 7168, 1536, rng) && ok;
     ok = check_decode_experts(1, 256, 512, 0) && ok;

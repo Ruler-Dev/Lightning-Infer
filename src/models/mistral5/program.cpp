@@ -114,8 +114,9 @@ public:
     }
 
     // Runs body(0..count-1) on the pool and the caller; returns when all are done. `body` must not throw.
-    void each(std::size_t count, const std::function<void(std::size_t)>& body) {
-        if (count == 0) { return; }
+    // Optional work can decline to join the shared barrier if another segment is busy.
+    bool each(std::size_t count, const std::function<void(std::size_t)>& body, bool only_if_idle = false) {
+        if (count == 0) { return true; }
         std::atomic<std::size_t> next{0};
         const auto drain = [&] {
             for (std::size_t index; (index = next.fetch_add(1)) < count;) { body(index); }
@@ -123,6 +124,7 @@ public:
         const std::size_t helpers = std::min(threads_.size(), count - 1);
         {
             const std::lock_guard lock(mutex_);
+            if (only_if_idle && pending_ != 0) { return false; }
             pending_ += helpers;
             for (std::size_t index = 0; index < helpers; ++index) { jobs_.emplace_back(drain); }
         }
@@ -130,6 +132,7 @@ public:
         drain();
         std::unique_lock lock(mutex_);
         done_.wait(lock, [this] { return pending_ == 0; });
+        return true;
     }
 
 private:
@@ -490,7 +493,7 @@ struct Program::Impl {
     // Between tokens no prefill is in flight. Batch both transfer directions
     // through pinned memory, waiting once per wave. Sort by heat with the
     // same tie order as the scalar scan (block, expert and physical slot).
-    std::uint64_t warm_batch(Segment& s, std::size_t budget) {
+    std::uint64_t warm_batch(Segment& s, std::size_t budget, PinnedBuffer& exchange) {
         const auto experts = c.moe.experts;
         std::vector<std::uint64_t> incoming;
         std::vector<std::size_t> outgoing;
@@ -550,7 +553,7 @@ struct Program::Impl {
         }
         return count;
     }
-    PinnedBuffer exchange;
+    PinnedBuffer warm_exchange, second_warm_exchange;
 
     void warm(Segment& s, Scratch& scratch, std::uint32_t budget = 0) {
         if (!budget) { budget = options.expert_swaps_per_token; }
@@ -1418,6 +1421,7 @@ struct Program::Impl {
         std::size_t chunk_off = 0;  // the chunk's first row in the span
         std::uint32_t position = 0; // the chunk's first row in the context
         std::vector<std::vector<std::pair<std::int32_t, float>>> by_expert;
+        std::vector<std::uint32_t> route_ranks;
         std::vector<Job> uploads;
         std::vector<std::vector<cpu::ExpertView>> cpu_views;
         std::vector<std::int32_t> pair_rows;
@@ -1555,6 +1559,11 @@ struct Program::Impl {
         }
     }
 
+    const bool parallel_route = [] {
+        const char* value = std::getenv("INFERNIX_M5_PARALLEL_ROUTE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+
     void moe_route_tokens(Segment& s, std::size_t block, const std::string& base) {
         const auto& m       = c.moe;
         const std::string p = base + "moe/";
@@ -1575,17 +1584,34 @@ struct Program::Impl {
         P().counters.route_wait_seconds +=
             std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_start).count();
         const auto& bias = model.host(p + "router_bias");
-        std::vector<std::uint32_t> ranked(m.experts);
-        std::vector<double> weights(m.used);
-        for (int t = 0; t < P().T; ++t) {
-            const float* score = P().host.data() + std::size_t(t) * m.experts;
-            std::iota(ranked.begin(), ranked.end(), 0U);
+        // Resolve the segment's thread-local scratch before dispatch. Workers only read
+        // scores and write disjoint rows. Keep weight math and route accounting in token order.
+        const float* scores = P().host.data();
+        auto& ranks = P().route_ranks;
+        const std::size_t rows = P().T;
+        const bool parallel = parallel_route && rows >= 64;
+        ranks.resize((parallel ? rows : 1) * m.experts);
+        const auto rank_row = [&](std::size_t t, std::uint32_t* ranked) {
+            const float* score = scores + t * m.experts;
+            std::iota(ranked, ranked + m.experts, 0U);
             // The `used` best, ties to the lower id, in rank order (a stable sort's first entries).
             const auto better = [&](std::uint32_t l, std::uint32_t r) {
                 const float sl = score[l] + bias[l], sr = score[r] + bias[r];
                 return sl > sr || (sl == sr && l < r);
             };
-            std::partial_sort(ranked.begin(), ranked.begin() + m.used, ranked.end(), better);
+            std::partial_sort(ranked, ranked + m.used, ranked + m.experts, better);
+        };
+        constexpr std::size_t tile = 16;
+        const bool ready = parallel && pool.each((rows + tile - 1) / tile, [&](std::size_t index) {
+            const std::size_t end = std::min(rows, (index + 1) * tile);
+            for (std::size_t t = index * tile; t < end; ++t) { rank_row(t, ranks.data() + t * m.experts); }
+        }, true);
+        if (ready) { P().counters.parallel_route_rows += rows; }
+        std::vector<double> weights(m.used);
+        for (int t = 0; t < P().T; ++t) {
+            const float* score = scores + std::size_t(t) * m.experts;
+            auto* ranked = ranks.data() + (ready ? std::size_t(t) * m.experts : 0);
+            if (!ready) { rank_row(t, ranked); }
             double maximum = -INFINITY, denominator = 0;
             for (std::size_t slot = 0; slot < m.used; ++slot) {
                 weights[slot] = log_sigmoid(score[ranked[slot]]);
@@ -1601,7 +1627,7 @@ struct Program::Impl {
                 heat[block * m.experts + ranked[slot]] += 1.0F;
             }
             if (P().chunk_off + static_cast<std::size_t>(t) + 1 == static_cast<std::size_t>(P().S)) {
-                P().routed.emplace_back(ranked.begin(), ranked.begin() + m.used);
+                P().routed.emplace_back(ranked, ranked + m.used);
                 P().routed_blocks.push_back(b);
             }
         }
@@ -2160,6 +2186,7 @@ struct Program::Impl {
         into.cpu_join_seconds += from.cpu_join_seconds;
         into.uploaded_experts += from.uploaded_experts, into.upload_seconds += from.upload_seconds;
         into.expert_swaps += from.expert_swaps, into.cpu_seconds += from.cpu_seconds;
+        into.parallel_route_rows += from.parallel_route_rows;
         into.route_wait_seconds += from.route_wait_seconds;
         from = ProgramCounters{};
         for (const auto& [name, entry] : scratch1.profile) {
@@ -2297,9 +2324,22 @@ std::uint64_t Program::warm_turn(std::uint32_t budget) {
     p.prefix_valid = false;
     if (std::getenv("INFERNIX_M5_BATCH_WARM")) {
         std::uint64_t swaps = 0;
-        for (auto& s : p.segments) {
+        const auto run = [&](auto& s, PinnedBuffer& staging) {
             const DeviceGuard guard(s.device);
-            swaps += p.warm_batch(s, budget);
+            return p.warm_batch(s, budget, staging);
+        };
+        // At this boundary there are no outstanding forwards. Each segment owns
+        // disjoint blocks, slot owners and host frames. Each needs its own pinned
+        // scratch until both streams have finished. Join even on an exception.
+        const auto* parallel = std::getenv("INFERNIX_M5_PARALLEL_WARM");
+        if (p.segments.size() == 2 && parallel && std::strcmp(parallel, "1") == 0) {
+            auto second = std::async(std::launch::async, [&] {
+                return run(p.segments[1], p.second_warm_exchange);
+            });
+            swaps = run(p.segments[0], p.warm_exchange);
+            swaps += second.get();
+        } else {
+            for (auto& s : p.segments) { swaps += run(s, p.warm_exchange); }
         }
         p.scratch0.counters.expert_swaps += swaps;
         return swaps;

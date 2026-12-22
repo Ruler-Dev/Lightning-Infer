@@ -320,11 +320,13 @@ struct Trial {
     std::vector<int> ids;
     std::vector<std::uint32_t> draft_routes;
     int pairs = 0, accepted = 0, skipped = 0, looked_up = 0, lookup_hits = 0;
+    std::vector<int> replay_predictions;
     double seconds = 0, predict_ms = 0, verify_ms = 0, advance_ms = 0;
     double cpu_ms = 0, join_ms = 0, router_ms = 0;
 };
 
-Trial generate(Program& program, MtpHead* head, std::span<const int> prompt, int eos, std::size_t limit, float min_margin, bench::Policy mode, bool reuse, unsigned live_turn = 0, unsigned live_budget = 0, unsigned fence = 0) {
+Trial generate(Program& program, MtpHead* head, std::span<const int> prompt, int eos, std::size_t limit, float min_margin, bench::Policy mode, bool reuse, unsigned live_turn = 0, unsigned live_budget = 0, unsigned fence = 0,
+               std::span<const int> replay = {}) {
     // All variants share the same frozen placement and target arithmetic.
     DecodeOptions decode{true, true, false, false, true, false, false, true, false, true};
     const auto schedule = [&](unsigned window) {
@@ -340,9 +342,17 @@ Trial generate(Program& program, MtpHead* head, std::span<const int> prompt, int
     }
     std::vector<float> logits, hidden, first_hidden;
     Trial result;
+    if (!replay.empty()) {
+        if (head || !live_turn || replay.size() > limit) { throw std::invalid_argument("invalid serial replay"); }
+        limit = replay.size();
+        result.replay_predictions.reserve(limit);
+    }
     result.ids.reserve(limit);
     const auto argmax = [&]() {
-        return static_cast<int>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        const int chosen = static_cast<int>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        if (replay.empty()) { return chosen; }
+        result.replay_predictions.push_back(chosen);
+        return replay[result.ids.size()];
     };
     const auto ms_since = [](Clock::time_point start) {
         return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -443,11 +453,27 @@ Trial generate(Program& program, MtpHead* head, std::span<const int> prompt, int
 // One persistent target, one incremental prompt per turn. Trial replays do
 // not contribute any extra heat. Only the assistant draft cache is per reply.
 void conversation(Program& program, MtpHead& head, const frontend::Tekken& tekken,
-                  const std::string& path, int eos, unsigned context, unsigned budget, bool all, int live, unsigned fence) {
+                  const std::string& path, int eos, unsigned context, unsigned budget, bool all, int live, unsigned fence, int vocab) {
     std::ifstream input(path);
     const auto task = artifact::Json::parse(input);
     const int limit = task.at("max_new").get<int>();
     if (limit < 1 || limit > 8192 || task.value("thinking", false)) { throw std::invalid_argument("unsupported conversation"); }
+    // A forced serial replay isolates routing cost from generation length. Keep
+    // predictions separate so fed IDs cannot be mistaken for greedy parity.
+    std::vector<std::vector<int>> replay;
+    if (task.contains("replay_ids")) {
+        replay = task.at("replay_ids").get<std::vector<std::vector<int>>>();
+        if (all || live != bench::Serial || replay.size() != task.at("turns").size()) {
+            throw std::invalid_argument("replay_ids needs one trace per turn and --live serial");
+        }
+        for (const auto& ids : replay) {
+            if (ids.empty() || ids.size() > static_cast<std::size_t>(limit) ||
+                std::find(ids.begin(), ids.end()-1, eos) != ids.end()-1 ||
+                std::any_of(ids.begin(), ids.end(), [=](int id) { return id < 0 || id >= vocab; })) {
+                throw std::invalid_argument("invalid replay token sequence");
+            }
+        }
+    }
     std::vector<int> history;
     unsigned turn = 0;
     for (const auto& text : task.at("turns")) {
@@ -500,7 +526,8 @@ void conversation(Program& program, MtpHead& head, const frontend::Tekken& tekke
             if (live >= 0 ? i != live : (i == bench::Spin || (!all && i != bench::Serial && i != bench::HybridGate))) { continue; }
             const auto before = program.counters();
             const auto uploads = head.uploads();
-            auto trial = generate(program, i ? &head : nullptr, history, eos, limit, 1, static_cast<bench::Policy>(i), live < 0, live < 0 ? 0 : turn, budget, fence);
+            auto trial = generate(program, i ? &head : nullptr, history, eos, limit, 1, static_cast<bench::Policy>(i), live < 0, live < 0 ? 0 : turn, budget, fence,
+                                  replay.empty() ? std::span<const int>{} : std::span<const int>(replay.at(turn-1)));
             const auto& c = program.counters();
             const auto counts = program.route_counts();
             if (!i || live >= 0) { expected = trial.ids; routes.assign(counts.begin(),counts.end()); }
@@ -516,12 +543,19 @@ void conversation(Program& program, MtpHead& head, const frontend::Tekken& tekke
             const bool thinking = low || trial.ids.front() == tekken.special_id("[THINK]");
             const auto answer = !thinking ? trial.ids.begin() : closed == trial.ids.end() ? closed : closed+1;
             const auto answer_tokens = std::count_if(answer, trial.ids.end(), [&](int id) { return id != eos; });
-            artifact::Json row{{"turn",turn},{"audit_tokens",audit_ids.size()},{"answer_tokens",answer_tokens},{"reasoning_closed",!thinking || closed!=trial.ids.end()},{"mode",bench::names[i]},{"prompt",history.size()},
+            artifact::Json row{{"turn",turn},{"borrowed_slots",c.borrowed_slots},{"parallel_route_rows",c.parallel_route_rows},{"audit_tokens",audit_ids.size()},{"answer_tokens",answer_tokens},{"reasoning_closed",!thinking || closed!=trial.ids.end()},{"mode",bench::names[i]},{"prompt",history.size()},
                 {"delta",suffix.size()},{"prefill_s",prefill},{"tokens",trial.ids.size()},{"seconds",trial.seconds},
                 {"tps",trial.ids.size()/trial.seconds},{"match",live >= 0 || !i ? artifact::Json(nullptr) : artifact::Json(match)},{"accepted",trial.accepted},{"pairs",trial.pairs},
                 {"mtp_routes",trial.draft_routes},{"mtp_uploads",head.uploads()-uploads},{"draft_ms",trial.predict_ms},{"lookup_hits",trial.lookup_hits},{"cpu_ms",trial.cpu_ms},{"join_ms",trial.join_ms},{"router_ms",trial.router_ms},
                 {"hits",c.expert_hits-before.expert_hits},{"cpu",c.cpu_experts-before.cpu_experts},
                 {"ids",trial.ids},{"text",tekken.decode(std::vector<int>(answer,trial.ids.end()))},{"eos",trial.ids.back()==eos}};
+            if (!replay.empty()) {
+                row["mode"] = "serial_forced";
+                row["predicted_ids"] = trial.replay_predictions;
+                row["fed_ids"] = trial.ids;
+                row.erase("ids");
+                row.erase("text");
+            }
             std::cout << row.dump(-1,' ',false,artifact::Json::error_handler_t::replace) << std::endl;
             if (!match) { throw std::runtime_error("conversation greedy mismatch"); }
             if (program.position()==last-1 && !std::equal(counts.begin(),counts.end(),routes.begin(),routes.end())) {
@@ -637,6 +671,8 @@ int main(int argc, char** argv) try {
     const bool oracle = std::string(argv[2]) == "--oracle";
     std::vector<std::string> paths;
     std::string routes, edit_prompt, trace_prefix, session;
+    unsigned context_rows = 0, kv_slots = 0;
+    bool int8_caches = false;
     unsigned turn_budget = 48, mtp_slots = 0, workers = 11, chunk = 512, fence = 0;
     std::vector<std::size_t> fixed_slots;
     int live = -1;
@@ -652,6 +688,18 @@ int main(int argc, char** argv) try {
             return std::string(argv[i]);
         };
         if (flag == "--paired") { paired = true; }
+        else if (flag == "--context" || flag == "--kv-experts") {
+            const auto raw = arg();
+            if (raw.empty() || raw.find_first_not_of("0123456789") != std::string::npos) {
+                throw std::invalid_argument("expected unsigned decimal integer for " + flag);
+            }
+            const auto value = std::stoull(raw);
+            if (value > UINT32_MAX || (!value && flag == "--context")) {
+                throw std::invalid_argument("invalid context or KV expert count");
+            }
+            (flag == "--context" ? context_rows : kv_slots) = static_cast<unsigned>(value);
+        }
+        else if (flag == "--int8-caches") { int8_caches = true; }
         else if (flag == "--conversation") { session = arg(); paired = true; }
         else if (flag == "--live") {
             const auto name = arg();
@@ -679,6 +727,9 @@ int main(int argc, char** argv) try {
         else if (flag == "--split") { split = std::stoul(arg()); }
         else if (flag.starts_with("--")) { throw std::invalid_argument("unknown option " + flag); }
         else { paths.push_back(flag); }
+    }
+    if (kv_slots && (session.empty() || live < 0 || policies)) {
+        throw std::invalid_argument("--kv-experts requires one live conversation without policy probes");
     }
     if (fence>7 || (fence && (session.empty() || live<0))) { throw std::invalid_argument("lane fence needs live conversation and mode 0..7"); }
     if (!oracle && ((paths.empty() && session.empty()) || tokens < 2 || tokens > 4096 || !split)) {
@@ -731,7 +782,12 @@ int main(int argc, char** argv) try {
         const frontend::Tekken tekken(model.vocabulary(), static_cast<int>(config.special_count));
         ProgramOptions options;
         options.max_context = static_cast<std::uint32_t>(std::min<std::uint64_t>(session.empty() ? 8192 : 69632, config.context_length));
-        options.host_experts = options.half_caches = options.tensor_prefill = true;
+        if (context_rows > config.context_length) { throw std::invalid_argument("context exceeds model limit"); }
+        if (context_rows) { options.max_context = context_rows; }
+        options.host_experts = options.tensor_prefill = true;
+        options.half_caches = !int8_caches;
+        options.int8_caches = int8_caches;
+        options.kv_expert_slots = kv_slots;
         if (!workers || workers>24 || chunk<16 || chunk>1024) { throw std::invalid_argument("worker or chunk size"); }
         options.cpu_workers = workers;
         options.fixed_slots = fixed_slots;
@@ -755,7 +811,7 @@ int main(int argc, char** argv) try {
                 throw std::runtime_error("paired test exceeds the 100 GiB host expert budget");
             }
             if (!session.empty()) {
-                conversation(program, *predictor, tekken, session, config.eos_token_id, options.max_context, turn_budget, policies, live, fence);
+                conversation(program, *predictor, tekken, session, config.eos_token_id, options.max_context, turn_budget, policies, live, fence, config.vocab_size);
                 return 0;
             }
             for (const auto& path : paths) {
